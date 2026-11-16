@@ -80,7 +80,9 @@ internal class VaultAuthentication(
             val bytes = material.getJSONObject("policy").toString().toByteArray()
             try { secure.write("unlock-policy", bytes) } finally { bytes.fill(0) }
             policyIssue = null
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            // 切页或锁库导致材料读取被拒绝，不代表已保存的指纹材料失效。
+            if (error is AgentFailure && error.code == "locked") return
             policyIssue = "policy_save_failed"
             try { secure.disableBiometric() } catch (_: Exception) {}
         }
@@ -98,6 +100,28 @@ internal class VaultAuthentication(
         }
         val manager = activity.getSystemService(android.hardware.fingerprint.FingerprintManager::class.java)
         return manager?.isHardwareDetected == true && manager.hasEnrolledFingerprints()
+    }
+
+    /** 系统凭据请求先建立自己的会话，再沿用 App 的解锁策略，成功后继续原请求。 */
+    fun unlock(owner: String, mode: String, reason: String, callback: MethodChannel.Result) {
+        work(object : MethodChannel.Result {
+            override fun success(value: Any?) {
+                when (value) {
+                    "unlocked" -> callback.success(true)
+                    "locked" -> authenticate(mode, reason, callback)
+                    else -> callback.success(false)
+                }
+            }
+            override fun error(code: String, message: String?, details: Any?) = callback.error(code, message, details)
+            override fun notImplemented() = callback.notImplemented()
+        }) {
+            check(NativeAgent.initialize(activity.filesDir.absolutePath, activity.cacheDir.absolutePath) == 0)
+            NativeAgent.claimUiSession(owner)
+            if (NativeAgent.isRunning() != 1 && NativeAgent.start() != 0) throw AgentFailure("agent_start", "Agent 启动失败")
+            restorePolicy()
+            val state = status()
+            if (mode != "password" && state.optBoolean("unlocked") && !state.optBoolean("master_password_required")) "unlocked" else "locked"
+        }
     }
 
     fun authenticate(mode: String, reason: String, callback: MethodChannel.Result) {
@@ -253,16 +277,35 @@ internal class VaultAuthentication(
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (signal.isCanceled) return@setOnClickListener
                 val password = input.text.toString()
-                input.text.clear(); dialog.dismiss()
-                work(result) {
-                    try {
-                        if (signal.isCanceled) return@work false
-                        val unlocked = status().optBoolean("unlocked")
-                        NativeAgent.call(if (unlocked) "verify_master_password" else "unlock_password", "password" to password)
-                        persistPolicy()
-                        if (mode == "enableBiometric") throw AgentFailure("biometric_retry", "主密码验证成功，请再次点击启用生物识别")
-                        true
-                    } finally { main.post { finishAuthentication(signal) } }
+                input.text.clear()
+                input.isEnabled = false
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+                // Agent 验证无法中途撤回；提交期间禁止按钮和返回键取消，离开页面仍由会话锁定处理。
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = false
+                dialog.setCancelable(false)
+                // 密码错误只重置输入，不丢弃仍在等待解锁的通行证或填充请求。
+                val passwordResult = object : MethodChannel.Result {
+                    override fun success(value: Any?) { dialog.dismiss(); result.success(value) }
+                    override fun error(code: String, message: String?, details: Any?) {
+                        if (code == "bad_unlock" && !signal.isCanceled && !activity.isFinishing && !activity.isDestroyed) {
+                            input.isEnabled = true
+                            input.error = message
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+                            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isEnabled = true
+                            dialog.setCancelable(true)
+                            input.requestFocus()
+                        } else { dialog.dismiss(); result.error(code, message, details) }
+                    }
+                    override fun notImplemented() { dialog.dismiss(); result.notImplemented() }
+                }
+                work(passwordResult) {
+                    if (signal.isCanceled) return@work false
+                    val unlocked = status().optBoolean("unlocked")
+                    NativeAgent.call(if (unlocked) "verify_master_password" else "unlock_password", "password" to password)
+                    if (signal.isCanceled) return@work false
+                    persistPolicy()
+                    if (mode == "enableBiometric") throw AgentFailure("biometric_retry", "主密码验证成功，请再次点击启用生物识别")
+                    true
                 }
             }
         }

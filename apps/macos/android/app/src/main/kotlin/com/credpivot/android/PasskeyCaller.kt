@@ -16,6 +16,8 @@ internal object PasskeyCaller {
         "com.android.chrome" to "F0:FD:6C:5B:41:0F:25:CB:25:C3:B5:33:46:C8:97:2F:AE:30:F8:EE:74:11:DF:91:04:80:AD:6B:2D:60:DB:83",
         "com.chrome.beta" to "DA:63:3D:34:B6:9E:63:AE:21:03:B4:9D:53:CE:05:2F:C5:F7:F3:C5:3A:AB:94:FD:C2:A2:08:BD:FD:14:24:9C",
         "org.mozilla.firefox" to "A7:8B:62:A5:16:5B:44:94:B2:FE:AD:9E:76:A2:80:D2:2D:93:7F:EE:62:51:AE:CE:59:94:46:B2:EA:31:9B:04",
+        // 从本机红雨见 APK 提取并通过 apksigner 验证的证书，同时约束包名避免信任其他应用。
+        "com.yjllq.chrome.beta" to "50:A5:19:BD:C0:FF:8B:BE:59:06:5A:2B:88:86:7C:9D:BA:7B:79:5C:CF:2F:1F:9D:33:B5:B4:BF:58:34:0C:32",
     )
     private val allowlist = JSONObject().put("apps", JSONArray(browsers.map { (name, fingerprint) ->
         JSONObject().put("type", "android").put("info", JSONObject().put("package_name", name)
@@ -23,13 +25,17 @@ internal object PasskeyCaller {
     })).toString()
 
     fun browserOrigin(info: CallingAppInfo): String? {
-        val value = try { info.getOrigin(allowlist) } catch (_: Exception) {
-            throw AgentFailure("caller_untrusted", "浏览器发布签名未通过校验，不能代替网页使用通行密钥")
+        val value = try { info.getOrigin(allowlist) } catch (error: Exception) {
+            throw AgentFailure("caller_untrusted", "浏览器 ${info.packageName} 的签名不在信任列表中，不能使用网页通行密钥；主密码验证无法解除此限制",
+                JSONObject().put("package_name", info.packageName).put("exception_type", error.javaClass.simpleName))
         }
         if (value != null) {
             val uri = android.net.Uri.parse(value)
             if (uri.scheme != "https" || uri.host.isNullOrEmpty() || !uri.userInfo.isNullOrEmpty() ||
-                !uri.path.isNullOrEmpty() || uri.query != null || uri.fragment != null) throw AgentFailure("origin_invalid", "网页来源无效")
+                !uri.path.isNullOrEmpty() || uri.query != null || uri.fragment != null) throw AgentFailure("origin_invalid", "网页来源格式无效，要求 HTTPS origin 且不包含路径、查询参数或片段",
+                    JSONObject().put("origin_scheme", uri.scheme).put("origin_host", uri.host).put("origin_port", uri.port)
+                        .put("origin_has_user_info", !uri.userInfo.isNullOrEmpty()).put("origin_has_path", !uri.path.isNullOrEmpty())
+                        .put("origin_has_query", uri.query != null).put("origin_has_fragment", uri.fragment != null))
         }
         return value
     }
@@ -40,8 +46,16 @@ internal object PasskeyCaller {
         val browserOrigin = browserOrigin(info)
         if (browserOrigin != null) {
             val uri = android.net.Uri.parse(browserOrigin)
-            // 与桌面版一致，当前严格要求网页主机与 RP 相同。
-            if (uri.scheme != "https" || uri.host != host || clientHash?.size != 32) throw AgentFailure("origin_invalid", "网页与通行密钥网站不一致，或缺少客户端数据校验")
+            val details = JSONObject().put("origin", browserOrigin).put("origin_host", uri.host)
+                .put("rp_id", rp).put("normalized_rp_id", host)
+                .put("origin_host_matches_rp_id", uri.host == host)
+                .put("client_data_hash_present", clientHash != null)
+                .put("client_data_hash_bytes", clientHash?.size ?: JSONObject.NULL)
+                .put("expected_client_data_hash_bytes", 32)
+            // 当前 Android 层仅接受主机与 RP 完全一致；分开报告域名限制和浏览器传参错误。
+            if (uri.host != host) throw AgentFailure("origin_rp_mismatch", "网页域名与通行密钥 RP ID 不一致", details)
+            // 未提供 hash 时由核心生成 clientDataJSON；已提供的值必须是 SHA-256 的长度。
+            if (clientHash != null && clientHash.size != 32) throw AgentFailure("client_data_hash_invalid", "浏览器提供的 clientDataHash 长度错误，要求 32 字节", details)
             return browserOrigin
         }
         if (clientHash != null) throw AgentFailure("caller_untrusted", "原生应用不能替代浏览器指定客户端数据")

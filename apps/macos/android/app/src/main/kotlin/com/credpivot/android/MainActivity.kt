@@ -51,7 +51,8 @@ class MainActivity : FlutterActivity() {
         secure = SecureStore(this)
         verification = VaultAuthentication(this, secure, worker) { epoch.get() }
         check(NativeAgent.initialize(filesDir.absolutePath, cacheDir.absolutePath) == 0)
-        worker.execute { NativeAgent.claimUiSession(uiOwner); clearTransferCache() }
+        NativeAgent.activateUiSession(uiOwner)
+        worker.execute { try { NativeAgent.claimUiSession(uiOwner); clearTransferCache() } catch (_: AgentFailure) {} }
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "credpivot/agent")
         channel.setMethodCallHandler(::handle)
     }
@@ -62,6 +63,7 @@ class MainActivity : FlutterActivity() {
         worker.execute {
             try {
                 if (generation != epoch.get() || bridgeDestroyed) throw AgentFailure("locked", "保险库会话已结束")
+                NativeAgent.claimUiSession(uiOwner)
                 val value = action()
                 main.post {
                     if (generation != epoch.get() || bridgeDestroyed) result.error("locked", "保险库会话已结束，请重新解锁", null)
@@ -401,7 +403,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!worker.isShutdown) worker.execute { NativeAgent.claimUiSession(uiOwner) }
+        NativeAgent.activateUiSession(uiOwner)
+        if (!worker.isShutdown) worker.execute { try { NativeAgent.claimUiSession(uiOwner) } catch (_: AgentFailure) {} }
         clearExpiredClipboard()
         if (::channel.isInitialized) channel.invokeMethod("onAppForeground", null)
     }
@@ -418,6 +421,7 @@ class MainActivity : FlutterActivity() {
         super.onStop()
         // 系统文件选择是用户主动发起的流程；其他离开 App 的情况立即清除当前授权。
         if (!isChangingConfigurations && documentResult == null && ::channel.isInitialized) {
+            NativeAgent.deactivateUiSession(uiOwner)
             epoch.incrementAndGet(); verification.cancelAuthentication()
             channel.invokeMethod("onVaultLocked", null)
             worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
@@ -432,6 +436,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         bridgeDestroyed = true
+        NativeAgent.deactivateUiSession(uiOwner)
         verification.cancelAuthentication()
         if (::channel.isInitialized) channel.setMethodCallHandler(null)
         worker.shutdown()

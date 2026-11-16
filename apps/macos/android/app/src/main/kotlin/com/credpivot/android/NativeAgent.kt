@@ -2,11 +2,12 @@ package com.credpivot.android
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicReference
 
 internal class AgentFailure(val code: String, override val message: String, val details: Any? = null) : Exception(message)
 
 internal object NativeAgent {
-    private var uiOwner: String? = null
+    private val activeUiOwners = AtomicReference<Set<String>>(emptySet())
     private val requestOwner = ThreadLocal<String>()
     init { System.loadLibrary("credpivot_android") }
     external fun initialize(directory: String, temporary: String): Int
@@ -16,31 +17,40 @@ internal object NativeAgent {
     external fun webDavError(operation: Int, phase: Int, directory: Int, status: Int, reason: Int)
     private external fun request(body: ByteArray): ByteArray?
 
-    /** 三个原生页面共用 Agent；窗口切换时，旧队列不能锁定或操作新会话。 */
+    // 多窗口下 App 和系统凭据页可能同时可见，共享保险库，但各自保留请求有效期。
+    fun activateUiSession(owner: String) { activeUiOwners.updateAndGet { it + owner } }
+
+    fun deactivateUiSession(owner: String) {
+        activeUiOwners.updateAndGet { it - owner }
+    }
+
+    /** 绑定当前工作线程，不因切换到另一个 CredPivot 页面主动锁库。 */
     @Synchronized fun claimUiSession(owner: String) {
-        requestOwner.set(uiOwner)
-        try {
-            if (uiOwner != owner) {
-                if (uiOwner != null && isRunning() == 1) call("lock")
-                uiOwner = owner
-            }
-            requestOwner.set(owner)
-        } catch (error: Exception) {
-            requestOwner.remove()
-            throw error
-        }
+        if (owner !in activeUiOwners.get()) throw AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
+        requestOwner.set(owner)
     }
 
     @Synchronized fun lockUiSession(owner: String) {
-        if (uiOwner == owner && isRunning() == 1) {
-            requestOwner.set(owner)
-            call("lock")
-        }
+        // 旧窗口的退出不能锁定仍在前台使用的 App 或凭据页。
+        if (activeUiOwners.get().isEmpty() && isRunning() == 1) lockAgent()
+        if (requestOwner.get() == owner) requestOwner.remove()
     }
+
+    private fun lockAgent() { payload(JSONObject(exchange("{\"type\":\"lock\"}"))) }
 
     @Synchronized fun raw(body: String): String {
         val owner = requestOwner.get()
-        if (uiOwner != null && owner != uiOwner) throw AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
+        if (owner == null || owner !in activeUiOwners.get()) throw AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
+        val response = exchange(body)
+        if (owner !in activeUiOwners.get()) {
+            // 丢弃已退出页面的结果；所有 CredPivot 窗口均退出时再清除保险库授权。
+            lockUiSession(owner)
+            throw AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
+        }
+        return response
+    }
+
+    private fun exchange(body: String): String {
         val bytes = body.toByteArray(Charsets.UTF_8)
         val response = try { request(bytes) } finally { bytes.fill(0) }
             ?: throw AgentFailure("ffi_error", "Agent 未返回结果")
@@ -50,7 +60,10 @@ internal object NativeAgent {
     fun call(type: String, vararg values: Pair<String, Any?>): JSONObject = call(JSONObject(mapOf("type" to type, *values)))
 
     fun call(body: JSONObject): JSONObject {
-        val response = JSONObject(raw(body.toString()))
+        return payload(JSONObject(raw(body.toString())))
+    }
+
+    private fun payload(response: JSONObject): JSONObject {
         if (response.optString("type") == "err") {
             throw AgentFailure(response.optString("code", "error"), response.optString("message", "操作失败"), value(response.opt("details")))
         }

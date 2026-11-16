@@ -93,6 +93,7 @@ class AutofillActivity : Activity() {
             val current = AutofillForm.parse(structure)
             if (current == null || current.packageName != pending.form.packageName || current.origin != pending.form.origin || current.ids.toSet() != pending.form.ids.toSet()) { finish(); return }
         }
+        NativeAgent.activateUiSession(uiOwner)
         secure = SecureStore(this)
         verification = VaultAuthentication(this, secure, worker) { epoch.get() }
         container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 32, 24, 24) }
@@ -102,14 +103,9 @@ class AutofillActivity : Activity() {
         notice = TextView(this).apply { setPadding(0, 8, 0, 16) }; container.addView(notice)
         val retry = Button(this).apply { text = strings.get(R.string.autofill_unlock); setOnClickListener { unlock() } }
         container.addView(retry)
-        container.addView(Button(this).apply { text = strings.get(R.string.autofill_master_password); setOnClickListener { authenticate("password") { showPicker() } } })
+        container.addView(Button(this).apply { text = strings.get(R.string.autofill_master_password); setOnClickListener { authenticate("password", unlockOnly = true) { showPicker() } } })
         container.addView(Button(this).apply { text = strings.get(android.R.string.cancel); setOnClickListener { finish() } })
-        execute({
-            check(NativeAgent.initialize(filesDir.absolutePath, cacheDir.absolutePath) == 0)
-            NativeAgent.claimUiSession(uiOwner)
-            if (NativeAgent.isRunning() != 1 && NativeAgent.start() != 0) throw AgentFailure("agent_start", "Agent 启动失败")
-            verification.restorePolicy()
-        }) { unlock() }
+        unlock()
         main.postDelayed({ if (active && !isFinishing) finish() }, 120_000)
     }
 
@@ -137,10 +133,10 @@ class AutofillActivity : Activity() {
         }
     }
 
-    private fun authenticate(mode: String = "authenticateTouchId", complete: () -> Unit) {
+    private fun authenticate(mode: String = "authenticateTouchId", unlockOnly: Boolean = false, complete: () -> Unit) {
         if (busy || !active) return
         busy = true
-        verification.authenticate(mode, strings.get(R.string.autofill_verify_reason), object : MethodChannel.Result {
+        val callback = object : MethodChannel.Result {
             override fun success(value: Any?) {
                 busy = false
                 if (active && value == true) complete()
@@ -151,10 +147,12 @@ class AutofillActivity : Activity() {
                 if (active) notice.text = message ?: strings.get(R.string.autofill_operation_failed)
             }
             override fun notImplemented() { busy = false }
-        })
+        }
+        if (unlockOnly) verification.unlock(uiOwner, mode, strings.get(R.string.autofill_verify_reason), callback)
+        else verification.authenticate(mode, strings.get(R.string.autofill_verify_reason), callback)
     }
 
-    private fun unlock() = authenticate { showPicker() }
+    private fun unlock() = authenticate(unlockOnly = true) { showPicker() }
 
     private fun scoped(type: String, vararg args: Pair<String, Any?>): JSONObject = NativeAgent.call("partition_request",
         "partition_id" to selectedPartition, "request" to JSONObject(mapOf("type" to type, *args)))
@@ -387,13 +385,23 @@ class AutofillActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        NativeAgent.deactivateUiSession(uiOwner)
         active = false; epoch.incrementAndGet(); listGeneration++
         searchTask?.let(main::removeCallbacks)
         if (::verification.isInitialized) verification.cancelAuthentication()
-        // 交付结果后立即结束系统填充会话，不把解锁状态留给下一个应用。
+        // 结束本页请求；若没有其他 CredPivot 前台页面，再清除共享保险库授权。
         worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
         if (!isFinishing) finish()
     }
 
-    override fun onDestroy() { main.removeCallbacksAndMessages(null); worker.shutdown(); super.onDestroy() }
+    override fun onDestroy() {
+        // onCreate 中提前结束的页面可能不会经过 onStop。
+        if (active) {
+            active = false; epoch.incrementAndGet()
+            NativeAgent.deactivateUiSession(uiOwner)
+            if (::verification.isInitialized) verification.cancelAuthentication()
+            worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        }
+        main.removeCallbacksAndMessages(null); worker.shutdown(); super.onDestroy()
+    }
 }

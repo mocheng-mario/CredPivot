@@ -59,11 +59,12 @@ class PasskeyActivity : Activity() {
                 info = retrieval.callingAppInfo; options = JSONObject(request.requestJson); hash = request.clientDataHash
             }
         } catch (_: Exception) { finish(); return }
+        NativeAgent.activateUiSession(uiOwner)
         verification = VaultAuthentication(this, SecureStore(this), worker) { epoch.get() }
         root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 32, 24, 24) }
         setContentView(ScrollView(this).apply { addView(root) })
         root.addView(TextView(this).apply { text = strings.get(if (create) R.string.passkey_create else R.string.passkey_choose); textSize = 24f })
-        notice = TextView(this).apply { setPadding(0, 16, 0, 16) }; root.addView(notice)
+        notice = TextView(this).apply { setPadding(0, 16, 0, 16); setTextIsSelectable(true) }; root.addView(notice)
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; visibility = View.GONE }
         root.addView(progress)
         root.addView(Button(this).apply { text = strings.get(R.string.autofill_unlock); setOnClickListener { prepare() } })
@@ -79,18 +80,33 @@ class PasskeyActivity : Activity() {
         updateBusy(true)
         notice.text = strings.get(R.string.passkey_preparing)
         execute({
-            check(NativeAgent.initialize(filesDir.absolutePath, cacheDir.absolutePath) == 0)
-            NativeAgent.claimUiSession(uiOwner)
-            if (NativeAgent.isRunning() != 1 && NativeAgent.start() != 0) throw AgentFailure("agent_start", "Agent 启动失败")
-            verification.restorePolicy()
             val rp = if (create) options.getJSONObject("rp").getString("id") else options.getString("rpId")
             origin = PasskeyCaller.origin(info, rp, hash)
-        }) { updateBusy(false); authenticate(mode) { load() } }
+        }, stage = "source_validation") { updateBusy(false); authenticate(mode, unlockOnly = true) { load() } }
     }
 
     private fun updateBusy(value: Boolean) { busy = value; if (::progress.isInitialized) progress.visibility = if (value) View.VISIBLE else View.GONE }
 
-    private fun execute(action: () -> Unit, complete: () -> Unit = {}) {
+    private fun errorText(code: String, message: String?, details: Any?, stage: String): String {
+        // 只显示诊断字段，不输出完整请求、challenge、凭据或客户端 hash 内容。
+        val diagnostic = JSONObject().put("stage", stage).put("code", code)
+            .put("operation", if (create) "create" else "get").put("package_name", info.packageName)
+            .put("rp_id", if (create) options.optJSONObject("rp")?.optString("id") else options.optString("rpId"))
+            .put("client_data_hash_present", hash != null).put("client_data_hash_bytes", hash?.size ?: JSONObject.NULL)
+        val metadata = when (details) {
+            is JSONObject -> details
+            is Map<*, *> -> JSONObject(details)
+            else -> null
+        }
+        for (key in listOf("origin", "origin_host", "origin_scheme", "origin_port", "origin_has_user_info",
+            "origin_has_path", "origin_has_query", "origin_has_fragment", "normalized_rp_id",
+            "origin_host_matches_rp_id", "expected_client_data_hash_bytes", "exception_type")) {
+            if (metadata?.has(key) == true) diagnostic.put(key, metadata.opt(key))
+        }
+        return (message ?: strings.get(R.string.passkey_failed)) + "\n\n" + diagnostic.toString(2)
+    }
+
+    private fun execute(action: () -> Unit, stage: String = "credential_request", complete: () -> Unit = {}) {
         val current = epoch.get()
         worker.execute {
             try {
@@ -99,20 +115,24 @@ class PasskeyActivity : Activity() {
                 main.post { if (active && current == epoch.get()) complete() }
             } catch (error: Exception) {
                 main.post { if (active && current == epoch.get()) { updateBusy(false)
-                    notice.text = if (error is AgentFailure) error.message else strings.get(R.string.passkey_failed)
+                    notice.text = if (error is AgentFailure) errorText(error.code, error.message, error.details, stage)
+                        else errorText("unexpected_error", strings.get(R.string.passkey_failed),
+                            JSONObject().put("exception_type", error.javaClass.simpleName), stage)
                 } }
             }
         }
     }
 
-    private fun authenticate(mode: String = "authenticateTouchId", complete: () -> Unit) {
+    private fun authenticate(mode: String = "authenticateTouchId", unlockOnly: Boolean = false, complete: () -> Unit) {
         if (busy || !active || origin.isEmpty()) return
         updateBusy(true)
-        verification.authenticate(mode, strings.get(R.string.passkey_verify), object : MethodChannel.Result {
+        val callback = object : MethodChannel.Result {
             override fun success(value: Any?) { updateBusy(false); if (active && value == true) complete() else if (active) notice.text = strings.get(R.string.autofill_cancelled) }
-            override fun error(code: String, message: String?, details: Any?) { updateBusy(false); if (active) notice.text = message ?: strings.get(R.string.passkey_failed) }
+            override fun error(code: String, message: String?, details: Any?) { updateBusy(false); if (active) notice.text = errorText(code, message, details, "vault_authentication") }
             override fun notImplemented() { updateBusy(false) }
-        })
+        }
+        if (unlockOnly) verification.unlock(uiOwner, mode, strings.get(R.string.passkey_verify), callback)
+        else verification.authenticate(mode, strings.get(R.string.passkey_verify), callback)
     }
 
     private fun call(complete: Boolean = false, credential: String = "", linkedLoginId: String = ""): JSONObject = NativeAgent.call("partition_request", "partition_id" to partition,
@@ -210,9 +230,18 @@ class PasskeyActivity : Activity() {
 
     override fun onStop() {
         super.onStop(); active = false; epoch.incrementAndGet(); generation++
+        NativeAgent.deactivateUiSession(uiOwner)
         if (::verification.isInitialized) verification.cancelAuthentication()
         worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
         if (!isFinishing) finish()
     }
-    override fun onDestroy() { main.removeCallbacksAndMessages(null); hash?.fill(0); worker.shutdown(); super.onDestroy() }
+    override fun onDestroy() {
+        if (active) {
+            active = false; epoch.incrementAndGet()
+            NativeAgent.deactivateUiSession(uiOwner)
+            if (::verification.isInitialized) verification.cancelAuthentication()
+            worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        }
+        main.removeCallbacksAndMessages(null); hash?.fill(0); worker.shutdown(); super.onDestroy()
+    }
 }

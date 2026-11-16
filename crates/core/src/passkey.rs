@@ -195,8 +195,11 @@ impl Request {
         } else {
             let browser = Self::parse(kind, origin, options)?;
             if browser.rp_id != request.rp_id { return Err(invalid()); }
-            let hash = URL_SAFE_NO_PAD.decode(client_hash.ok_or_else(invalid)?).map_err(|_| invalid())?;
-            request.client_data_hash = Some(hash.try_into().map_err(|_| invalid())?);
+            // 浏览器可省略 hash，此时保留 None，交由响应生成逻辑计算并返回 clientDataJSON。
+            if let Some(hash) = client_hash {
+                let hash = URL_SAFE_NO_PAD.decode(hash).map_err(|_| invalid())?;
+                request.client_data_hash = Some(hash.try_into().map_err(|_| invalid())?);
+            }
         }
         request.origin = origin.into();
         Ok(request)
