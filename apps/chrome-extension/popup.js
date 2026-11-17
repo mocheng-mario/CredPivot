@@ -168,6 +168,7 @@ function clearCapturedForm() {
   $("savePartition").replaceChildren();
   $("saveAccount").replaceChildren();
   $("saveTarget").textContent = "";
+  $("saveMute").hidden = true;
   $("savedOrigin").textContent = "";
   $("savedUsername").textContent = "";
   $("savedPartition").textContent = "";
@@ -530,7 +531,9 @@ async function saveCaptured() {
 async function leaveSavePage() {
   if (busy) return;
   const saved = !$("saveResult").hidden;
+  const fromPrompt = captured?.fromPrompt === true;
   clearCapturedForm();
+  if (fromPrompt && !saved) await chrome.runtime.sendMessage({type:"save_prompt_dismiss"}).catch(() => {});
   setSavePage(false);
   if (!saved) {
     setStatus("已取消保存。");
@@ -562,6 +565,19 @@ $("saveAccount").addEventListener("change", updateControls);
 $("savePartition").addEventListener("change", updateControls);
 $("saveBack").addEventListener("click", leaveSavePage);
 $("saveDone").addEventListener("click", leaveSavePage);
+$("saveMute").addEventListener("click", async () => {
+  if (busy || !captured?.fromPrompt) return;
+  const response = await chrome.runtime.sendMessage({type:"save_prompt_mute"});
+  if (!response?.ok) { setStatus(response?.message || "设置失败", "error"); return; }
+  clearCapturedForm();
+  setSavePage(false);
+  setStatus("此网站不再询问保存。");
+});
+window.addEventListener("pagehide", () => {
+  if (captured?.fromPrompt && $("saveResult").hidden) {
+    chrome.runtime.sendMessage({type:"save_prompt_dismiss"}).catch(() => {});
+  }
+});
 
 async function startPageScan() {
   if (busy || !ready) return;
@@ -707,6 +723,7 @@ async function offerPendingSave() {
     $("saveAccount").value = offer.credential_id;
     updateControls();
   }
+  $("saveMute").hidden = false;
   setStatus(offer.kind === "update" ? "网页刚提交了已有账号的密码。确认后更新，密码不会在这里显示。" : "网页刚提交了登录表单。确认后保存，密码不会在这里显示。");
 }
 init().catch((e) => showError({ error: e.message }));

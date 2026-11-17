@@ -1175,6 +1175,32 @@ pub fn export_logical_json(conn: &Connection) -> Result<String> {
     Ok(output)
 }
 
+/// 只回答提交的密码是否和当前网站已有账号相同，不返回任何已存密码。
+pub fn browser_password_check(conn: &Connection, origin: &str, username: &str, password: &str) -> Result<Value> {
+    if origin.len() > 4096 || username.len() > 500 || password.is_empty() || password.len() > 16384 {
+        return Err(CoreError::format("invalid"));
+    }
+    let mut changed: Option<(String, String)> = None;
+    for row in browser_login_candidates(conn)? {
+        if row.username != username || !crate::credential_matches_origin(conn, &row.id, origin)? {
+            continue;
+        }
+        let mut secret = crate::get_login_secret(conn, &row.id)?;
+        let same = secret.password == password;
+        secret.password.clear();
+        if same {
+            return Ok(json!({"result":"unchanged"}));
+        }
+        if changed.is_none() {
+            changed = Some((row.id, secret.current_revision));
+        }
+    }
+    Ok(match changed {
+        Some((id, revision)) => json!({"result":"update","credential_id":id,"current_revision":revision}),
+        None => json!({"result":"save"}),
+    })
+}
+
 pub fn update_login_from_browser(
     conn: &Connection,
     credential: &str,

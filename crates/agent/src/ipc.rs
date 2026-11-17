@@ -135,7 +135,8 @@ fn native_host_request_forbidden(req: &AgentRequest) -> bool {
         | AgentRequest::ExtensionGateCancel { .. }
         | AgentRequest::CredentialSave { .. } | AgentRequest::CredentialSuggest { .. }
         | AgentRequest::BrowserPartitions | AgentRequest::BrowserMfaAccounts { .. }
-        | AgentRequest::BrowserCredentialUpdate { .. } | AgentRequest::BrowserTotpCode { .. } | AgentRequest::BrowserMfaSuggest { .. }
+        | AgentRequest::BrowserCredentialUpdate { .. } | AgentRequest::BrowserCredentialPasswordCheck { .. }
+        | AgentRequest::BrowserTotpCode { .. } | AgentRequest::BrowserMfaSuggest { .. }
         | AgentRequest::CredentialFillPrepare { .. } | AgentRequest::CredentialFillConsume { .. }
         | AgentRequest::PasskeyBegin { .. } | AgentRequest::PasskeyPoll { .. } | AgentRequest::PasskeyCancel { .. }
         | AgentRequest::PasskeySitesReport { .. }
@@ -149,7 +150,8 @@ fn req_requires_extension_gate(req: &AgentRequest) -> bool {
         AgentRequest::CredentialSave { .. }
             | AgentRequest::PasskeyBegin { .. } | AgentRequest::PasskeyPoll { .. }
             | AgentRequest::BrowserMfaBegin { .. } | AgentRequest::BrowserMfaPoll { .. }
-            | AgentRequest::BrowserCredentialUpdate { .. } | AgentRequest::BrowserTotpCode { .. } | AgentRequest::BrowserMfaSuggest { .. }
+            | AgentRequest::BrowserCredentialUpdate { .. } | AgentRequest::BrowserCredentialPasswordCheck { .. }
+            | AgentRequest::BrowserTotpCode { .. } | AgentRequest::BrowserMfaSuggest { .. }
             | AgentRequest::BrowserPartitions | AgentRequest::BrowserMfaAccounts { .. }
             | AgentRequest::CredentialSuggest { .. }
             | AgentRequest::CredentialFillPrepare { .. }
@@ -1159,6 +1161,16 @@ async fn handle_request_inner(
                 "saved": true,
                 "credential": cred,
             }))
+        }
+        AgentRequest::BrowserCredentialPasswordCheck { origin, username, password } => {
+            if !peer.from_native_host { return AgentResponse::err("forbidden", "browser only"); }
+            let mut v = st.vault.lock().await;
+            if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "vault locked"); };
+            match credpivot_core::browser_password_check(db.conn(), &origin, &username, &password) {
+                Ok(payload) => { v.touch_activity(); AgentResponse::ok(payload) }
+                Err(_) => AgentResponse::err("vault", "无法核对密码"),
+            }
         }
         AgentRequest::BrowserCredentialUpdate { credential_id, expected_revision, origin, username, password } => {
             if !peer.from_native_host { return AgentResponse::err("forbidden", "browser only"); }

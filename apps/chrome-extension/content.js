@@ -14,7 +14,7 @@
   const listeners = [];
   let lastInput = null, contextInput = null, anchor = null, panel = null, token = null;
   let hidden = false, savePrompt = false, opening = false, delivering = false, generation = 0, frame = 0;
-  let host = null, shadow = null, badge = null, tooltip = null, promptBar = null, observer = null, panelTimer = null;
+  let host = null, shadow = null, badge = null, tooltip = null, observer = null, panelTimer = null;
   let inlineFailure = '';
   let regionTask = null, regionFinish = null;
 
@@ -187,7 +187,7 @@
     host.style.setProperty('inset','0','important');
     host.style.setProperty('pointer-events','none','important');
     shadow = host.attachShadow({mode:'closed'});
-    const styles = 'button{position:fixed;width:26px;height:26px;border:1px solid #d8dafa;border-radius:8px;background:#565dd9;color:white;font:600 10px system-ui;box-shadow:0 2px 8px #0002;cursor:pointer;pointer-events:auto}button[data-error="true"]{background:#c2410c;border-color:#ea580c}button:focus-visible{outline:2px solid #565dd9;outline-offset:2px}button[hidden],iframe[hidden],.tooltip[hidden]{display:none}iframe{position:fixed;border:1px solid #dce0eb;border-radius:12px;background:white;box-shadow:0 8px 32px #0003;pointer-events:auto}.tooltip{position:fixed;box-sizing:border-box;max-width:min(320px,calc(100vw - 16px));padding:8px 10px;border:1px solid #efc3a6;border-radius:8px;background:#fff8ef;color:#663d12;font:12px/1.45 system-ui;overflow-wrap:anywhere;box-shadow:0 4px 16px #0002;pointer-events:none;z-index:1}.prompt{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);width:min(420px,calc(100vw - 24px));display:grid;gap:8px;padding:12px;border:1px solid #d8dafa;border-radius:12px;background:#fff;color:#20283f;font:13px/1.45 system-ui;box-shadow:0 8px 28px #0003;pointer-events:auto}.prompt p{margin:0}.prompt div{display:flex;flex-wrap:wrap;gap:8px}.prompt button{position:static;width:auto;height:auto;padding:6px 10px;background:#fff;color:#20283f;border-color:#e1e5ef}.prompt button.primary{background:#565dd9;color:#fff;border-color:#565dd9}';
+    const styles = 'button{position:fixed;width:26px;height:26px;border:1px solid #d8dafa;border-radius:8px;background:#565dd9;color:white;font:600 10px system-ui;box-shadow:0 2px 8px #0002;cursor:pointer;pointer-events:auto}button[data-error="true"]{background:#c2410c;border-color:#ea580c}button:focus-visible{outline:2px solid #565dd9;outline-offset:2px}button[hidden],iframe[hidden],.tooltip[hidden]{display:none}iframe{position:fixed;border:1px solid #dce0eb;border-radius:12px;background:white;box-shadow:0 8px 32px #0003;pointer-events:auto}.tooltip{position:fixed;box-sizing:border-box;max-width:min(320px,calc(100vw - 16px));padding:8px 10px;border:1px solid #efc3a6;border-radius:8px;background:#fff8ef;color:#663d12;font:12px/1.45 system-ui;overflow-wrap:anywhere;box-shadow:0 4px 16px #0002;pointer-events:none;z-index:1}';
     try {
       const sheet = new CSSStyleSheet(); sheet.replaceSync(styles); shadow.adoptedStyleSheets = [sheet];
     } catch (_) {
@@ -454,11 +454,6 @@
       if (msg.type === 'browser_preference') savePrompt = msg.save_prompt === true;
       if (hidden) { closePanel(); hideBadge(); }
       else { const target = bind(lastInput); if (target) showBadge(target); }
-      if (!savePrompt) hideSavePrompt();
-      respond({ok:true}); return;
-    }
-    if (msg.type === 'save_prompt_offer') {
-      showSavePrompt(msg.kind === 'update' ? 'update' : 'save');
       respond({ok:true}); return;
     }
     if (msg.type === 'page_notice' && msg.message) {
@@ -514,46 +509,6 @@
       if (target) { lastInput = input; showBadge(target); }
     }
   },true);
-  function hideSavePrompt() { promptBar?.remove(); promptBar = null; }
-  function showSavePrompt(kind) {
-    ensureHost();
-    hideSavePrompt();
-    promptBar = document.createElement('div');
-    promptBar.className = 'prompt';
-    promptBar.setAttribute('role', 'dialog');
-    const text = document.createElement('p');
-    text.textContent = kind === 'update' ? '已有此账号。要更新刚才提交的密码吗？' : '要保存刚才提交的密码吗？';
-    const actions = document.createElement('div');
-    const accept = document.createElement('button');
-    accept.type = 'button';
-    accept.className = 'primary';
-    accept.textContent = kind === 'update' ? '更新密码' : '保存密码';
-    accept.addEventListener('click', (event) => {
-      if (!event.isTrusted) return;
-      text.textContent = '请点击浏览器工具栏中的 CredPivot 完成确认。';
-      void runtimeMessage({type:'save_prompt_accept'}).catch(() => {});
-    });
-    const later = document.createElement('button');
-    later.type = 'button';
-    later.textContent = '以后再说';
-    later.addEventListener('click', (event) => {
-      if (!event.isTrusted) return;
-      hideSavePrompt();
-      void runtimeMessage({type:'save_prompt_dismiss'}).catch(() => {});
-    });
-    const mute = document.createElement('button');
-    mute.type = 'button';
-    mute.textContent = '此网站不再提示';
-    mute.addEventListener('click', (event) => {
-      if (!event.isTrusted) return;
-      savePrompt = false;
-      hideSavePrompt();
-      void runtimeMessage({type:'save_prompt_mute'}).catch(() => {});
-    });
-    actions.append(accept, later, mute);
-    promptBar.append(text, actions);
-    shadow.append(promptBar);
-  }
   listen(document,'submit',(event) => {
     if (!savePrompt || !event.isTrusted || !(event.target instanceof HTMLFormElement)) return;
     const form = event.target;
@@ -562,10 +517,10 @@
     const username = user && (!user.form || user.form === form) ? user.value : '';
     void runtimeMessage({type:'save_prompt_capture', origin:location.origin, username, password:pass.value}).catch(() => {});
   }, true);
-  listen(document,'keydown',(event) => { if (event.isTrusted && event.key === 'Escape') { closePanel(); hideSavePrompt(); } },true);
+  listen(document,'keydown',(event) => { if (event.isTrusted && event.key === 'Escape') closePanel(); },true);
   listen(window,'scroll',schedulePosition,true);
   listen(window,'resize',schedulePosition);
-  listen(window,'pagehide',() => { regionFinish?.({ok: false, cancelled: true}); closePanel(); hideBadge(); hideSavePrompt(); targets.clear(); });
+  listen(window,'pagehide',() => { regionFinish?.({ok: false, cancelled: true}); closePanel(); hideBadge(); targets.clear(); });
   listen(window,'pageshow',(event) => {
     if (!event.isTrusted) return;
     // BFCache 返回沿用旧脚本，不会再次执行 document_idle；恢复当前输入框的入口即可。
@@ -588,7 +543,7 @@
   globalThis.__credpivotContentVersion = version;
   globalThis.__credpivotContentCleanup = () => {
     regionFinish?.({ok: false, cancelled: true});
-    closePanel(); hideSavePrompt(); observer?.disconnect(); if (frame) cancelAnimationFrame(frame);
+    closePanel(); observer?.disconnect(); if (frame) cancelAnimationFrame(frame);
     for (const remove of listeners) remove();
     try { chrome.runtime.onMessage.removeListener(onMessage); } catch (_) { /* 扩展更新后旧监听可能已经失效。 */ }
     host?.remove(); targets.clear();

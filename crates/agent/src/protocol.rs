@@ -117,6 +117,7 @@ pub enum AgentRequest {
     },
     BrowserPartitions,
     BrowserCredentialUpdate { credential_id: String, expected_revision: String, origin: String, username: String, password: String },
+    BrowserCredentialPasswordCheck { origin: String, username: String, password: String },
     /// Android 系统保存界面明确确认后更新当前密码；保留历史和所有关联资料。
     AppCredentialPasswordUpdate { credential_id: String, expected_revision: String, username: String, password: String },
     BrowserTotpCode { #[serde(default)] credential_id: String, origin: String, #[serde(default)] totp_id: String },
@@ -383,6 +384,7 @@ impl AgentRequest {
             Self::CredentialSave { .. } => "credential_save",
             Self::BrowserPartitions => "browser_partitions",
             Self::BrowserCredentialUpdate { .. } => "browser_credential_update",
+            Self::BrowserCredentialPasswordCheck { .. } => "browser_credential_password_check",
             Self::AppCredentialPasswordUpdate { .. } => "app_credential_password_update",
             Self::BrowserMfaSuggest { .. } => "browser_mfa_suggest",
             Self::BrowserMfaAccounts { .. } => "browser_mfa_accounts",

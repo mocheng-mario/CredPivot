@@ -762,8 +762,8 @@ if (chrome.tabs.query) void chrome.tabs.query({active:true,currentWindow:true})
 let saveOffer = null;
 function currentSaveOffer() {
   if (!saveOffer || saveOffer.expires < Date.now()) {
-    if (saveOffer) saveOffer.password = "";
-    saveOffer = null;
+    if (saveOffer) dropSaveOffer();
+    return null;
   }
   return saveOffer;
 }
@@ -771,6 +771,31 @@ function publicSaveOffer(offer) {
   if (!offer) return null;
   return {origin: offer.origin, username: offer.username, kind: offer.kind,
     credential_id: offer.credentialId, expected_revision: offer.revision};
+}
+const SAVE_BADGE = "存";
+async function markSaveBadge(tabId) {
+  await chrome.action.setBadgeBackgroundColor({tabId, color: "#565dd9"}).catch(() => {});
+  await chrome.action.setBadgeText({tabId, text: SAVE_BADGE}).catch(() => {});
+}
+async function clearSaveBadge(tabId) {
+  if (!tabId) return;
+  const text = await chrome.action.getBadgeText({tabId}).catch(() => "");
+  if (text === SAVE_BADGE) await chrome.action.setBadgeText({tabId, text: ""}).catch(() => {});
+}
+function dropSaveOffer() {
+  const tabId = saveOffer?.tabId;
+  if (saveOffer) saveOffer.password = "";
+  saveOffer = null;
+  void clearSaveBadge(tabId);
+}
+async function openSavePopup(windowId) {
+  try {
+    await chrome.action.openPopup(windowId ? {windowId} : undefined);
+    return true;
+  } catch (_) {
+    if (!windowId) return false;
+    try { await chrome.action.openPopup(); return true; } catch (_) { return false; }
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -789,29 +814,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ok:true, prompt:true, kind: existing.kind}); return;
         }
         let kind = "save", credentialId = "", revision = "";
-        const listed = await suggestMetadata({action:"credential.suggest_for_origin", origin}).catch(() => null);
-        const match = listed?.ok ? (listed.payload?.candidates || []).find((row) => row.username === username && row.password_fill_allowed !== false) : null;
-        if (match) { kind = "update"; credentialId = match.id; revision = match.current_revision || ""; }
+        const checked = await sendNative({action:"credential.password_check", origin, username, password}).catch(() => null);
+        const result = checked?.ok ? checked.payload?.result : "";
+        if (result === "unchanged") { sendResponse({ok:true, prompt:false}); return; }
+        if (result === "update" || result === "save") {
+          kind = result;
+          credentialId = checked.payload.credential_id || "";
+          revision = checked.payload.current_revision || "";
+        } else {
+          const listed = await suggestMetadata({action:"credential.suggest_for_origin", origin}).catch(() => null);
+          const match = listed?.ok ? (listed.payload?.candidates || []).find((row) => row.username === username && row.password_fill_allowed !== false) : null;
+          if (match) { kind = "update"; credentialId = match.id; revision = match.current_revision || ""; }
+        }
         saveOffer = {origin, username, password, kind, credentialId, revision, created: Date.now(), expires: Date.now() + 120000, tabId: sender.tab.id};
-        try { await chrome.tabs.sendMessage(sender.tab.id, {type:"save_prompt_offer", kind}, {frameId:0}); } catch (_) {}
-        sendResponse({ok:true, prompt:true, kind});
+        const opened = await openSavePopup(sender.tab.windowId);
+        if (!opened) await markSaveBadge(sender.tab.id);
+        sendResponse({ok:true, prompt:true, kind, opened});
         return;
-      }
-      if (msg?.type === "save_prompt_dismiss" && sender.tab?.id) {
-        const offer = currentSaveOffer();
-        if (offer && offer.tabId === sender.tab.id) { offer.password = ""; saveOffer = null; }
-        sendResponse({ok:true}); return;
-      }
-      if (msg?.type === "save_prompt_mute" && sender.frameId === 0 && /^https?:\/\//.test(sender.url || "")) {
-        const origin = new URL(sender.url).origin;
-        await addExactDeny("save_prompt", origin);
-        const offer = currentSaveOffer();
-        if (offer && offer.origin === origin) { offer.password = ""; saveOffer = null; }
-        sendResponse({ok:true}); return;
-      }
-      if (msg?.type === "save_prompt_accept" && sender.tab?.id) {
-        try { await chrome.action.openPopup(); } catch (_) { /* 页面里的点击不一定带有工具栏手势。 */ }
-        sendResponse({ok:true, offer: publicSaveOffer(currentSaveOffer())}); return;
       }
       if (typeof msg?.type === 'string' && msg.type.startsWith('inline_')) {
         try { sendResponse(await handleInlineMessage(msg,sender)); }
@@ -840,7 +859,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (msg.type === "save_prompt_status") {
-        sendResponse({ok:true, offer: publicSaveOffer(currentSaveOffer())});
+        const offer = currentSaveOffer();
+        void clearSaveBadge(offer?.tabId);
+        sendResponse({ok:true, offer: publicSaveOffer(offer)});
+        return;
+      }
+      if (msg.type === "save_prompt_dismiss") {
+        dropSaveOffer();
+        sendResponse({ok:true});
+        return;
+      }
+      if (msg.type === "save_prompt_mute") {
+        const offer = currentSaveOffer();
+        if (!offer) { sendResponse({ok:false, message:"保存提示已过期，请重新提交网页上的登录表单"}); return; }
+        await addExactDeny("save_prompt", offer.origin);
+        dropSaveOffer();
+        sendResponse({ok:true});
         return;
       }
       if (msg.type === "save_prompt_commit") {
@@ -856,7 +890,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           display_name: msg.display_name ?? "",
           partition_id: msg.partition_id ?? "",
         });
-        if (resp?.ok) { offer.password = ""; saveOffer = null; await clearMetadataCache(); }
+        if (resp?.ok) { dropSaveOffer(); await clearMetadataCache(); }
         sendResponse(resp);
         return;
       }

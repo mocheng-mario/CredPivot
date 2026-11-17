@@ -302,6 +302,11 @@ fn map_extension_to_agent(
             credential_id: envelope.get("credential_id").and_then(Value::as_str).unwrap_or("").into(),
             origin: envelope.get("origin").and_then(Value::as_str).unwrap_or("").into(),
         }),
+        "credential.password_check" => Ok(AgentRequest::BrowserCredentialPasswordCheck {
+            origin: envelope.get("origin").and_then(Value::as_str).unwrap_or("").into(),
+            username: envelope.get("username").and_then(Value::as_str).unwrap_or("").into(),
+            password: envelope.get("password").and_then(Value::as_str).unwrap_or("").into(),
+        }),
         "credential.update" => Ok(AgentRequest::BrowserCredentialUpdate {
             credential_id: envelope.get("credential_id").and_then(Value::as_str).unwrap_or("").into(),
             expected_revision: envelope.get("expected_revision").and_then(Value::as_str).unwrap_or("").into(),
