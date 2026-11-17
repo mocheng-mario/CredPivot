@@ -10,7 +10,9 @@ internal object NativeAgent {
     private val activeUiOwners = AtomicReference<Set<String>>(emptySet())
     private val requestOwner = ThreadLocal<String>()
     init { System.loadLibrary("credpivot_android") }
-    external fun initialize(directory: String, temporary: String): Int
+    fun initialize(directory: String, temporary: String): Int = initializeWithDeviceName(
+        directory, temporary, "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+    private external fun initializeWithDeviceName(directory: String, temporary: String, deviceName: String): Int
     external fun start(): Int
     external fun stop(): Int
     external fun isRunning(): Int

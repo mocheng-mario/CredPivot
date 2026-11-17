@@ -133,6 +133,13 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             remote_password,
         } => {
             vault.sync_plan = None;
+            let direction = credpivot_core::sync_policy::get(&location)
+                .map_err(|_| AgentError::Vault("sync.policy.invalid".into()))?.vault;
+            if !direction.download { return Err(AgentError::Vault("sync.policy.disabled".into())); }
+            if !direction.upload && strategy.as_deref().is_some_and(|value| value != "merge") {
+                return Err(AgentError::Vault("sync.policy.mergeOnly".into()));
+            }
+            if !direction.upload && head.is_none() { return Err(AgentError::Vault("sync.errors.remoteEmpty".into())); }
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
             let config = credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
             if let Some(head) = &head {
@@ -152,7 +159,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 })
                 .transpose()?;
             let password = Zeroizing::new(remote_password);
-            let plan = sync::prepare(
+            let mut plan = sync::prepare(
                 db.conn(),
                 &config,
                 vault.vmk.as_ref().ok_or(AgentError::Locked)?,
@@ -163,6 +170,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 &password,
             )
             .map_err(vault_error)?;
+            plan.download_only = !direction.upload;
             let preview = plan.preview();
             if plan.password_updated { vault.grant_sensitive_auth(); }
             vault.sync_plan = Some(plan);
@@ -197,6 +205,13 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             }
             // 预检、备份或归档失败时保留预览；直到开始写入才消费，允许用户直接重试。
             let plan = vault.sync_plan.as_mut().ok_or(AgentError::Locked)?;
+            let direction = credpivot_core::sync_policy::get(&plan.location)
+                .map_err(|_| AgentError::Vault("sync.policy.invalid".into()))?.vault;
+            if !direction.download { return Err(AgentError::Vault("sync.policy.disabled".into())); }
+            if !direction.upload && plan.strategy != "merge" {
+                return Err(AgentError::Vault("sync.policy.mergeOnly".into()));
+            }
+            plan.download_only |= !direction.upload;
             plan.host_name = host_name.trim().to_string();
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
             let current = sync::capture(db.conn())
@@ -309,6 +324,10 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             }
         }
         AgentRequest::SyncPublishAuthorize { location, head } => {
+            if !credpivot_core::sync_policy::get(&location)
+                .map_err(|_| AgentError::Vault("sync.policy.invalid".into()))?.vault.upload {
+                return Err(AgentError::Vault("sync.policy.disabled".into()));
+            }
             let config = credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
             let preserve_previous = sync::authorize_publish(
                 vault.db.as_ref().ok_or(AgentError::Locked)?.conn(),

@@ -1,9 +1,18 @@
 const STORAGE_KEY = "browser_settings";
 const LEGACY_MERGED = "browser_settings_legacy_merged";
+let pendingSettingsWrite = Promise.resolve();
+
+function serializeSettingsWrite(action) {
+  const result = pendingSettingsWrite.then(action);
+  pendingSettingsWrite = result.catch(() => {});
+  return result;
+}
 
 export function defaultBrowserSettings() {
   return {
     version: 1,
+    updated_at_ms: 0,
+    device_name: "",
     simplify_single_confirmation: true,
     passkey: {default_enabled: true, allow: [], deny: []},
     fill: {default_enabled: true, allow: [], deny: []},
@@ -31,6 +40,8 @@ export function normalizeBrowserSettings(value) {
   });
   return {
     version: 1,
+    updated_at_ms: Number.isSafeInteger(source.updated_at_ms) && source.updated_at_ms >= 0 ? source.updated_at_ms : 0,
+    device_name: typeof source.device_name === "string" ? source.device_name : "",
     simplify_single_confirmation: source.simplify_single_confirmation !== false,
     passkey: policy(source.passkey),
     fill: policy(source.fill),
@@ -167,20 +178,47 @@ async function mirrorExactPasskeyDenies(settings) {
 export async function readBrowserSettings() {
   const stored = await chrome.storage.local.get([STORAGE_KEY, "passkey_enabled_sites", "inline_hidden_sites", LEGACY_MERGED]);
   const settings = normalizeBrowserSettings(stored[STORAGE_KEY]);
+  if (stored[STORAGE_KEY] && !Object.hasOwn(stored[STORAGE_KEY], "updated_at_ms")) {
+    settings.updated_at_ms = Date.now();
+    await chrome.storage.local.set({[STORAGE_KEY]: settings});
+  }
   if (stored[LEGACY_MERGED]) return settings;
   const changed = mergeLegacy(settings, stored);
+  if (changed) settings.updated_at_ms = Math.max(Date.now(), settings.updated_at_ms + 1);
   await chrome.storage.local.set({[LEGACY_MERGED]: true, ...(changed ? {[STORAGE_KEY]: settings} : {})});
   if (changed) await mirrorExactPasskeyDenies(settings);
   return settings;
 }
 
 export async function writeBrowserSettings(settings) {
-  const normalized = normalizeBrowserSettings(settings);
-  const error = settingsError(normalized);
-  if (error) throw new Error(error);
-  await chrome.storage.local.set({[STORAGE_KEY]: normalized});
-  await mirrorExactPasskeyDenies(normalized);
-  return normalized;
+  return serializeSettingsWrite(async () => {
+    const normalized = normalizeBrowserSettings(settings);
+    const error = settingsError(normalized);
+    if (error) throw new Error(error);
+    const current = await readBrowserSettings();
+    normalized.updated_at_ms = Math.max(Date.now(), current.updated_at_ms + 1);
+    normalized.device_name = "";
+    await chrome.storage.local.set({[STORAGE_KEY]: normalized});
+    await mirrorExactPasskeyDenies(normalized);
+    return normalized;
+  });
+}
+
+// 同步返回值保留来源时间；请求期间若发生本地编辑，交给下一次交换处理。
+export async function acceptBrowserSettings(document, expected) {
+  return serializeSettingsWrite(async () => {
+    const current = await readBrowserSettings();
+    if (JSON.stringify(current) !== JSON.stringify(expected)) return false;
+    const settings = normalizeBrowserSettings({...document.settings,
+      updated_at_ms: document.updated_at_ms, device_name: document.device_name});
+    const error = settingsError(settings);
+    if (error) throw new Error(error);
+    if (JSON.stringify(settings) !== JSON.stringify(current)) {
+      await chrome.storage.local.set({[STORAGE_KEY]: settings});
+      await mirrorExactPasskeyDenies(settings);
+    }
+    return true;
+  });
 }
 
 export async function addExactDeny(section, origin) {

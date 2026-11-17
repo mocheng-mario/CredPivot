@@ -139,7 +139,7 @@ fn native_host_request_forbidden(req: &AgentRequest) -> bool {
         | AgentRequest::BrowserTotpCode { .. } | AgentRequest::BrowserMfaSuggest { .. }
         | AgentRequest::CredentialFillPrepare { .. } | AgentRequest::CredentialFillConsume { .. }
         | AgentRequest::PasskeyBegin { .. } | AgentRequest::PasskeyPoll { .. } | AgentRequest::PasskeyCancel { .. }
-        | AgentRequest::PasskeySitesReport { .. }
+        | AgentRequest::PasskeySitesReport { .. } | AgentRequest::BrowserSettingsSync { .. }
         | AgentRequest::BrowserMfaBegin { .. } | AgentRequest::BrowserMfaPoll { .. } | AgentRequest::BrowserMfaCancel { .. }
         | AgentRequest::CancelRequest { .. })
 }
@@ -417,6 +417,8 @@ async fn handle_request_inner(
         | AgentRequest::UnlockLocal { .. } | AgentRequest::VerifyMasterPassword { .. }
         | AgentRequest::SensitiveAuthGrant | AgentRequest::ExtensionGateGrant { .. }
         | AgentRequest::AppSettingsGet | AgentRequest::AppSettingsBackup | AgentRequest::AppSettingsSet { .. }
+        | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. }
+        | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
         | AgentRequest::SyncPreviewPage { .. }
         | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect
@@ -434,6 +436,8 @@ async fn handle_request_inner(
     }
     // 连接、取消及周期状态查询必须保持轻量；恢复点已有独立定时任务，不能挡住验证弹窗。
     if !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
+        | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
+        | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
         | AgentRequest::ExtensionConnect { .. } | AgentRequest::ExtensionGateCancel { .. }
         | AgentRequest::ExtensionGateGrant { .. } | AgentRequest::SensitiveAuthGrant
         | AgentRequest::LocalUnlockPolicySet { .. } | AgentRequest::LocalUnlockMaterial
@@ -798,6 +802,60 @@ async fn handle_request_inner(
             v.touch_activity();
             AgentResponse::ok(json!({"resolved":true}))
         }
+        AgentRequest::SyncPolicyGet { location } => {
+            match credpivot_core::sync_policy::get(&location) {
+                Ok(policy) => AgentResponse::ok(json!({"policy": policy, "path": credpivot_core::sync_policy::path()})),
+                Err(e) => AgentResponse::err("bad_settings", e.to_string()),
+            }
+        }
+        AgentRequest::SyncPolicySet { location, policy } => {
+            match credpivot_core::sync_policy::set(&location, policy.clone()) {
+                Ok(()) => {
+                    st.vault.lock().await.sync_plan = None;
+                    AgentResponse::ok(json!({"policy": policy}))
+                }
+                Err(e) => AgentResponse::err("bad_settings", e.to_string()),
+            }
+        }
+        AgentRequest::SettingsSyncGet { kind } => {
+            match credpivot_core::settings_sync::read_settings_document(&kind) {
+                Ok(document) => AgentResponse::ok(json!({"document": document,
+                    "path": if kind == "browser" { credpivot_core::settings_sync::browser_settings_path() } else { credpivot_core::app_settings_path() }})),
+                Err(_) => AgentResponse::err("settings_read", "设置文件无法读取或内容无效"),
+            }
+        }
+        AgentRequest::BrowserSettingsSync { document } => {
+            let result = match document {
+                Some(document) => credpivot_core::settings_sync::apply_settings_document("browser", document, true).map(Some),
+                None => credpivot_core::settings_sync::read_settings_document("browser"),
+            };
+            match result {
+                Ok(document) => AgentResponse::ok(json!({"document": document})),
+                Err(_) => AgentResponse::err("settings_write", "浏览器设置保存失败，请检查 App 中的配置源文件"),
+            }
+        }
+        AgentRequest::SettingsSyncApply { kind, document } => {
+            let mut v = st.vault.lock().await;
+            if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            let enabled = credpivot_core::read_app_settings().ok().and_then(|settings| settings.webdav)
+                .and_then(|settings| credpivot_core::sync_policy::get(&settings.location).ok())
+                .and_then(|policy| policy.direction(&kind).ok()).is_some_and(|direction| direction.download);
+            if !enabled { return AgentResponse::err("sync_error", "sync.policy.disabled"); }
+            let old = credpivot_core::effective_app_settings();
+            let document = match credpivot_core::settings_sync::apply_settings_document(&kind, document, false) {
+                Ok(document) => document,
+                Err(_) => return AgentResponse::err("settings_write", "同步设置保存失败，原设置未变更"),
+            };
+            let next = credpivot_core::effective_app_settings();
+            let security_changed = old.security_differs(&next);
+            if kind == credpivot_core::settings_sync::app_kind() { v.apply_settings(next.clone()); }
+            let locked = v.idle_expired();
+            if locked { v.lock(); }
+            drop(v);
+            if security_changed || locked { revoke_extension_gate(st); }
+            if locked { st.pending_ssh_sessions.clear(); }
+            AgentResponse::ok(json!({"document": document, "settings": next}))
+        }
         AgentRequest::AppSettingsGet => {
             let warning = if credpivot_core::read_app_settings().is_err() {
                 "配置文件无法读取或内容无效，当前使用保守设置；请修正后重新加载，或恢复默认并保存。"
@@ -839,6 +897,10 @@ async fn handle_request_inner(
             if credpivot_core::write_app_settings(&settings).is_err() {
                 return AgentResponse::err("settings_write", "配置保存失败，原配置未变更");
             }
+            settings = match credpivot_core::read_app_settings() {
+                Ok(settings) => settings,
+                Err(_) => return AgentResponse::err("settings_read", "配置已保存，但无法重新读取，请重新加载设置"),
+            };
             v.apply_settings(settings.clone());
             let locked = v.idle_expired();
             if locked { v.lock(); }

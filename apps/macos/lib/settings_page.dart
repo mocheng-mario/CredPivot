@@ -46,6 +46,8 @@ class _SettingsPageState extends State<SettingsPage> {
   Map<String, dynamic> _defaults = {};
   Map<String, dynamic> _login = {};
   String _path = '';
+  String _browserSettingsPath = '', _browserSettingsError = '';
+  Map<String, dynamic> _browserSource = {}, _appSource = {};
   String _vaultPath = '';
   String _warning = '';
   String _message = '';
@@ -140,9 +142,11 @@ class _SettingsPageState extends State<SettingsPage> {
     ]),
     'browser': (title: 'settings.build.title.item9', icon: Icons.language_rounded, terms: [
       'settings.build.description.item4', 'browser.build.text.item9', 'settings.build.text.item51', 'chrome_extension_id',
+      'settings.sync.browser', 'settings.sync.device', 'settings.sync.updated', 'browser-settings.json',
     ]),
     'config': (title: 'settings.build.title.item10', icon: Icons.data_object_rounded, terms: [
       'settings.build.description.item5', 'settings.json',
+      'settings.sync.device', 'settings.sync.updated',
     ]),
   };
 
@@ -259,6 +263,7 @@ class _SettingsPageState extends State<SettingsPage> {
       _numbers[key] = TextEditingController();
     }
     _load();
+    AgentBridge.settingsChanges.addListener(_sourcesChanged);
   }
 
   @override
@@ -275,6 +280,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    AgentBridge.settingsChanges.removeListener(_sourcesChanged);
     for (final controller in _numbers.values) {
       controller.dispose();
     }
@@ -346,6 +352,7 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final payload = await AgentBridge.fetchAppSettings();
       final login = await AgentBridge.loginItemStatus();
+      await _refreshSources();
       await _refreshSshStatus();
       if (!mounted) return;
       setState(() {
@@ -363,6 +370,53 @@ class _SettingsPageState extends State<SettingsPage> {
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  void _sourcesChanged() {
+    if (!widget.active) return;
+    if (!_busy && !_dirty) { _load(); } else { _refreshSources(); }
+  }
+
+  Future<void> _refreshSources() async {
+    for (final kind in ['browser', 'macos']) {
+      try {
+        final value = AgentBridge.payloadOf(await AgentBridge.request({'type': 'settings_sync_get', 'kind': kind}));
+        if (!mounted) return;
+        setState(() {
+          final document = Map<String, dynamic>.from(value['document'] as Map? ?? {});
+          if (kind == 'browser') {
+            _browserSource = document;
+            _browserSettingsPath = value['path']?.toString() ?? '';
+            _browserSettingsError = '';
+          } else { _appSource = document; }
+        });
+      } catch (_) {
+        if (mounted && kind == 'browser') setState(() => _browserSettingsError = tr('settings.sync.readFailed'));
+      }
+    }
+  }
+
+  Widget _sourceMetadata(Map<String, dynamic> source) {
+    final time = (source['updated_at_ms'] as num?)?.toInt() ?? 0;
+    final device = source['device_name']?.toString() ?? '';
+    return appFieldRows([
+      AppFieldRow(label: tr('settings.sync.device'), child: SelectableText(device.isEmpty ? '—' : device)),
+      AppFieldRow(label: tr('settings.sync.updated'), child: SelectableText(time > 0
+          ? DateTime.fromMillisecondsSinceEpoch(time).toLocal().toString().split('.').first
+          : tr('settings.sync.unmodified'))),
+    ]);
+  }
+
+  Future<void> _showBrowserSource() async {
+    await _refreshSources();
+    if (!mounted) return;
+    await showDialog<void>(context: context, builder: (context) => AlertDialog(
+      title: const LText('settings.sync.source'),
+      content: SizedBox(width: appEditDialogWidth(context), child: SingleChildScrollView(
+        child: SelectableText(_browserSettingsError.isNotEmpty ? _browserSettingsError :
+          _browserSource.isEmpty ? tr('settings.sync.noBrowser') : const JsonEncoder.withIndent('  ').convert(_browserSource)))),
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.close'))],
+    ));
   }
 
   Future<void> _reload() async {
@@ -509,7 +563,8 @@ class _SettingsPageState extends State<SettingsPage> {
       final trustedRepositories = sshGitRules(_trustedGitRepositories);
       final current = await AgentBridge.fetchAppSettings();
       if (!mounted) return;
-      Map<String, dynamic> general(Map<String, dynamic> value) => Map<String, dynamic>.from(value)..removeWhere((key, _) => key.startsWith('shortcut_'));
+      Map<String, dynamic> general(Map<String, dynamic> value) => Map<String, dynamic>.from(value)
+        ..removeWhere((key, _) => key.startsWith('shortcut_') || key == 'updated_at_ms' || key == 'device_name');
       if (jsonEncode(general(Map<String, dynamic>.from(current['settings'] as Map))) != jsonEncode(general(_saved))) {
         setState(() => _message = tr('settings.save.status'));
         return;
@@ -943,13 +998,30 @@ class _SettingsPageState extends State<SettingsPage> {
                                   ? null : tr('settings.build.text.item52'),
                         ),
                       ),
+                      AppFieldRow(label: tr('settings.sync.browser'), help: tr('settings.sync.browserHelp'),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                          if (_browserSettingsError.isNotEmpty) AppNotice(_browserSettingsError),
+                          if (_browserSource.isEmpty && _browserSettingsError.isEmpty) const LText('settings.sync.noBrowser'),
+                          _sourceMetadata(_browserSource),
+                          if (_browserSettingsPath.isNotEmpty) SelectableText(_browserSettingsPath, style: Theme.of(context).textTheme.bodySmall),
+                          const SizedBox(height: 8),
+                          Wrap(spacing: 8, children: [
+                            OutlinedButton.icon(onPressed: _showBrowserSource, icon: const Icon(Icons.data_object), label: const LText('settings.sync.source')),
+                            IconButton(onPressed: _refreshSources, tooltip: tr('common.refresh'), icon: const Icon(Icons.refresh)),
+                          ]),
+                        ])),
                     ]))),
                 _section('config', AppPanel(
                     title: tr('settings.build.title.item10'),
                     subtitle: tr('settings.build.description.item5'),
                     icon: Icons.data_object_rounded,
-                    child: SelectableText(_path,
-                        style: Theme.of(context).textTheme.bodySmall))),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      SelectableText(_path, style: Theme.of(context).textTheme.bodySmall),
+                      _sourceMetadata(_appSource),
+                      const LText('settings.sync.appHelp'),
+                      Align(alignment: Alignment.centerLeft, child: IconButton(onPressed: _refreshSources,
+                        tooltip: tr('common.refresh'), icon: const Icon(Icons.refresh))),
+                    ]))),
         if (_search.text.trim().isNotEmpty && !_sections.keys.any(_matchesSection))
           AppPanel(title: 'settings.search.emptyTitle', subtitle: 'settings.search.emptyHelp',
             child: Align(alignment: Alignment.centerLeft, child: TextButton.icon(

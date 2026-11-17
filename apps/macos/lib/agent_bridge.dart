@@ -21,6 +21,8 @@ class AgentBridge {
   static void Function()? onAppForeground;
   static final vaultChanges = ValueNotifier<int>(0);
   static void notifyVaultChanged() => vaultChanges.value++;
+  static final settingsChanges = ValueNotifier<int>(0);
+  static void notifySettingsChanged() => settingsChanges.value++;
 
   static String passkeySiteLabel(Map<String, dynamic>? sites, Object? rpId) {
     if (sites == null) return tr('passkey.site.unknown');
@@ -246,8 +248,9 @@ class AgentBridge {
     return await _channel.invokeMethod<bool>('unlockPassword', password) ?? false;
   }
 
-  static Future<bool> unlockWithTouchId() async {
-    return await _channel.invokeMethod<bool>('unlockTouchId') ?? false;
+  static Future<bool> unlockWithTouchId({bool automatic = false}) async {
+    final method = Platform.isAndroid && automatic ? 'unlockTouchIdAutomatically' : 'unlockTouchId';
+    return await _channel.invokeMethod<bool>(method) ?? false;
   }
 
   /// 身份验证按用户配置限时复用，过期后优先 Touch ID、可回退主密码。

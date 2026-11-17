@@ -122,8 +122,14 @@ class MainActivity : FlutterActivity() {
                 NativeAgent.call("unlock_password", "password" to call.arguments)
                 verification.persistPolicy(); true
             }
-            call.method == "unlockTouchId" || call.method == "authenticateTouchId" || call.method == "enableBiometric" -> {
-                verification.authenticate(call.method, call.arguments as? String ?: "验证 CredPivot 身份", result)
+            call.method == "unlockTouchId" || call.method == "unlockTouchIdAutomatically" || call.method == "authenticateTouchId" || call.method == "enableBiometric" -> {
+                val automatic = call.method == "unlockTouchIdAutomatically"
+                verification.authenticate(if (automatic) "unlockTouchId" else call.method,
+                    call.arguments as? String ?: "验证 CredPivot 身份", result, automatic = automatic)
+            }
+            call.method == "cancelAuthentication" -> {
+                verification.cancelAuthentication()
+                result.success(null)
             }
             call.method == "disableBiometric" -> work(result) {
                 NativeAgent.call("sync_control_authorize")

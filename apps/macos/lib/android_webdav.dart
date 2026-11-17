@@ -149,9 +149,29 @@ class AndroidWebDav {
       'interval_seconds': interval, 'daily_history_count': count, 'automatic': args['automatic'] != false};
   }
 
+  Future<Map<String, dynamic>> _scopePolicy(Map<String, dynamic> config) async {
+    final draft = config['_sync_policy'];
+    final raw = draft ?? (await _agent({'type': 'sync_policy_get', 'location': config['location']}))['policy'];
+    if (raw is! Map) _fail('sync.policy.invalid');
+    final policy = Map<String, dynamic>.from(raw);
+    for (final kind in ['vault', 'browser', 'macos', 'android']) {
+      final value = policy[kind];
+      if (value is! Map || value['download'] is! bool || value['upload'] is! bool ||
+          (value['upload'] == true && value['download'] != true)) _fail('sync.policy.invalid');
+    }
+    return policy;
+  }
+  Future<bool> _scopeAllowed(Map<String, dynamic> config, {required bool writing}) async {
+    final policy = await _scopePolicy(config), direction = writing ? 'upload' : 'download';
+    final scope = config['_sync_scope'] ?? 'vault';
+    if (scope == 'connection') return !writing || policy.values.any((v) => (v as Map)[direction] == true);
+    return (policy[scope] as Map?)?[direction] == true;
+  }
+
   Future<_DavReply> _request(Map<String, dynamic> config, String path, int epoch,
       {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024 * 1024,
       Map<String, dynamic>? publishing}) async {
+    if (!await _scopeAllowed(config, writing: !['GET', 'HEAD', 'PROPFIND'].contains(method))) _fail('sync.policy.disabled');
     if (_bootstrapRead && method != 'GET') _fail('sync.errors.operation');
     await _check(epoch, publishing: publishing);
     final location = config['location'] as String;
@@ -467,7 +487,7 @@ class AndroidWebDav {
       if (reply.status != 200) _fail('sync.errors.format');
       final head = _json(reply);
       String? tag;
-      if (_bootstrapRead) { try { tag = _tag(reply); } on PlatformException { tag = null; } }
+      if (_bootstrapRead || !await _scopeAllowed(config, writing: true)) { try { tag = _tag(reply); } on PlatformException { tag = null; } }
       else { tag = _tag(reply); }
       final snapshot = await _request(config, _snapshot(head), epoch);
       if (snapshot.status == 404 && attempt < 2) continue;
@@ -710,6 +730,53 @@ class AndroidWebDav {
     }
   }
 
+  Future<Map<String, dynamic>> _syncSettings(Map<String, dynamic> original, int epoch) async {
+    const kind = 'android';
+    final failed = <String>[], newer = <String>[];
+    Map<String, dynamic>? app;
+    try {
+      final config = {...original, '_sync_scope': kind};
+      if (!await _scopeAllowed(config, writing: false)) return {'failed': failed, 'local_newer': newer};
+      const path = 'settings/android.json';
+      final remote = await _request(config, path, epoch, limit: 4 * 1024 * 1024);
+      if (![200, 404].contains(remote.status)) _fail('sync.errors.settingsRead');
+      var document = (await _agent({'type': 'settings_sync_get', 'kind': kind}))['document'] as Map?;
+      Map<String, dynamic>? remoteDocument;
+      if (remote.status == 200) {
+        remoteDocument = _json(remote);
+        final applied = await _agent({'type': 'settings_sync_apply', 'kind': kind, 'document': remoteDocument});
+        document = applied['document'] as Map?;
+        app = Map<String, dynamic>.from(applied['settings'] as Map);
+      }
+      if (document == null) return {'failed': failed};
+      final text = jsonEncode(_sorted(document));
+      if (remoteDocument != null && text == jsonEncode(_sorted(remoteDocument))) {
+        return {'failed': failed, if (app != null) 'app_settings': app};
+      }
+      if (!await _scopeAllowed(config, writing: true)) {
+        if (remoteDocument != null) newer.add(kind);
+        return {'failed': failed, 'local_newer': newer, if (app != null) 'app_settings': app};
+      }
+      await _directory(config, 'settings/', epoch);
+      final bytes = utf8.encode(text);
+      if (remote.status == 404) {
+        final staged = '.credpivot-probe-${_nonce()}';
+        try {
+          await _unique(config, staged, bytes, epoch);
+          final moved = await _move(config, staged, path, epoch);
+          if (moved.status != 201) _fail('sync.errors.remoteChanged');
+        } finally { try { await _request(config, staged, epoch, method: 'DELETE', limit: 1024); } catch (_) {} }
+      } else {
+        final uploaded = await _request(config, path, epoch, method: 'PUT', body: bytes,
+          headers: {'If-Match': _tag(remote), 'Content-Type': 'application/json'}, limit: 1024);
+        if (![200, 201, 204].contains(uploaded.status)) _fail('sync.errors.settingsWrite');
+      }
+      final visible = await _request(config, path, epoch, limit: 4 * 1024 * 1024);
+      if (visible.status != 200 || !_same(visible.body, bytes)) _fail('sync.errors.integrity');
+    } catch (_) { failed.add(kind); }
+    return {'failed': failed, 'local_newer': newer, if (app != null) 'app_settings': app};
+  }
+
   Future<Map<String, dynamic>> invoke(String method, [Map<String, dynamic>? arguments]) async {
     if (method == 'webdavCancel' || method == 'webdavTestCancel') {
       cancel(reason: method == 'webdavTestCancel' ? 'sync.test.cancelled' : 'sync.errors.locked');
@@ -726,7 +793,7 @@ class AndroidWebDav {
         final draft = await _normalize(args);
         final password = args['password']?.toString() ?? '';
         if (password.isEmpty) _fail('sync.errors.passwordMissing');
-        return {...await _read({...draft, '_password': password}, args, epoch), 'configuration': draft};
+        return {...await _read({...draft, '_password': password, '_sync_policy': args['sync_policy']}, args, epoch), 'configuration': draft};
       }
       final settings = await _settings();
       var config = Map<String, dynamic>.from(settings['webdav'] as Map? ?? {});
@@ -750,14 +817,26 @@ class AndroidWebDav {
         final shouldVerify = args['verify'] is bool ? args['verify'] as bool
             : supplied.isNotEmpty || config['location'] != next['location'] || config['provider'] != next['provider'];
         if (method == 'webdavTest' || shouldVerify) {
-          await _probe({...next, '_password': password}, epoch, checks);
+          final draft = {...next, '_password': password, '_sync_policy': args['sync_policy'], '_sync_scope': 'connection'};
+          if (await _scopeAllowed(draft, writing: true)) { await _probe(draft, epoch, checks); }
+          else {
+            await _directory(draft, '', epoch, create: false);
+            checks.add({'key': 'readOnly', 'passed': true});
+          }
         }
         if (method == 'webdavTest') { _verifiedLocation = null; return {'ok': true, 'checks': checks, 'initial_creation': 'move'}; }
         await _check(epoch);
+        final oldPolicy = (await _agent({'type': 'sync_policy_get', 'location': next['location']}))['policy'];
         await _channel.invokeMethod('androidSecureWrite', {'location': next['location'], 'password': password});
         settings['webdav'] = next;
-        try { await _agent({'type': 'app_settings_set', 'settings': settings}); }
-        catch (_) { await _channel.invokeMethod('androidSecureWrite', {'location': next['location'], 'password': old}); rethrow; }
+        try {
+          if (args['sync_policy'] != null) await _agent({'type': 'sync_policy_set', 'location': next['location'], 'policy': args['sync_policy']});
+          await _agent({'type': 'app_settings_set', 'settings': settings});
+        } catch (_) {
+          try { await _agent({'type': 'sync_policy_set', 'location': next['location'], 'policy': oldPolicy}); }
+          finally { await _channel.invokeMethod('androidSecureWrite', {'location': next['location'], 'password': old}); }
+          rethrow;
+        }
         return {...next, 'password_saved': true};
       }
       if (config.isEmpty) _fail('sync.errors.configuration');
@@ -765,6 +844,7 @@ class AndroidWebDav {
       if (method == 'webdavRead') return await _read(config, args, epoch);
       if (method == 'webdavPublish') return await _publish(config, args, epoch);
       if (method == 'webdavCleanup') return await _cleanup(config, args, epoch);
+      if (method == 'webdavSyncSettings') return await _syncSettings(config, epoch);
       _fail('sync.errors.operation');
     } on PlatformException catch (error) {
       await _logFailure(method, error);

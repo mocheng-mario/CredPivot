@@ -21,6 +21,7 @@ import 'shortcuts_page.dart';
 import 'vault_tools.dart';
 import 'vault_transfer_tools.dart';
 import 'webdav_sync.dart';
+import 'sync_scopes.dart';
 import 'webdav_bootstrap.dart';
 import 'vault_setup.dart';
 import 'credential_partitions.dart';
@@ -500,7 +501,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
       return;
     }
     if (!await _guardAgent(tr('vault.createVault.text.item2'))) return;
+    if (!mounted) return;
+    final scopes = await chooseSavedSyncScopes(context);
+    if (scopes == null || !mounted) return;
     await _run(tr('vault.createVault.text.item2'), () async {
+      await saveSyncScopes('', scopes);
       final recovery = await AgentBridge.vaultCreate(pw);
       Object? hostNameError;
       try {

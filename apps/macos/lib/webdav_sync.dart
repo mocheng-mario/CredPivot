@@ -8,12 +8,21 @@ import 'app_ui.dart';
 import 'credential_confirm.dart';
 import 'touch_id_gate.dart';
 import 'android_webdav.dart';
+import 'sync_scopes.dart';
 
 /// 生命周期属于 App，而非侧边栏页面；离开同步页后仍可同步，锁定则取消网络操作。
 class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   static final instance = WebDavSync();
   static const _channel = MethodChannel('credpivot/agent');
   Map<String, dynamic> settings = {}, status = {}, preview = {};
+  Map<String, dynamic> policy = defaultSyncScopes();
+  Map<String, dynamic>? scopeDraft;
+  String scopeSaveError = '';
+  bool get scopesChanged => scopeDraft != null && !sameSyncScopes(scopeDraft!, policy);
+  bool get vaultDownload => scopeEnabled(policy, 'vault', 'download');
+  bool get vaultUpload => scopeEnabled(policy, 'vault', 'upload');
+  bool get anyDownload => syncScopeNames.keys.any((kind) => scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
+  bool get settingsDownload => syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   Map<String, dynamic>? _remote;
   bool unlocked = false, busy = false, _started = false, _attention = false;
   bool _interacting = false;
@@ -24,6 +33,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   Timer? _timer;
   String error = '', backupPath = '', remoteBackupPath = '';
   String cleanupNotice = '';
+  String settingsNotice = '';
   String progress = '', lastResult = '';
   Map<String, dynamic>? errorRecord;
   Future<void> Function(String message)? onFailure;
@@ -100,12 +110,15 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       preview = {};
       status = {};
       settings = {};
+      scopeDraft = null;
+      scopeSaveError = '';
       _remote = null;
       error = '';
       errorRecord = null;
       backupPath = '';
       remoteBackupPath = '';
       cleanupNotice = '';
+      settingsNotice = '';
       progress = '';
       lastResult = '';
       _attention = false;
@@ -134,17 +147,26 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (!unlocked) return;
     final epoch = _epoch;
     final nextSettings = await _native('webdavSettings');
+    final nextPolicy = await loadSyncScopes(nextSettings['location']?.toString() ?? '');
     final nextStatus = await _agent({'type': 'sync_status'});
     final hostInfo = await AgentBridge.syncHostInfo();
     if (epoch != _epoch || !unlocked) return;
     if (settings['location'] != nextSettings['location']) {
+      scopeDraft = null;
+      scopeSaveError = '';
       _remote = null;
       preview = {};
       cleanupNotice = '';
+      settingsNotice = '';
       _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
       _retryAfter = _serverRetryAfter;
     }
     settings = nextSettings;
+    policy = nextPolicy;
+    if (scopeDraft != null && sameSyncScopes(scopeDraft!, policy)) {
+      scopeDraft = null;
+      scopeSaveError = '';
+    }
     status = {...nextStatus, ...hostInfo};
     notifyListeners();
   }
@@ -153,34 +175,32 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (!unlocked ||
         busy ||
         _showingFailure ||
-        !connected ||
+        !configured ||
+        !anyDownload ||
         settings['automatic'] != true ||
-        _attention ||
         _interacting ||
-        needsPassword ||
-        hasPreview ||
         DateTime.now().isBefore(_due) ||
         DateTime.now().isBefore(_retryAfter)) {
       return;
     }
-    check();
+    if (!vaultDownload || !connected || _attention || needsPassword || hasPreview) {
+      if (settingsDownload) _run(_syncSettings, vaultOperation: false);
+    } else { check(); }
   }
 
-  Future<void> _run(Future<void> Function(int epoch) action) async {
+  Future<void> _run(Future<void> Function(int epoch) action, {bool vaultOperation = true}) async {
     if (busy || !unlocked || _showingFailure) return;
     busy = true;
-    error = '';
-    errorRecord = null;
+    if (vaultOperation) { error = ''; errorRecord = null; lastResult = ''; }
     progress = 'sync.progress.working';
-    lastResult = '';
     notifyListeners();
     final epoch = _epoch;
     var failed = false;
     try {
       await action(epoch);
-      if (epoch == _epoch) {
+      if (epoch == _epoch && vaultOperation) {
         _failures = 0;
-        _attention = false;
+        if (vaultOperation) _attention = false;
         // 清理虽不影响同步成功，但服务端限流仍约束整条连接，不能在成功收尾时清掉。
         _retryAfter = _serverRetryAfter;
       }
@@ -328,25 +348,66 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> prepareInitial(String strategy, String remotePassword) =>
       _run((epoch) async {
-        await _native('webdavProbe');
-        if (epoch == _epoch) {
-          await _prepare(epoch,
-              strategy: strategy, remotePassword: remotePassword);
-        }
+        try {
+          if (vaultUpload) await _native('webdavProbe');
+          if (epoch == _epoch) {
+            await _prepare(epoch,
+                strategy: strategy, remotePassword: remotePassword);
+          }
+        } finally { await _syncSettings(epoch); }
       });
   Future<void> confirmPasswordChange(String password) => _run((epoch) async {
-        await _prepare(epoch, remotePassword: password);
-        if (epoch == _epoch) await refresh();
+        try {
+          await _prepare(epoch, remotePassword: password);
+          if (epoch == _epoch) await refresh();
+        } finally { await _syncSettings(epoch); }
       });
   Future<void> check() => _run((epoch) async {
         _attention = false;
-        await refresh();
-        if (!connected || epoch != _epoch) return;
-        await _prepare(epoch);
-        if (epoch == _epoch && hasPreview && conflicts.isEmpty) {
-          await _apply(epoch);
-        }
+        try {
+          await refresh();
+          if (vaultDownload && connected && epoch == _epoch && !hasPreview) {
+            await _prepare(epoch);
+            if (epoch == _epoch && hasPreview && conflicts.isEmpty) await _apply(epoch);
+          }
+        } finally { await _syncSettings(epoch); }
       });
+
+  void updateScopes(Map<String, dynamic> selected) {
+    scopeDraft = sameSyncScopes(selected, policy) ? null : selected;
+    scopeSaveError = '';
+    notifyListeners();
+  }
+
+  void discardScopes() {
+    scopeDraft = null;
+    scopeSaveError = '';
+    notifyListeners();
+  }
+
+  Future<bool> saveScopes() async {
+    final selected = scopeDraft;
+    final location = settings['location'];
+    if (!scopesChanged || selected == null || location is! String || busy || !unlocked) return false;
+    var saved = false;
+    scopeSaveError = '';
+    await _run((epoch) async {
+      await _native('webdavCancel');
+      if (epoch != _epoch || !unlocked) return;
+      await saveSyncScopes(location, selected);
+      if (epoch != _epoch || !unlocked) return;
+      policy = selected;
+      scopeDraft = null;
+      saved = true;
+      preview = {}; _remote = null; _attention = false;
+      await refresh();
+    });
+    if (!saved && unlocked) scopeSaveError = error;
+    _due = DateTime.now();
+    notifyListeners();
+    return saved;
+  }
+
   Future<void> choose(String key, String side) async {
     if (busy || !hasPreview) return;
     final updated = {...decisions, key: side};
@@ -393,7 +454,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> apply() => _run(_apply);
+  Future<void> apply() => _run((epoch) async {
+    try { await _apply(epoch); } finally { await _syncSettings(epoch); }
+  });
 
   Future<void> cancelPreview() => _run((epoch) async {
         await _agent({'type': 'sync_cancel'});
@@ -455,6 +518,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (epoch == _epoch &&
         unlocked &&
         connected &&
+        vaultUpload &&
         status['pending_upload'] == false &&
         cleanupHead is Map &&
         cleanupTag is String) {
@@ -484,6 +548,28 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _syncSettings(int epoch) async {
+    if (!settingsDownload) { settingsNotice = ''; return; }
+    if (configured && epoch == _epoch && unlocked) {
+      try {
+        progress = 'settings.sync.progress';
+        notifyListeners();
+        final result = await _native('webdavSyncSettings');
+        if (epoch != _epoch || !unlocked) return;
+        final failed = (result['failed'] as List? ?? []).map((kind) => tr(syncScopeNames[kind] ?? 'settings.sync.macos')).join('、');
+        final newer = (result['local_newer'] as List? ?? []).map((kind) => tr(syncScopeNames[kind] ?? 'settings.sync.macos')).join('、');
+        settingsNotice = [if (failed.isNotEmpty) tr('settings.sync.failed', args: {'files': failed}),
+          if (newer.isNotEmpty) tr('sync.scope.localNewer', args: {'files': newer})].join('\n');
+        final app = result['app_settings'];
+        if (app is Map) AppPresentation.instance.apply(Map<String, dynamic>.from(app));
+        AgentBridge.notifySettingsChanged();
+        if (lastResult.isEmpty && failed.isEmpty) lastResult = tr('sync.scope.settingsDone');
+      } catch (_) {
+        if (epoch == _epoch && unlocked) settingsNotice = tr('settings.sync.unavailable');
+      }
+    }
+  }
+
   Future<void> pause(bool automatic) => _run((epoch) async {
         final saved =
             await _native('webdavSave', {...settings, 'automatic': automatic});
@@ -503,6 +589,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           backupPath = '';
           remoteBackupPath = '';
           cleanupNotice = '';
+          settingsNotice = '';
           lastResult = '';
         }
       });
@@ -515,6 +602,12 @@ class WebDavSyncPage extends StatelessWidget {
   static Future<Map<String, dynamic>?> configurationDraft(BuildContext context, {bool bootstrap = false, Map<String, dynamic>? initialSettings}) async {
     final sync = WebDavSync.instance;
     final stored = initialSettings ?? (bootstrap ? <String, dynamic>{} : sync.settings);
+    final chosenPolicy = !bootstrap && sync.configured
+      ? Map<String, dynamic>.from(sync.policy)
+      : stored['sync_policy'] is Map
+      ? await chooseSyncScopes(context, Map<String, dynamic>.from(stored['sync_policy'] as Map), requireVaultDownload: bootstrap)
+      : await chooseSavedSyncScopes(context, location: stored['location']?.toString() ?? '', requireVaultDownload: bootstrap);
+    if (chosenPolicy == null || !context.mounted) return null;
     final server = TextEditingController(
         text: stored['server_url']?.toString() ?? '');
     final existing = Uri.tryParse(server.text);
@@ -555,6 +648,7 @@ class WebDavSyncPage extends StatelessWidget {
       hasTested = false;
     }
     Map<String, dynamic> draftValues() => {
+          'sync_policy': chosenPolicy,
           'provider': provider,
           'server_url': server.text.trim(),
           'port': port.text.trim(),
@@ -1013,7 +1107,7 @@ class WebDavSyncPage extends StatelessWidget {
                                     // 确认和身份验证完成前保留表单；取消时继续编辑当前草稿。
                                     if (!bootstrap && !await requireTouchId(ctx, reason: 'sync.auth.configure')) return;
                                     if (!ctx.mounted || (!bootstrap && !sync.unlocked)) return;
-                                    Navigator.pop(ctx, {...draftValues(), 'verify': !hasTested});
+                                    Navigator.pop(ctx, {...draftValues(), 'sync_policy': chosenPolicy, 'verify': !hasTested});
                                   } finally {
                                     if (ctx.mounted) setLocal(() => confirmingSave = false);
                                   }
@@ -1065,11 +1159,7 @@ class WebDavSyncPage extends StatelessWidget {
                                   onChanged: (value) =>
                                       setLocal(() => strategy = value),
                                   child: Column(children: [
-                                    for (final value in [
-                                      'remote',
-                                      'local',
-                                      'merge'
-                                    ]) ...[
+                                    for (final value in (sync.vaultUpload ? ['remote', 'local', 'merge'] : ['merge'])) ...[
                                       RadioListTile<String>(
                                           value: value,
                                           contentPadding: EdgeInsets.zero,
@@ -1459,17 +1549,17 @@ class WebDavSyncPage extends StatelessWidget {
                     subtitle: tr('sync.description'),
                     icon: Icons.cloud_sync_outlined,
                     trailing: FilledButton.icon(
-                        onPressed: !sync.unlocked || sync.busy || sync.hasPreview
+                        onPressed: !sync.unlocked || sync.busy || sync.scopesChanged || (sync.hasPreview && !sync.settingsDownload) || (sync.configured && !sync.anyDownload)
                             ? null
                             : () => sync.interact(() => !sync.configured
                                 ? _configure(context)
-                                : sync.needsPassword
+                                : sync.vaultDownload && sync.needsPassword
                                     ? _confirmPasswordChange(context)
-                                    : sync.connected
+                                    : !sync.vaultDownload || sync.connected
                                     ? _check(context)
                                     : _initial(context)),
                         icon: const Icon(Icons.sync, size: 18),
-                        label: LText(sync.needsPassword
+                        label: LText(sync.vaultDownload && sync.needsPassword
                             ? 'sync.password.verify'
                             : sync.configured
                             ? 'sync.actions.now'
@@ -1493,6 +1583,10 @@ class WebDavSyncPage extends StatelessWidget {
                             AppNotice(sync.cleanupNotice),
                             const SizedBox(height: 16)
                           ],
+                          if (sync.settingsNotice.isNotEmpty) ...[
+                            AppNotice(sync.settingsNotice),
+                            const SizedBox(height: 16)
+                          ],
                           if (sync.lastResult.isNotEmpty) ...[
                             Row(children: [
                               Icon(Icons.check_circle_outline,
@@ -1502,7 +1596,7 @@ class WebDavSyncPage extends StatelessWidget {
                             ]),
                             const SizedBox(height: 16)
                           ],
-                          LText(sync.connected
+                          LText(sync.configured && !sync.vaultDownload ? 'sync.scope.settingsOnly' : sync.connected
                               ? (sync.settings['automatic'] == true
                                   ? 'sync.status.automatic'
                                   : 'sync.status.paused')
@@ -1535,16 +1629,15 @@ class WebDavSyncPage extends StatelessWidget {
                             }),
                           ],
                           if (sync.configured) ...[
+                            const SizedBox(height: 16),
+                            if (!sync.anyDownload) const LText('sync.scope.none'),
+                            if (sync.status['local_changes_retained'] == true) const LText('sync.scope.retained'),
                             const SizedBox(height: 10),
-                            LText('sync.cleanup.policy', args: {
-                              'dailyCount': (sync.settings['daily_history_count'] as num?)?.toInt() ?? 5}),
-                            if (!sync.connected) ...[
+                            if (!sync.connected && sync.vaultDownload) ...[
                               const SizedBox(height: 10),
                               const LText('sync.status.joinHelp')
                             ],
                             const SizedBox(height: 12),
-                            SelectableText(sync.settings['root'].toString()),
-                            const SizedBox(height: 8),
                             LText('sync.status.lastSuccess', args: {
                               'time': _time(sync.status['last_synced_ms'])
                             }),
@@ -1561,16 +1654,16 @@ class WebDavSyncPage extends StatelessWidget {
                           ],
                           const SizedBox(height: 20),
                           Wrap(spacing: 10, runSpacing: 10, children: [
-                            if (sync.connected)
+                            if (sync.connected && sync.vaultDownload)
                               OutlinedButton(
-                                  onPressed: sync.busy || sync.needsPassword || sync.status['password_state'] == 'pending_publish'
+                                  onPressed: sync.busy || sync.scopesChanged || sync.needsPassword || sync.status['password_state'] == 'pending_publish'
                                       ? null
                                       : () => sync
                                           .interact(() => _initial(context)),
                                   child: const LText('sync.actions.reconnect')),
                             if (sync.connected)
                               OutlinedButton(
-                                  onPressed: sync.busy
+                                  onPressed: sync.busy || sync.scopesChanged
                                       ? null
                                       : () =>
                                           sync.interact(() => _toggle(context)),
@@ -1580,14 +1673,14 @@ class WebDavSyncPage extends StatelessWidget {
                                           : 'sync.actions.resume')),
                             if (sync.configured)
                               TextButton(
-                                  onPressed: sync.busy
+                                  onPressed: sync.busy || sync.scopesChanged
                                       ? null
                                       : () => sync
                                           .interact(() => _configure(context)),
                                   child: const LText('sync.actions.configure')),
                             if (sync.configured)
                               TextButton(
-                                  onPressed: sync.busy
+                                  onPressed: sync.busy || sync.scopesChanged
                                       ? null
                                       : () => sync
                                           .interact(() => _disconnect(context)),
@@ -1595,6 +1688,47 @@ class WebDavSyncPage extends StatelessWidget {
                                       const LText('sync.actions.disconnect')),
                           ]),
                         ])),
+                if (sync.configured) ...[
+                  const SizedBox(height: 20),
+                  AppPanel(child: ExpansionTile(
+                    initiallyExpanded: false,
+                    tilePadding: EdgeInsets.zero,
+                    childrenPadding: const EdgeInsets.only(top: 12),
+                    shape: const Border(),
+                    collapsedShape: const Border(),
+                    leading: const Icon(Icons.settings_outlined),
+                    title: const LText('sync.configuration.title'),
+                    subtitle: LText(sync.scopesChanged ? 'sync.scope.unsaved' : 'sync.configuration.help'),
+                    children: [Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      AppFieldRow(label: tr('sync.configuration.address'),
+                        child: SelectableText(sync.settings['root'].toString())),
+                      SyncScopeTable(policy: sync.scopeDraft ?? sync.policy,
+                        onChanged: sync.busy || !sync.unlocked ? null : sync.updateScopes),
+                      if (sync.scopesChanged) ...[
+                        const SizedBox(height: 12),
+                        const LText('sync.scope.unsaved'),
+                        if (sync.scopeSaveError.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          AppNotice(sync.scopeSaveError),
+                        ],
+                        const SizedBox(height: 12),
+                        Align(alignment: Alignment.centerRight, child: Wrap(spacing: 12, runSpacing: 8, children: [
+                          TextButton(onPressed: sync.busy ? null : sync.discardScopes, child: const LText('common.cancel')),
+                          FilledButton.icon(onPressed: sync.busy || !sync.unlocked ? null : () async {
+                            if (await sync.saveScopes() && context.mounted && sync.unlocked) {
+                              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: LText('sync.scope.saved')));
+                            }
+                          }, icon: const Icon(Icons.save_outlined), label: const LText('common.save')),
+                        ])),
+                      ],
+                      if (sync.vaultUpload) ...[
+                        const SizedBox(height: 12),
+                        LText('sync.cleanup.policy', args: {
+                          'dailyCount': (sync.settings['daily_history_count'] as num?)?.toInt() ?? 5}),
+                      ],
+                    ])],
+                  )),
+                ],
                 if (sync.hasPreview) ...[
                   const SizedBox(height: 20),
                   AppPanel(
@@ -1672,7 +1806,7 @@ class WebDavSyncPage extends StatelessWidget {
                                       child: const LText(
                                           'sync.actions.cancelPreview')),
                                   FilledButton(
-                                      onPressed: sync.busy ||
+                                      onPressed: sync.busy || sync.scopesChanged ||
                                               sync.decisions.length !=
                                                   sync.conflicts.length
                                           ? null

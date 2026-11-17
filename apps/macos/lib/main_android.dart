@@ -10,6 +10,7 @@ import 'credentials_page.dart';
 import 'touch_id_gate.dart';
 import 'vault_lock_coordinator.dart';
 import 'webdav_sync.dart';
+import 'sync_scopes.dart';
 import 'theme_color_picker.dart';
 import 'android_diagnostics.dart';
 import 'vault_setup.dart';
@@ -58,6 +59,7 @@ class _AndroidHomeState extends State<_AndroidHome> {
   bool initializing = true, busy = false;
   Future<void>? statusRefresh;
   bool skippedSetup = false, openingRemote = false;
+  bool _automaticUnlockAttempted = false, _unlockingBiometrically = false;
   bool get unlocked => status['unlocked'] == true;
   bool get exists => status['vault_exists'] == true;
   Timer? timer;
@@ -85,10 +87,13 @@ class _AndroidHomeState extends State<_AndroidHome> {
       home = paths['home'] as String;
       AppPresentation.instance.homeDirectory = home;
       await AppPresentation.instance.load();
+      final startupSettings = await AgentBridge.fetchAppSettings();
       await refresh();
       if (mounted) {
         setState(() => initializing = false);
-        if (exists && !unlocked) await _automaticUnlock();
+        if (exists && !unlocked && (startupSettings['settings'] as Map?)?['auto_unlock_on_wake'] == true) {
+          await _automaticUnlock();
+        }
       }
     } catch (error) {
       if (mounted) setState(() { initializing = false; message = error is AgentException ? error.message : tr('android.startup.failed'); });
@@ -97,6 +102,7 @@ class _AndroidHomeState extends State<_AndroidHome> {
 
   void _locked() {
     generation++;
+    _automaticUnlockAttempted = false;
     clearSensitiveAuthGrace();
     password.clear();
     partitions.setUnlocked(false);
@@ -132,9 +138,24 @@ class _AndroidHomeState extends State<_AndroidHome> {
     } catch (_) { if (unlocked) notifyVaultLocked(); }
   }
 
-  Future<void> _automaticUnlock() async {
+  Future<void> _automaticUnlock({bool automatic = true}) async {
     if (busy || unlocked || status['local_unlock_configured'] != true || status['master_password_required'] != false) return;
-    await _run(() async { await AgentBridge.unlockWithTouchId(); await refresh(); });
+    if (automatic && _automaticUnlockAttempted) return;
+    // 系统弹窗消失也会触发前台通知；同一锁定会话不重复自动拉起验证。
+    _automaticUnlockAttempted = true;
+    _unlockingBiometrically = true;
+    try {
+      await _run(() async {
+        final verified = await AgentBridge.unlockWithTouchId(automatic: automatic);
+        await refresh();
+        if (!verified && !unlocked && mounted) setState(() => message = tr('android.unlock.notCompleted'));
+      });
+    } finally { if (mounted) setState(() => _unlockingBiometrically = false); }
+  }
+
+  Future<void> _cancelBiometricUnlock() async {
+    try { await channel.invokeMethod<void>('cancelAuthentication'); }
+    catch (_) { if (mounted) setState(() => message = tr('android.operation.failed')); }
   }
 
   Future<void> _run(Future<void> Function() action) async {
@@ -195,7 +216,10 @@ class _AndroidHomeState extends State<_AndroidHome> {
   Future<void> _create() async {
     final secret = await _askPassword(tr('android.vault.create'), confirm: true);
     if (secret == null || !mounted) return;
+    final scopes = await chooseSavedSyncScopes(context);
+    if (scopes == null || !mounted) return;
     await _run(() async {
+      await saveSyncScopes('', scopes);
       final recovery = await AgentBridge.vaultCreate(secret);
       await refresh();
       if (mounted) await _notice(tr('android.vault.recoveryTitle'), tr('android.vault.recoveryBody', args: {'key': recovery}));
@@ -415,11 +439,13 @@ class _AndroidHomeState extends State<_AndroidHome> {
         const SizedBox(height: 16),
         FilledButton(onPressed: busy ? null : _unlockPassword, child: const LText('android.unlock.password')),
         if (status['local_unlock_configured'] == true && status['master_password_required'] == false)
-          OutlinedButton.icon(onPressed: busy ? null : _automaticUnlock, icon: const Icon(Icons.fingerprint), label: const LText('android.unlock.biometric')),
+          OutlinedButton.icon(onPressed: busy ? null : () => _automaticUnlock(automatic: false), icon: const Icon(Icons.fingerprint), label: const LText('android.unlock.biometric')),
       ] else FilledButton(onPressed: busy ? null : _create, child: const LText('android.vault.create')),
       TextButton(onPressed: busy ? null : _restore, child: const LText('android.unlock.restore')),
       if (home.isEmpty) TextButton(onPressed: busy ? null : initialize, child: const LText('android.startup.retry')),
       if (busy) const Center(child: Padding(padding: EdgeInsets.all(12), child: CircularProgressIndicator())),
+      if (busy && _unlockingBiometrically)
+        OutlinedButton(onPressed: _cancelBiometricUnlock, child: const LText('android.unlock.cancelBiometric')),
     ])));
 
   Future<void> _unlockPassword() => _run(() async {
@@ -560,11 +586,20 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
     if (busy || !await requireTouchId(context, reason: tr('android.settings.saveReason')) || !mounted) return;
     setState(() { busy = true; message = ''; });
     try {
+      final current = Map<String, dynamic>.from((await AgentBridge.fetchAppSettings())['settings'] as Map);
+      if (!mounted) return;
+      if (current['updated_at_ms'] != settings['updated_at_ms'] || current['device_name'] != settings['device_name']) {
+        if (mounted) setState(() => message = tr('settings.save.status'));
+        return;
+      }
       final next = {...settings};
       for (final key in fields.keys) { next[key] = int.parse(controllers[key]!.text); }
       final response = await AgentBridge.saveAppSettings(next);
       AppPresentation.instance.apply(Map<String, dynamic>.from(response['settings'] as Map));
-      if (mounted) setState(() => message = tr('android.settings.saved'));
+      if (mounted) setState(() {
+        settings = Map<String, dynamic>.from(response['settings'] as Map);
+        message = tr('android.settings.saved');
+      });
     } catch (error) {
       if (mounted) setState(() => message = error is AgentException ? error.message : tr('android.settings.invalid'));
     } finally { if (mounted) setState(() => busy = false); }

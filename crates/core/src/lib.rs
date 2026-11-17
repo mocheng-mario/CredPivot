@@ -1,5 +1,7 @@
 mod atomic_config;
 mod app_settings;
+pub mod settings_sync;
+pub mod sync_policy;
 mod backup_status;
 mod canonical_json;
 mod cpvc1;

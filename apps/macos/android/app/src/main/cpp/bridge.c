@@ -16,8 +16,8 @@ JNIEXPORT void JNICALL Java_com_credpivot_android_NativeAgent_webDavError(
     credpivot_webdav_error((uint32_t)operation, (uint32_t)phase, (uint32_t)directory, (uint32_t)status, (uint32_t)reason);
 }
 
-JNIEXPORT jint JNICALL Java_com_credpivot_android_NativeAgent_initialize(
-    JNIEnv *env, jobject self, jstring directory, jstring temporary) {
+JNIEXPORT jint JNICALL Java_com_credpivot_android_NativeAgent_initializeWithDeviceName(
+    JNIEnv *env, jobject self, jstring directory, jstring temporary, jstring device_name) {
     (void)self;
     const char *path = (*env)->GetStringUTFChars(env, directory, NULL);
     if (!path) return -1;
@@ -28,6 +28,12 @@ JNIEXPORT jint JNICALL Java_com_credpivot_android_NativeAgent_initialize(
     int result = existing && strcmp(existing, path) == 0 ? 0 : setenv("HOME", path, 1);
     existing = getenv("TMPDIR");
     if (result == 0 && (!existing || strcmp(existing, temp) != 0)) result = setenv("TMPDIR", temp, 1);
+    const char *name = (*env)->GetStringUTFChars(env, device_name, NULL);
+    if (!name) result = -1;
+    else {
+        if (result == 0) result = setenv("CREDPIVOT_DEVICE_NAME", name, 1);
+        (*env)->ReleaseStringUTFChars(env, device_name, name);
+    }
     (*env)->ReleaseStringUTFChars(env, temporary, temp);
     (*env)->ReleaseStringUTFChars(env, directory, path);
     return result;

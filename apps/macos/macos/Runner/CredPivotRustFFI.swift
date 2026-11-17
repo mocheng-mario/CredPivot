@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @_silgen_name("credpivot_agent_start")
 private func credpivot_agent_start() -> Int32
@@ -37,6 +38,8 @@ enum CredPivotRustFFI {
     DispatchQueue.global(qos: .utility).async { credpivot_browser_auth_event(stage, elapsed) }
   }
   static func start() -> Int32 {
+    let name = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+    setenv("CREDPIVOT_DEVICE_NAME", name, 1)
     let code = credpivot_agent_start()
     if code == 0 {
       LocalVaultUnlock.restorePolicy()

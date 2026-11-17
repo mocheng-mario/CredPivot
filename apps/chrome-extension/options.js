@@ -1,4 +1,4 @@
-import {readBrowserSettings, writeBrowserSettings, settingsError} from "./browser_settings.js";
+import {readBrowserSettings, settingsError} from "./browser_settings.js";
 
 const $ = (id) => document.getElementById(id);
 const lists = {
@@ -13,6 +13,20 @@ function setStatus(message, state = "idle") {
   $("status").textContent = message;
   $("status").dataset.state = state;
 }
+
+let toastTimer;
+function hideToast() {
+  clearTimeout(toastTimer);
+  $("toast").hidden = true;
+}
+function showToast(message, state = "idle") {
+  clearTimeout(toastTimer);
+  $("toast").hidden = false;
+  $("toastMessage").textContent = message;
+  $("toast").dataset.state = state;
+  if (state !== "error") toastTimer = setTimeout(hideToast, state === "success" ? 6000 : 9000);
+}
+$("toastDismiss").addEventListener("click", hideToast);
 
 function ruleRow(rule = {}) {
   const row = document.createElement("div");
@@ -90,13 +104,19 @@ for (const id of ["passkeyDefault", "fillDefault", "savePrompt"]) $(id).addEvent
 $("save").addEventListener("click", async () => {
   const settings = current();
   const error = settingsError(settings);
-  if (error) { setStatus(error, "error"); return; }
+  if (error) { showToast(error, "error"); return; }
+  hideToast();
   $("save").disabled = true;
   try {
-    await writeBrowserSettings(settings);
-    setStatus("已保存在这个浏览器里。", "success");
+    const response = await chrome.runtime.sendMessage({type: "browser_settings_save", settings});
+    if (!response?.ok) throw new Error(response?.message || "保存失败");
+    if (response.synced) {
+      showToast("已保存到 Mac App。可在 App 的同步范围中开启浏览器设置备份。", "success");
+    } else {
+      showToast("已保存在浏览器中；请打开 Mac App，连接恢复后会自动保存到 App。");
+    }
   } catch (cause) {
-    setStatus(cause?.message || "保存失败", "error");
+    showToast(cause?.message || "保存失败", "error");
   } finally {
     $("save").disabled = false;
   }
@@ -124,7 +144,8 @@ $("versionsRefresh").addEventListener("click", async () => {
   }
 });
 
-readBrowserSettings().then((settings) => {
+chrome.runtime.sendMessage({type: "browser_settings_sync"}).catch(() => {})
+  .then(() => readBrowserSettings()).then((settings) => {
   show(settings);
-  setStatus("配置保存在这个浏览器中。重装扩展后需要重新设置。");
+  setStatus("Chrome 和 Firefox 共用此设置；可在 Mac App 的同步范围中开启 WebDAV 备份。");
 }).catch((cause) => setStatus(cause?.message || "读取配置失败", "error"));

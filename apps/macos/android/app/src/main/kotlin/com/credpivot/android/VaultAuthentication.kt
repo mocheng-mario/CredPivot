@@ -145,28 +145,35 @@ internal class VaultAuthentication(
         }
     }
 
-    fun authenticate(mode: String, reason: String, callback: MethodChannel.Result) {
+    fun authenticate(mode: String, reason: String, callback: MethodChannel.Result, automatic: Boolean = false) {
         if (authentication != null) { callback.error("auth_busy", strings.get(R.string.authentication_busy), null); return }
         val generation = currentEpoch()
         val cancellation = CancellationSignal()
         val completed = java.util.concurrent.atomic.AtomicBoolean(false)
         val passwordStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+        var deadline: Runnable? = null
+        fun clearDeadline() {
+            deadline?.let { main.removeCallbacks(it) }
+            deadline = null
+        }
         val result = object : MethodChannel.Result {
             override fun success(value: Any?) {
                 if (completed.compareAndSet(false, true)) {
+                    clearDeadline()
                     finishAuthentication(cancellation)
                     callback.success(if (cancellation.isCanceled || generation != currentEpoch()) false else value)
                 }
             }
             override fun error(code: String, message: String?, details: Any?) {
                 if (completed.compareAndSet(false, true)) {
+                    clearDeadline()
                     finishAuthentication(cancellation)
                     if (cancellation.isCanceled || generation != currentEpoch()) callback.success(false)
                     else callback.error(code, message, details)
                 }
             }
             override fun notImplemented() {
-                if (completed.compareAndSet(false, true)) { finishAuthentication(cancellation); callback.notImplemented() }
+                if (completed.compareAndSet(false, true)) { clearDeadline(); finishAuthentication(cancellation); callback.notImplemented() }
             }
         }
         authentication = cancellation
@@ -178,10 +185,17 @@ internal class VaultAuthentication(
                 result.error("biometric_unavailable", strings.get(R.string.authentication_biometric_unavailable), null)
                 return
             }
-            if (passwordStarted.compareAndSet(false, true)) passwordPrompt(mode, result, cancellation)
+            if (passwordStarted.compareAndSet(false, true)) {
+                clearDeadline()
+                passwordPrompt(mode, result, cancellation)
+            }
         }
         // 取消立即结束调用；不等待迟到的系统回调，且绝不自动重试验证。
         cancellation.setOnCancelListener { main.post { result.success(false) } }
+        // 系统验证界面可能一直没有回调；自动解锁必须及时释放主密码入口。
+        val timeout = Runnable { if (active() && !passwordStarted.get()) cancellation.cancel() }
+        deadline = timeout
+        main.postDelayed(timeout, if (automatic) 15_000L else 120_000L)
         worker.execute {
             try {
                 val state = status()
@@ -239,6 +253,8 @@ internal class VaultAuthentication(
                                 override fun onAuthenticationSucceeded(value: BiometricPrompt.AuthenticationResult) {
                                     if (!active()) { result.success(false); return }
                                     if (passwordStarted.get()) return
+                                    // 系统已完成验证，后续密钥解密和保险库提交不再受弹窗等待超时打断。
+                                    clearDeadline()
                                     val biometricResult = object : MethodChannel.Result {
                                         override fun success(value: Any?) = result.success(value)
                                         override fun error(code: String, message: String?, details: Any?) {

@@ -412,10 +412,33 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     guard ["sync.errors.localControlChanged","sync.errors.localChanged"].contains(key) else { throw WebDAVFailure("sync.errors.operation") }
     throw WebDAVFailure(key)
   }
+  private func scopePolicy(_ config: [String: Any]) throws -> [String: [String: Bool]] {
+    let raw: Any?
+    if let draft = config["_sync_policy"] { raw = draft }
+    else { raw = LocalVaultUnlock.request(["type":"sync_policy_get", "location":config["location"] ?? ""])?["policy"] }
+    guard let policy = raw as? [String: [String: Bool]], policy.count == 4,
+          ["vault", "browser", "macos", "android"].allSatisfy({ key in
+            guard let value = policy[key], value.count == 2, let down = value["download"], let up = value["upload"] else { return false }
+            return !up || down
+          }) else { throw WebDAVFailure("sync.policy.invalid") }
+    return policy
+  }
+  private func scopeAllowed(_ config: [String: Any], writing: Bool) throws -> Bool {
+    let policy = try scopePolicy(config), direction = writing ? "upload" : "download"
+    let scope = config["_sync_scope"] as? String ?? "vault"
+    if scope == "connection" { return !writing || policy.values.contains { $0[direction] == true } }
+    return policy[scope]?[direction] == true
+  }
+  private func requireScope(_ config: [String: Any], method: String) throws {
+    let writing = !["GET", "HEAD", "PROPFIND"].contains(method)
+    guard try scopeAllowed(config,writing:writing) else { throw WebDAVFailure("sync.policy.disabled") }
+  }
+
   private func request(_ config: [String: Any], _ path: String, method: String = "GET", data: Data? = nil,
                        headers: [String: String] = [:], limit: Int = 64 * 1024 * 1024,
                        listingPage: URL? = nil) async throws -> WebDAVTransfer.Reply {
     guard transferAllowed(config) else { throw WebDAVFailure("sync.errors.locked") }
+    try requireScope(config,method:method)
     if config["_bootstrap_read_only"] as? Bool == true, method != "GET" { throw WebDAVFailure("sync.errors.operation") }
     guard config["_transfer_generation"] as? Int == generation else { throw WebDAVFailure(cancellationKey) }
     try authorizePublish(config)
@@ -875,7 +898,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       guard reply.response.statusCode == 200,
             let head = try JSONSerialization.jsonObject(with:reply.data) as? [String: Any] else { throw WebDAVFailure("sync.errors.format") }
       let tag: String?
-      if config["_bootstrap_read_only"] as? Bool == true { tag = try? etag(reply) }
+      let canUpload = try scopeAllowed(config,writing:true)
+      if config["_bootstrap_read_only"] as? Bool == true || !canUpload { tag = try? etag(reply) }
       else { tag = try etag(reply) }
       let path = try validSnapshot(head)
       let snapshot = try await request(config,path,limit:maxSnapshot)
@@ -1329,6 +1353,77 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       throw failure
     }
   }
+  private func settingsAgent(_ request: [String: Any]) throws -> [String: Any] {
+    guard let payload = LocalVaultUnlock.request(request) else { throw WebDAVFailure("sync.errors.settingsWrite") }
+    return payload
+  }
+
+  private func syncSettings(_ config: [String: Any]) async throws -> [String: Any] {
+    var failures: [String] = [], localNewer: [String] = []
+    var appSettings: [String: Any]?
+    // 设置是独立备份；一个文件失败也继续另一份，不影响已经完成的保险库同步。
+    for kind in ["browser", "macos"] {
+      do {
+        var scoped = config
+        scoped["_sync_scope"] = kind
+        let config = scoped
+        guard try scopeAllowed(config,writing:false) else { continue }
+        let path = "settings/\(kind).json"
+        let remote = try await request(config,path,limit:4 * 1024 * 1024)
+        guard [200,404].contains(remote.response.statusCode) else { throw WebDAVFailure("sync.errors.settingsRead") }
+        var document = try settingsAgent(["type":"settings_sync_get","kind":kind])["document"] as? [String: Any]
+        var remoteDocument: [String: Any]?
+        if remote.response.statusCode == 200 {
+          guard let value = try JSONSerialization.jsonObject(with:remote.data) as? [String: Any] else { throw WebDAVFailure("sync.errors.settingsInvalid") }
+          remoteDocument = value
+          let applied = try settingsAgent(["type":"settings_sync_apply","kind":kind,"document":value])
+          document = applied["document"] as? [String: Any]
+          if kind == "macos" { appSettings = applied["settings"] as? [String: Any] }
+        }
+        guard let document else { continue }
+        let data = try JSONSerialization.data(withJSONObject:document,options:[.sortedKeys])
+        if let remoteDocument, data == (try JSONSerialization.data(withJSONObject:remoteDocument,options:[.sortedKeys])) { continue }
+        guard try scopeAllowed(config,writing:true) else {
+          if remoteDocument != nil { localNewer.append(kind) }
+          continue
+        }
+        try await directory(config,"settings/")
+        if remote.response.statusCode == 404,
+           WebDAVProviderPolicy(config) == .nutstore || writeCapabilities?.createOnly == false {
+          // 沿用现有坚果云兼容方式；忽略 If-None-Match 的服务不能直接覆盖首次设置备份。
+          let staged = ".credpivot-probe-" + UUID().uuidString.lowercased()
+          do {
+            try await uploadUnique(config,path:staged,data:data,limit:4 * 1024 * 1024,createOnly:false)
+            guard let root = config["root"] as? String, let base = URL(string:root),
+                  let target = URL(string:path,relativeTo:base)?.absoluteURL else { throw WebDAVFailure("sync.errors.configuration") }
+            let moved = try await request(config,staged,method:"MOVE",
+              headers:["Destination":target.absoluteString,"Overwrite":"F"],limit:64 * 1024)
+            guard moved.response.statusCode == 201 else { throw WebDAVFailure("sync.errors.remoteChanged") }
+            let visible = try await request(config,path,limit:4 * 1024 * 1024)
+            guard visible.response.statusCode == 200, visible.data == data else { throw WebDAVFailure("sync.errors.integrity") }
+          } catch {
+            _ = try? await request(config,staged,method:"DELETE",limit:1024)
+            throw error
+          }
+          continue
+        }
+        var condition = ["If-None-Match":"*"]
+        if remote.response.statusCode == 200 { condition = ["If-Match":try etag(remote)] }
+        condition["Content-Type"] = "application/json"
+        let uploaded = try await request(config,path,method:"PUT",data:data,headers:condition,limit:64 * 1024)
+        guard [200,201,204].contains(uploaded.response.statusCode) else { throw WebDAVFailure("sync.errors.settingsWrite") }
+        let visible = try await request(config,path,limit:4 * 1024 * 1024)
+        guard visible.response.statusCode == 200, visible.data == data else { throw WebDAVFailure("sync.errors.integrity") }
+      } catch {
+        // 缺失文件走正常初始化；格式、网络和写入错误只汇总为设置同步提示。
+        failures.append(kind)
+      }
+    }
+    var value: [String: Any] = ["failed":failures,"local_newer":localNewer]
+    if let appSettings { value["app_settings"] = appSettings }
+    return value
+  }
+
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let bootstrap = call.method == "webdavBootstrapRead"
     if bootstrap {
@@ -1352,6 +1447,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
           let next = try normalized(args)
           guard let password = args["password"] as? String, !password.isEmpty else { throw WebDAVFailure("sync.errors.passwordMissing") }
           var config = next
+          config["_sync_policy"] = args["sync_policy"]
           config["_password"] = password; config["_bootstrap_read_only"] = true; config["_transfer_generation"] = generation
           var value = try await read(config,knownETag:args["etag"] as? String)
           value["configuration"] = next; result(value); return
@@ -1376,10 +1472,17 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
               if generation == testGeneration { writeCapabilities = previousCapabilities }
             }
             var draft = next
+            draft["_sync_policy"] = args["sync_policy"]
+            draft["_sync_scope"] = "connection"
             draft["_transfer_generation"] = generation
             draft["_password"] = credential
-            await retryProbeCleanup(draft,testDirectoriesOnly:true)
-            try await probe(draft,onCheck:{ testChecks.append($0) })
+            if try scopeAllowed(draft,writing:true) {
+              await retryProbeCleanup(draft,testDirectoriesOnly:true)
+              try await probe(draft,onCheck:{ testChecks.append($0) })
+            } else {
+              try await directory(draft,"",create:false)
+              testChecks.append(["key":"readOnly","passed":true])
+            }
             result(["ok":true,"checks":testChecks,"initial_creation":writeCapabilities?.initialCreation ?? ""])
             return
           }
@@ -1387,15 +1490,26 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
           let shouldVerify = args["verify"] as? Bool ?? (settings()?["location"] as? String != location || WebDAVProviderPolicy(settings() ?? [:]) != WebDAVProviderPolicy(next) || !supplied.isEmpty)
           if shouldVerify {
             var draft = next
+            draft["_sync_policy"] = args["sync_policy"]
+            draft["_sync_scope"] = "connection"
             draft["_transfer_generation"] = generation
             draft["_password"] = credential
-            await retryProbeCleanup(draft,testDirectoriesOnly:true)
-            try await probe(draft)
+            if try scopeAllowed(draft,writing:true) {
+              await retryProbeCleanup(draft,testDirectoriesOnly:true)
+              try await probe(draft)
+            } else { try await directory(draft,"",create:false) }
           }
           guard unlocked() else { throw WebDAVFailure("sync.errors.locked") }
+          guard let previousPolicy = try settingsAgent(["type":"sync_policy_get","location":location])["policy"] else {
+            throw WebDAVFailure("sync.policy.invalid")
+          }
           if !supplied.isEmpty { try savePassword(supplied,location:location) }
-          do { try saveSettings(next) }
+          do {
+            if let policy = args["sync_policy"] { _ = try settingsAgent(["type":"sync_policy_set","location":location,"policy":policy]) }
+            try saveSettings(next)
+          }
           catch {
+            _ = LocalVaultUnlock.request(["type":"sync_policy_set","location":location,"policy":previousPolicy])
             // 配置落盘失败时恢复同连接的旧应用密码，保留原来的可用配置。
             if !supplied.isEmpty {
               if let old = previousPassword { try savePassword(old,location:location) }
@@ -1412,12 +1526,13 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         }
         guard var config = settings() else { throw WebDAVFailure("sync.errors.configuration") }
         config["_transfer_generation"] = generation
-        await retryProbeCleanup(config)
+        if try scopeAllowed(config,writing:true) { await retryProbeCleanup(config) }
         switch call.method {
         case "webdavProbe": try await probe(config); result(["ok":true])
         case "webdavRead": result(try await read(config,knownETag:args["etag"] as? String))
         case "webdavPublish": result(try await publish(config,args:args))
         case "webdavCleanup": result(try await cleanup(config,args:args))
+        case "webdavSyncSettings": result(try await syncSettings(config))
         default: result(FlutterMethodNotImplemented)
         }
       } catch let error as WebDAVFailure {
@@ -1927,8 +2042,15 @@ final class CredPivotPlatform: NSObject {
         return
       }
       result(nil)
-    case "webdavBootstrapRead", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup":
-      Task { @MainActor in CredPivotWebDAV.shared.handle(call, result: result) }
+    case "webdavBootstrapRead", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup", "webdavSyncSettings":
+      Task { @MainActor in CredPivotWebDAV.shared.handle(call) { value in
+        if call.method == "webdavSyncSettings", let payload = value as? [String: Any],
+           let settings = payload["app_settings"] as? [String: Any] {
+          NativePresentation.reload()
+          self.shortcutController?.apply(settings)
+        }
+        result(value)
+      } }
     case "captureAppIntegrations":
       do {
         try CredPivotGitSsh.captureForReset()

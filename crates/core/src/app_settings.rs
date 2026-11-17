@@ -4,13 +4,15 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 本机偏好，不属于保险库备份；身份验证时间和解锁材料仍由钥匙串保存。
+/// 设置独立于保险库同步；设备路径、连接信息和解锁材料仍留在本机。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
     pub version: u32,
+    pub updated_at_ms: i64,
+    pub device_name: String,
     pub vault_idle_seconds: u64,
     pub auto_unlock_on_wake: bool,
     /// 只有一个可选项时跳过再次选择和确认。目前仅通行证登录使用。
@@ -50,6 +52,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             version: 1,
+            updated_at_ms: 0,
+            device_name: String::new(),
             vault_idle_seconds: 300,
             auto_unlock_on_wake: true,
             simplify_single_confirmation: default_simplify_single_confirmation(),
@@ -119,6 +123,7 @@ impl AppSettings {
                 uuid::Uuid::parse_str(id).is_ok() && crate::sync::valid_host_name(name)
             })
             && self.version == 1
+            && crate::settings_sync::valid_metadata(self.updated_at_ms, &self.device_name)
             && (60..=1800).contains(&self.vault_idle_seconds)
             && self.vault_idle_seconds % 60 == 0
             && self.sensitive_auth_seconds <= 300
@@ -186,10 +191,16 @@ pub fn read_app_settings() -> io::Result<AppSettings> {
     let path = app_settings_path();
     match fs::read(path) {
         Ok(bytes) => {
-            let settings: AppSettings = serde_json::from_slice(&bytes).map_err(|_| {
+            let mut settings: AppSettings = serde_json::from_slice(&bytes).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "配置文件 JSON 格式无效")
             })?;
             settings.validate()?;
+            // 旧版没有修改时间；使用已有文件时间，不能在重装或每次启动时生成“最新”默认值。
+            if serde_json::from_slice::<serde_json::Value>(&bytes).ok().is_some_and(|v| v.get("updated_at_ms").is_none()) {
+                settings.updated_at_ms = fs::metadata(app_settings_path())?.modified()?
+                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+                settings.device_name = crate::settings_sync::device_name();
+            }
             Ok(settings)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(AppSettings::default()),
@@ -254,6 +265,18 @@ pub fn write_app_settings(settings: &AppSettings) -> io::Result<()> {
     let _guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let old = read_app_settings().ok();
+    if old.as_ref().is_none_or(|old| crate::settings_sync::app_values(old) != crate::settings_sync::app_values(&settings)) {
+        settings.updated_at_ms = crate::repo::now_ms().max(old.as_ref().map_or(0, |s| s.updated_at_ms) + 1);
+        settings.device_name = crate::settings_sync::device_name();
+    } else if let Some(old) = old {
+        settings.updated_at_ms = old.updated_at_ms;
+        settings.device_name = old.device_name;
+    }
+    persist_app_settings(&settings)
+}
+
+pub(crate) fn persist_app_settings(settings: &AppSettings) -> io::Result<()> {
     let path = app_settings_path();
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;

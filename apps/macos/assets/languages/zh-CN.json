@@ -5,6 +5,284 @@
   "name": "简体中文",
   "source_locale": "zh-CN",
   "messages": {
+    "sync.scope.unsaved": {
+      "source": "同步范围有未保存的修改，保存后生效。",
+      "translation": "同步范围有未保存的修改，保存后生效。",
+      "description": "同步范围行内编辑状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.saved": {
+      "source": "同步范围已保存",
+      "translation": "同步范围已保存",
+      "description": "同步范围行内编辑状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.configuration.title": {
+      "source": "同步配置信息",
+      "translation": "同步配置信息",
+      "description": "同步配置展示与解锁等待状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "main_android.dart"
+      ]
+    },
+    "sync.configuration.help": {
+      "source": "查看连接信息，调整同步范围",
+      "translation": "查看连接信息，调整同步范围",
+      "description": "同步配置展示与解锁等待状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "main_android.dart"
+      ]
+    },
+    "sync.configuration.address": {
+      "source": "WebDAV 地址",
+      "translation": "WebDAV 地址",
+      "description": "同步配置展示与解锁等待状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "main_android.dart"
+      ]
+    },
+    "android.unlock.cancelBiometric": {
+      "source": "取消验证，使用主密码",
+      "translation": "取消验证，使用主密码",
+      "description": "同步配置展示与解锁等待状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "main_android.dart"
+      ]
+    },
+    "android.unlock.notCompleted": {
+      "source": "生物识别验证未完成。可以使用主密码解锁，或手动重试生物识别。",
+      "translation": "生物识别验证未完成。可以使用主密码解锁，或手动重试生物识别。",
+      "description": "同步配置展示与解锁等待状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "main_android.dart"
+      ]
+    },
+    "sync.scope.settingsOnly": {
+      "source": "保险库同步已关闭，设置按所选范围独立同步",
+      "translation": "保险库同步已关闭，设置按所选范围独立同步",
+      "description": "仅同步设置时的状态",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.policy.invalid": {
+      "source": "同步范围配置无法读取或内容无效，请检查本机 sync-policy.json；上传必须同时开启下载。",
+      "translation": "同步范围配置无法读取或内容无效，请检查本机 sync-policy.json；上传必须同时开启下载。",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.policy.disabled": {
+      "source": "此同步范围或传输方向已关闭，请先调整同步范围。",
+      "translation": "此同步范围或传输方向已关闭，请先调整同步范围。",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.policy.mergeOnly": {
+      "source": "仅下载时只能采用增量合并，以保留本地未上传修改。",
+      "translation": "仅下载时只能采用增量合并，以保留本地未上传修改。",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.title": {
+      "source": "同步范围",
+      "translation": "同步范围",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.help": {
+      "source": "范围配置仅保存在本机，按 WebDAV 连接独立保存，不参与设置备份。开启上传会同时开启下载；仅下载保留本地未上传修改，冲突需确认。",
+      "translation": "范围配置仅保存在本机，按 WebDAV 连接独立保存，不参与设置备份。开启上传会同时开启下载；仅下载保留本地未上传修改，冲突需确认。",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.vault": {
+      "source": "保险库",
+      "translation": "保险库",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.android": {
+      "source": "Android 设置",
+      "translation": "Android 设置",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.download": {
+      "source": "下载",
+      "translation": "下载",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.upload": {
+      "source": "上传",
+      "translation": "上传",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.unsupported": {
+      "source": "仅在对应平台上设置",
+      "translation": "仅在对应平台上设置",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.localNewer": {
+      "source": "以下设置的本地版本较新，上传已关闭，继续保留本地配置：{files}。",
+      "translation": "以下设置的本地版本较新，上传已关闭，继续保留本地配置：{files}。",
+      "description": "同步范围与方向控制",
+      "placeholders": {
+        "files": "设置名称"
+      },
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.retained": {
+      "source": "本地未上传修改已保留；以后开启上传时仍会参与同步。",
+      "translation": "本地未上传修改已保留；以后开启上传时仍会参与同步。",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.restoreDownload": {
+      "source": "从 WebDAV 恢复保险库需要开启保险库下载。",
+      "translation": "从 WebDAV 恢复保险库需要开启保险库下载。",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.settingsDone": {
+      "source": "设置同步检查已完成",
+      "translation": "设置同步检查已完成",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.scope.none": {
+      "source": "所有同步范围均已关闭。",
+      "translation": "所有同步范围均已关闭。",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.probe.readOnly": {
+      "source": "只读连接检查（未测试写入）",
+      "translation": "只读连接检查（未测试写入）",
+      "description": "同步范围与方向控制",
+      "placeholders": {},
+      "locations": [
+        "sync_scopes.dart",
+        "webdav_sync.dart"
+      ]
+    },
+    "settings.sync.browser": {
+      "source": "浏览器设置", "translation": "浏览器设置", "description": "独立的浏览器配置备份", "placeholders": {}, "locations": ["settings_page.dart", "webdav_sync.dart"]
+    },
+    "settings.sync.macos": {
+      "source": "Mac App 设置", "translation": "Mac App 设置", "description": "独立的应用配置备份", "placeholders": {}, "locations": ["webdav_sync.dart"]
+    },
+    "settings.sync.device": {
+      "source": "最后修改设备", "translation": "最后修改设备", "description": "设置文件的来源设备名称", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.updated": {
+      "source": "最后修改时间", "translation": "最后修改时间", "description": "设置文件的修改时间", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.unmodified": {
+      "source": "尚未修改", "translation": "尚未修改", "description": "默认设置未产生修改时间", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.source": {
+      "source": "查看配置源文件", "translation": "查看配置源文件", "description": "只读展示 App 保存的浏览器配置", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.noBrowser": {
+      "source": "尚未收到浏览器配置，请先连接插件。", "translation": "尚未收到浏览器配置，请先连接插件。", "description": "本机尚无浏览器设置文件", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.browserHelp": {
+      "source": "Chrome 和 Firefox 共用此配置，由 App 保存到 WebDAV 的 settings/browser.json。重装插件后连接 App 即可恢复。", "translation": "Chrome 和 Firefox 共用此配置，由 App 保存到 WebDAV 的 settings/browser.json。重装插件后连接 App 即可恢复。", "description": "浏览器配置保存和恢复方式", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.appHelp": {
+      "source": "通用偏好独立备份到 WebDAV 的 settings/macos.json，按修改时间采用较新的整份设置。设备路径、开机启动、浏览器安装标识和 WebDAV 连接信息仅保存在本机。", "translation": "通用偏好独立备份到 WebDAV 的 settings/macos.json，按修改时间采用较新的整份设置。设备路径、开机启动、浏览器安装标识和 WebDAV 连接信息仅保存在本机。", "description": "应用配置同步范围", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.readFailed": {
+      "source": "浏览器配置源文件无法读取或格式无效。", "translation": "浏览器配置源文件无法读取或格式无效。", "description": "浏览器源文件读取失败", "placeholders": {}, "locations": ["settings_page.dart"]
+    },
+    "settings.sync.progress": {
+      "source": "正在同步设置备份", "translation": "正在同步设置备份", "description": "保险库完成后的独立设置同步阶段", "placeholders": {}, "locations": ["webdav_sync.dart"]
+    },
+    "settings.sync.failed": {
+      "source": "以下设置暂未同步：{files}。其他范围独立处理，下次同步时会重试。", "translation": "以下设置暂未同步：{files}。其他范围独立处理，下次同步时会重试。", "description": "设置失败不改变保险库同步结果", "placeholders": {"files": "失败的设置文件名称"}, "locations": ["webdav_sync.dart"]
+    },
+    "settings.sync.unavailable": {
+      "source": "设置备份暂未完成，其他范围独立处理，下次同步时会重试。", "translation": "设置备份暂未完成，其他范围独立处理，下次同步时会重试。", "description": "独立设置同步入口失败", "placeholders": {}, "locations": ["webdav_sync.dart"]
+    },
     "ssh.git.trust.custom": {
       "source": "自定义填写 / 编辑信任列表",
       "translation": "自定义填写 / 编辑信任列表",

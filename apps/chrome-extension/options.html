@@ -13,7 +13,7 @@
       </div>
       <div class="brand-copy">
         <h1>插件设置</h1>
-        <p>规则和开关保存在这个浏览器里。和 Mac App 的同步下一步再接。</p>
+        <p>配置由 Mac App 保存。可在 App 的同步范围中开启浏览器设置备份。</p>
       </div>
     </header>
     <p id="status" role="status">正在读取配置…</p>
@@ -92,6 +92,10 @@
     </main>
     <div class="save-bar">
       <button id="save" type="button">保存</button>
+    </div>
+    <div id="toast" role="status" aria-live="polite" aria-atomic="true" hidden>
+      <span id="toastMessage"></span>
+      <button id="toastDismiss" type="button" aria-label="关闭提示">×</button>
     </div>
     <script type="module" src="options.js"></script>
   </body>

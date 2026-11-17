@@ -6,9 +6,10 @@ import {
 } from "./fill_flow.js";
 import {handlePasskey, cancelPasskey, passkeySiteState, setPasskeySiteState, syncPasskeyScripts, enablePasskeySiteIfUnset, onPasskeySitesChanged} from "./passkey_background.js";
 import {addMfa, cancelMfa, cancelMfaIfOriginChanged} from "./mfa_background.js";
-import {readBrowserSettings, writeBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny} from "./browser_settings.js";
+import {readBrowserSettings, writeBrowserSettings, acceptBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny} from "./browser_settings.js";
 
 chrome.runtime.onInstalled.addListener(() => {
+  void syncBrowserSettings().catch(() => {});
   void readBrowserSettings().then(() => publishPasskeySites()).catch(() => {});
   void syncPasskeyScripts().catch(() => {});
   // 更新后旧标签页的脚本上下文可能失效，主动升级非敏感 UI，不重放填充或认证。
@@ -18,6 +19,7 @@ chrome.runtime.onInstalled.addListener(() => {
     .catch(() => {});
 });
 chrome.runtime.onStartup.addListener(() => {
+  void syncBrowserSettings().catch(() => {});
   void readBrowserSettings().then(() => publishPasskeySites()).catch(() => {});
   void syncPasskeyScripts().catch(() => {});
 });
@@ -294,7 +296,12 @@ async function sendNative(message) {
     try {
       const response = await sendNativeOnce(request);
       if (response?.code === "app_unreachable") remindAppClosed();
-      else if (response?.ok) clearAppReminder();
+      else if (response?.ok) {
+        clearAppReminder();
+        if (message.action !== "browser.settings_sync" && Date.now() - lastSettingsSync > 60_000) {
+          void syncBrowserSettings().catch(() => {});
+        }
+      }
       if (retryable && attempt === 0 && ["agent_unavailable", "agent_timeout", "host_outdated"].includes(response?.code)) {
         if (nativePort) closeNativePort(nativePort, connectionError("正在重新连接本机 App"));
         continue;
@@ -320,6 +327,26 @@ function clearAppReminder() {
 }
 
 let publishingPasskeySites = false;
+let settingsSyncPromise = null;
+let settingsSyncAgain = false;
+let lastSettingsSync = 0;
+async function syncBrowserSettings() {
+  if (settingsSyncPromise) { settingsSyncAgain = true; return settingsSyncPromise; }
+  settingsSyncPromise = (async () => {
+    do {
+      settingsSyncAgain = false;
+      const current = await readBrowserSettings();
+      const {updated_at_ms, device_name, ...settings} = current;
+      const response = await sendNative({action: "browser.settings_sync",
+        document: {version: 1, updated_at_ms, device_name, settings}});
+      if (!response?.ok) throw new Error(response?.message || "请先打开 CredPivot，设置将在连接后同步");
+      const document = response.payload?.document;
+      if (document && !await acceptBrowserSettings(document, current)) settingsSyncAgain = true;
+      lastSettingsSync = Date.now();
+    } while (settingsSyncAgain);
+  })().finally(() => { settingsSyncPromise = null; });
+  return settingsSyncPromise;
+}
 async function publishPasskeySites() {
   if (publishingPasskeySites) return;
   publishingPasskeySites = true;
@@ -340,9 +367,11 @@ onPasskeySitesChanged(publishPasskeySites);
 chrome.alarms.create("passkey-sites", {periodInMinutes: 1});
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "passkey-sites") void publishPasskeySites();
+  if (alarm.name === "passkey-sites") void syncBrowserSettings().catch(() => {});
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.browser_settings) {
+    void syncBrowserSettings().catch(() => {});
     void broadcastBrowserPreference();
     void publishPasskeySites();
   }
@@ -843,14 +872,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       // 只有扩展自己的界面能发起操作；网页及内容脚本不能自行保存或领取秘密。
-      const extensionPage = sender.url?.split("#")[0];
+      const extensionPage = sender.url?.split(/[?#]/)[0];
       const fromPopup = !sender.tab && extensionPage === chrome.runtime.getURL("popup.html");
-      const fromOptions = !sender.tab && extensionPage === chrome.runtime.getURL("options.html");
-      if (sender.id !== chrome.runtime.id || sender.tab || (!fromPopup && !fromOptions)) {
+      // 设置页以独立标签打开时也会携带 sender.tab，按扩展 ID 和页面 URL 验证来源。
+      const fromOptions = extensionPage === chrome.runtime.getURL("options.html");
+      if (sender.id !== chrome.runtime.id || (!fromPopup && !fromOptions)) {
         sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
       }
-      if (fromOptions && msg.type !== "agent_status") {
+      if (fromOptions && !["agent_status", "browser_settings_sync", "browser_settings_save"].includes(msg.type)) {
         sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
+      }
+      if (msg.type === "browser_settings_save" && fromOptions) {
+        await writeBrowserSettings(msg.settings);
+        try { await syncBrowserSettings(); sendResponse({ok: true, synced: true}); }
+        catch (_) { sendResponse({ok: true, synced: false}); }
+        return;
+      }
+      if (msg.type === "browser_settings_sync") {
+        await syncBrowserSettings();
+        sendResponse({ok: true}); return;
       }
       if (msg.type === "fill_site_state") {
         const settings = await readBrowserSettings();

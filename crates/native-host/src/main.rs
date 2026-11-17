@@ -153,6 +153,10 @@ fn map_extension_to_agent(
             request_id: envelope["gate_request_id"].as_str().unwrap_or("").into(),
         }),
         "status" | "agent.status" => Ok(AgentRequest::Status),
+        "browser.settings_sync" => Ok(AgentRequest::BrowserSettingsSync {
+            document: envelope.get("document").filter(|v| !v.is_null()).cloned()
+                .map(serde_json::from_value).transpose()?,
+        }),
         "passkey.sites_report" => Ok(AgentRequest::PasskeySitesReport {
             sites: envelope.get("sites").cloned().unwrap_or(Value::Null),
         }),

@@ -279,6 +279,7 @@ pub struct Plan {
     pub previous_remote_vmk: Option<String>,
     pub decisions: BTreeMap<String, String>,
     pub no_upload: bool,
+    pub download_only: bool,
     pub host_name: String,
     pub remote_host_name: String,
     pub preserve_previous: bool,
@@ -437,13 +438,14 @@ pub fn status(conn: &Connection) -> Result<Value> {
     Ok(
         json!({"connected":state.is_some() && read_state::<bool>(conn,"bootstrap_pending")? != Some(true),"location":state.as_ref().map(|s|&s.location),
         "last_synced_ms":state.as_ref().map(|s|s.last_synced_ms),"pending_upload":pending.is_some(),
+        "local_changes_retained":read_state::<bool>(conn,"download_local_changes")?.unwrap_or(false),
         "generation":state.as_ref().and_then(|s|s.head.as_ref()).map(|h|&h.generation),
         "remote_host_name":state.as_ref().map(|s|&s.host_name)}),
     )
 }
 pub fn disconnect(conn: &Connection) -> Result<()> {
     conn.execute(
-        "DELETE FROM sync_state WHERE key IN ('binding','pending','bootstrap_pending')",
+        "DELETE FROM sync_state WHERE key IN ('binding','pending','bootstrap_pending','download_local_changes')",
         [],
     )?;
     clear_password_changes(conn)?;
@@ -1274,6 +1276,7 @@ pub fn prepare(
         previous_remote_vmk,
         decisions: BTreeMap::new(),
         no_upload: false,
+        download_only: false,
         host_name: String::new(),
         remote_host_name,
         preserve_previous,
@@ -1329,6 +1332,7 @@ impl Plan {
         json!({"plan_id":self.id,"initial":self.initial,"strategy":self.strategy,"local_count":self.local.records.len(),
             "password_updated":self.password_updated,"control_revision":self.target_config.control_revision,
             "remote_host_name":self.remote_host_name,
+            "download_only":self.download_only,
             "remote_count":self.remote.records.len(),"result_count":self.result.records.len(),"conflicts":conflicts,
             "remote_present":self.remote_head.is_some(),"decisions":self.decisions,
             "changes":page["changes"],"changes_total":page["changes_total"],"changes_offset":page["changes_offset"],
@@ -1457,7 +1461,7 @@ impl Plan {
             }
         }
         validate_document(&self.result)?;
-        self.no_upload = self.remote_head.is_some()
+        self.no_upload = self.download_only || (self.remote_head.is_some()
             && same_document(&self.result, &self.remote)
             && self
                 .remote_head
@@ -1465,7 +1469,7 @@ impl Plan {
                 .is_some_and(|h| h.vault_id == self.target_config.vault_id)
             && self.previous_remote_vmk.is_none()
             && self.remote_control_hash.as_deref() == Some(control_hash(&self.target_config)?.as_str())
-            && (!self.initial || self.strategy == "remote");
+            && (!self.initial || self.strategy == "remote"));
         Ok(())
     }
     pub fn changes_local(&self) -> bool {
@@ -1861,6 +1865,7 @@ pub fn apply_plan(conn: &Connection, plan: &Plan, head: &Head) -> Result<()> {
 }
 
 pub fn store_applied(conn: &Connection, plan: &Plan, published_head: &Head) -> Result<()> {
+    if plan.download_only { return store_current_contents(conn, plan); }
     let old = binding(conn)?;
     if let Some(head) = old.as_ref().and_then(|state| state.head.as_ref()) {
         remember_head(conn, head)?;
@@ -1945,6 +1950,7 @@ pub fn acknowledge(conn: &Connection, config: &CpvcConfig, location: &str, head:
     remember_head(&tx, head)?;
     state.head = Some(head.clone());
     state.baseline = pending.document;
+    write_state(&tx, "download_local_changes", &false)?;
     state.host_name = pending.host_name;
     state.last_synced_ms = now_ms();
     state.previous_remote_vmk = None;
@@ -1966,6 +1972,13 @@ pub fn acknowledge_observed(conn: &Connection, config: &CpvcConfig, location: &s
     Ok(false)
 }
 pub fn store_current(conn: &Connection, plan: &Plan) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    store_current_contents(&tx, plan)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn store_current_contents(conn: &Connection, plan: &Plan) -> Result<()> {
     let state = Binding {
         location: plan.location.clone(),
         head: plan.remote_head.clone(),
@@ -1975,20 +1988,24 @@ pub fn store_current(conn: &Connection, plan: &Plan) -> Result<()> {
         control_config: Some(plan.target_config.clone()),
         remote_control_config: plan.remote_control_config.clone(),
         last_synced_ms: now_ms(),
-        previous_remote_vmk: None,
+        // 仅下载合并独立保险库后，下次仍需能够解密尚未被本机重发的远端快照。
+        previous_remote_vmk: if plan.download_only { plan.previous_remote_vmk.clone() } else { None },
         host_name: plan.remote_host_name.clone(),
     };
-    let tx = conn.unchecked_transaction()?;
-    if let Some(previous) = binding(&tx)?.and_then(|state| state.head) {
-        remember_head(&tx, &previous)?;
+    if let Some(previous) = binding(conn)?.and_then(|state| state.head) {
+        remember_head(conn, &previous)?;
     }
     if let Some(head) = &plan.remote_head {
-        remember_head(&tx, head)?;
+        remember_head(conn, head)?;
     }
-    write_state(&tx, "binding", &state)?;
-    tx.execute("DELETE FROM sync_state WHERE key='pending'", [])?;
-    clear_password_changes(&tx)?;
-    tx.commit()?;
+    write_state(conn, "binding", &state)?;
+    let retained = plan.download_only && (!same_document(&plan.result, &plan.remote)
+        || state.remote_control_hash.as_deref() != Some(state.control_hash.as_str()));
+    write_state(conn, "download_local_changes", &retained)?;
+    conn.execute("DELETE FROM sync_state WHERE key='pending'", [])?;
+    if plan.download_only {
+        if plan.password_updated { conn.execute("DELETE FROM sync_state WHERE key='password_remote'", [])?; }
+    } else { clear_password_changes(conn)?; }
     Ok(())
 }
 

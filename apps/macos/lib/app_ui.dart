@@ -198,8 +198,18 @@ ThemeData buildAppTheme({Brightness? brightness}) {
       side: BorderSide(color: border),
       shape: shape,
     )),
-    textButtonTheme:
-        TextButtonThemeData(style: TextButton.styleFrom(shape: shape)),
+    textButtonTheme: TextButtonThemeData(style: base.platform == TargetPlatform.macOS
+        ? TextButton.styleFrom(
+            foregroundColor: ink,
+            disabledForegroundColor: muted.withValues(alpha: .5),
+            backgroundColor: surface,
+            disabledBackgroundColor: surface.withValues(alpha: .5),
+            side: BorderSide(color: muted.withValues(alpha: .4)),
+            minimumSize: const Size(0, 40),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            shape: shape,
+          )
+        : TextButton.styleFrom(shape: shape)),
     iconButtonTheme: IconButtonThemeData(
         style: IconButton.styleFrom(
       // 不指定前景色。实心按钮要用 onPrimary，否则加号会变成次要文字色，贴在主色底上。
