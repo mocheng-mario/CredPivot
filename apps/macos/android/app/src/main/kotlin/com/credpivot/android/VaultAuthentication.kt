@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.LinearLayout
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.util.concurrent.ExecutorService
@@ -17,6 +18,7 @@ internal class VaultAuthentication(
     private val activity: Activity,
     private val secure: SecureStore,
     private val worker: ExecutorService,
+    private val onPromptFinished: () -> Unit = {},
     private val currentEpoch: () -> Long,
 ) {
     private val strings = AndroidStrings(activity)
@@ -89,17 +91,36 @@ internal class VaultAuthentication(
     }
 
     // API 28 没有 BiometricManager；保留该系统版本的指纹能力检测。
+    // 返回 true 表示使用强生物识别，false 表示只有弱指纹可用，null 表示不能弹出系统验证。
     @Suppress("DEPRECATION")
-    private fun biometricAvailable(): Boolean {
+    private fun biometricStrength(enroll: Boolean): Boolean? {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
-            val manager = activity.getSystemService(android.hardware.biometrics.BiometricManager::class.java) ?: return false
-            return if (android.os.Build.VERSION.SDK_INT >= 30) {
-                manager.canAuthenticate(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
-                    android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS
-            } else manager.canAuthenticate() == android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS
+            val manager = activity.getSystemService(android.hardware.biometrics.BiometricManager::class.java) ?: return null
+            if (android.os.Build.VERSION.SDK_INT < 30) {
+                return if (manager.canAuthenticate() == android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS) true else null
+            }
+            val strong = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
+            val weak = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK
+            fun usable(authenticators: Int) = manager.canAuthenticate(authenticators) == android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS
+            // 已有密钥必须沿用创建时的强度，不能用弱指纹去解强密钥。
+            if (!enroll && secure.biometricConfigured) return if (usable(if (secure.biometricUsesStrong()) strong else weak)) secure.biometricUsesStrong() else null
+            if (usable(strong)) return true
+            // 弱指纹只在 debug 包启用，正式包不能因此通过。
+            if (allowWeakBiometric() && usable(weak)) return false
+            return null
         }
         val manager = activity.getSystemService(android.hardware.fingerprint.FingerprintManager::class.java)
-        return manager?.isHardwareDetected == true && manager.hasEnrolledFingerprints()
+        return if (manager?.isHardwareDetected == true && manager.hasEnrolledFingerprints()) true else null
+    }
+
+    private fun allowWeakBiometric(): Boolean =
+        activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+
+    private fun weakBiometricEnrolled(): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 30) return false
+        val manager = activity.getSystemService(android.hardware.biometrics.BiometricManager::class.java) ?: return false
+        return manager.canAuthenticate(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+            android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS
     }
 
     /** 系统凭据请求先建立自己的会话，再沿用 App 的解锁策略，成功后继续原请求。 */
@@ -171,10 +192,29 @@ internal class VaultAuthentication(
                     main.post { promptPassword() }; return@execute
                 }
                 // 没有传感器、未录入或被系统锁定时，不再尝试一个注定失败的系统弹窗。
-                val cipher = try {
-                    if (!biometricAvailable()) { main.post { promptPassword(true) }; return@execute }
-                    secure.biometricCipher(mode == "enableBiometric")
-                } catch (_: Exception) { main.post { promptPassword(true) }; return@execute }
+                val enroll = mode == "enableBiometric"
+                val chosen = biometricStrength(enroll)
+                if (chosen == null) {
+                    val weakRejected = enroll && !allowWeakBiometric() && weakBiometricEnrolled()
+                    main.post {
+                        if (weakRejected) result.error("biometric_weak", strings.get(R.string.authentication_biometric_weak_release), null)
+                        else promptPassword(true)
+                    }
+                    return@execute
+                }
+                var strong = chosen
+                // 这台模拟器把虚拟指纹报成 Class 3，但 Keystore 握手不会完成。
+                // 带 CryptoObject 的请求停在 Waiting for cookie，弹窗不会出现。debug 只做系统验证。
+                val bindKey = strong && !allowWeakBiometric()
+                val cipher = try { secure.biometricCipher(enroll, bindKey) }
+                catch (_: Exception) {
+                    // 强生物识别检测通过但密钥创建失败时，已录入的弱指纹仍应弹出系统验证。
+                    if (enroll && strong && allowWeakBiometric() && weakBiometricEnrolled()) {
+                        strong = false
+                        try { secure.biometricCipher(true, false) } catch (_: Exception) { null }
+                    } else null
+                } ?: run { main.post { promptPassword(true) }; return@execute }
+                val allowStrong = strong
                 main.post {
                     if (!active()) { result.success(false); return@post }
                     try {
@@ -185,11 +225,11 @@ internal class VaultAuthentication(
                             ) { _, _ -> if (mode == "enableBiometric") cancellation.cancel() else promptPassword() }
                             .apply {
                                 if (android.os.Build.VERSION.SDK_INT >= 30) {
-                                    setAllowedAuthenticators(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                                    setAllowedAuthenticators(if (allowStrong) android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                        else android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK)
                                 }
                             }.build()
-                        prompt.authenticate(BiometricPrompt.CryptoObject(cipher), cancellation, activity.mainExecutor,
-                            object : BiometricPrompt.AuthenticationCallback() {
+                        val callback = object : BiometricPrompt.AuthenticationCallback() {
                                 override fun onAuthenticationError(code: Int, text: CharSequence) {
                                     // 转入密码框后忽略系统弹窗的迟到回调，不能把新验证提前结束。
                                     if (passwordStarted.get() || completed.get()) return
@@ -209,8 +249,9 @@ internal class VaultAuthentication(
                                     }
                                     work(biometricResult) {
                                         if (!active()) return@work false
-                                        val authenticatedCipher = value.cryptoObject?.cipher
-                                            ?: throw AgentFailure("biometric_crypto_missing", strings.get(R.string.biometric_crypto_missing))
+                                        val authenticatedCipher = if (bindKey) {
+                                            value.cryptoObject?.cipher ?: throw AgentFailure("biometric_crypto_missing", strings.get(R.string.biometric_crypto_missing))
+                                        } else cipher
                                         if (mode == "enableBiometric") {
                                             val material = try { NativeAgent.call("local_unlock_material").getJSONObject("material") }
                                                 catch (error: AgentFailure) { throw error }
@@ -249,7 +290,10 @@ internal class VaultAuthentication(
                                         true
                                     }
                                 }
-                            })
+                        }
+                        // 正式包的强密钥必须携带 CryptoObject。debug 和 Class 2 都不能带，否则弹窗不会出现或被系统拒绝。
+                        if (bindKey) prompt.authenticate(BiometricPrompt.CryptoObject(cipher), cancellation, activity.mainExecutor, callback)
+                        else prompt.authenticate(cancellation, activity.mainExecutor, callback)
                     } catch (_: Exception) { promptPassword(true) }
                 }
             } catch (error: Exception) { main.post { failure(result, error) } }
@@ -258,13 +302,28 @@ internal class VaultAuthentication(
 
     private fun passwordPrompt(mode: String, result: MethodChannel.Result, signal: CancellationSignal) {
         if (signal.isCanceled || activity.isFinishing || activity.isDestroyed) { result.success(false); return }
+        val density = activity.resources.displayMetrics.density
         val input = EditText(activity).apply {
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
-            imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            setSingleLine(); hint = strings.get(R.string.authentication_master_hint)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            // setSingleLine() 会换成不掩码的 TransformationMethod，必须在它之后恢复密码掩码。
+            setSingleLine()
+            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+            hint = strings.get(R.string.authentication_master_hint)
+            minHeight = (48 * density).toInt()
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
-        val dialog = AlertDialog.Builder(activity).setTitle(strings.get(R.string.authentication_master_title)).setView(input)
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (20 * density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(activity).setTitle(strings.get(R.string.authentication_master_title)).setView(content)
             .setNegativeButton(strings.get(android.R.string.cancel)) { _, _ -> signal.cancel() }
             .setPositiveButton(strings.get(R.string.authentication_verify), null).create()
         dialog.setCanceledOnTouchOutside(false)
@@ -274,6 +333,10 @@ internal class VaultAuthentication(
             if (dialog.isShowing) dialog.dismiss()
         } }
         dialog.setOnShowListener {
+            input.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) false
+                else { dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); true }
+            }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (signal.isCanceled) return@setOnClickListener
                 val password = input.text.toString()
@@ -315,9 +378,14 @@ internal class VaultAuthentication(
 
     private fun finishAuthentication(signal: CancellationSignal) {
         // 迟到的旧验证回调不能清除刚开始的新验证。
-        if (authentication === signal) authentication = null
+        if (authentication === signal) {
+            authentication = null
+            main.post { onPromptFinished() }
+        }
     }
 
     fun cancelAuthentication() { authentication?.cancel() }
+
+    fun isPrompting(): Boolean = authentication?.isCanceled == false
 
 }

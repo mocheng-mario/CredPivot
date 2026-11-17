@@ -13,6 +13,9 @@ pub struct AppSettings {
     pub version: u32,
     pub vault_idle_seconds: u64,
     pub auto_unlock_on_wake: bool,
+    /// 只有一个可选项时跳过再次选择和确认。目前仅通行证登录使用。
+    #[serde(default = "default_simplify_single_confirmation")]
+    pub simplify_single_confirmation: bool,
     pub sensitive_auth_seconds: u64,
     pub browser_idle_seconds: u64,
     pub clipboard_clear_seconds: u64,
@@ -49,6 +52,7 @@ impl Default for AppSettings {
             version: 1,
             vault_idle_seconds: 300,
             auto_unlock_on_wake: true,
+            simplify_single_confirmation: default_simplify_single_confirmation(),
             sensitive_auth_seconds: 120,
             browser_idle_seconds: 300,
             clipboard_clear_seconds: 30,
@@ -169,6 +173,8 @@ impl AppSettings {
     }
 }
 
+fn default_simplify_single_confirmation() -> bool { true }
+
 pub fn app_settings_path() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -196,6 +202,7 @@ pub fn effective_app_settings() -> AppSettings {
         // 手工编辑出错时不放宽安全窗口，也不覆盖损坏文件；设置页可恢复默认值。
         AppSettings {
             vault_idle_seconds: 60,
+            simplify_single_confirmation: false,
             sensitive_auth_seconds: 0,
             git_ssh_auth_seconds: 0,
             ssh_sign_policy: "biometric".into(),

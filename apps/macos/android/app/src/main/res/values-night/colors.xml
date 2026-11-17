@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="passkey_window">#FF161821</color>
+    <color name="passkey_card">#2A2D3A</color>
+    <color name="passkey_stroke">#3E4254</color>
+</resources>

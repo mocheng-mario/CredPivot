@@ -40,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private var clipboardToken: String? = null
     private var clipboardExpiresAt = 0L
     private var bridgeDestroyed = false
+    private var lockAfterPrompt = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -49,7 +50,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         secure = SecureStore(this)
-        verification = VaultAuthentication(this, secure, worker) { epoch.get() }
+        verification = VaultAuthentication(this, secure, worker, onPromptFinished = ::finishDeferredLock) { epoch.get() }
         check(NativeAgent.initialize(filesDir.absolutePath, cacheDir.absolutePath) == 0)
         NativeAgent.activateUiSession(uiOwner)
         worker.execute { try { NativeAgent.claimUiSession(uiOwner); clearTransferCache() } catch (_: AgentFailure) {} }
@@ -403,6 +404,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        lockAfterPrompt = false
         NativeAgent.activateUiSession(uiOwner)
         if (!worker.isShutdown) worker.execute { try { NativeAgent.claimUiSession(uiOwner) } catch (_: AgentFailure) {} }
         clearExpiredClipboard()
@@ -421,12 +423,33 @@ class MainActivity : FlutterActivity() {
         super.onStop()
         // 系统文件选择是用户主动发起的流程；其他离开 App 的情况立即清除当前授权。
         if (!isChangingConfigurations && documentResult == null && ::channel.isInitialized) {
-            NativeAgent.deactivateUiSession(uiOwner)
-            epoch.incrementAndGet(); verification.cancelAuthentication()
-            channel.invokeMethod("onVaultLocked", null)
-            worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
-            worker.execute { clearTransferCache() }
+            // 系统指纹框会让页面进入 onStop。这时取消会把刚出现的弹窗立刻关掉。
+            if (::verification.isInitialized && verification.isPrompting()) { lockAfterPrompt = true; return }
+            lockBecauseBackgrounded()
         }
+    }
+
+    private fun finishDeferredLock() {
+        if (!lockAfterPrompt || !::channel.isInitialized) return
+        // 再等一次主线程：验证结束时页面通常正在恢复。这时上锁会取消紧接着的指纹框。
+        main.post {
+            if (!lockAfterPrompt || !::channel.isInitialized) return@post
+            if (::verification.isInitialized && verification.isPrompting()) return@post
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                lockAfterPrompt = false
+                return@post
+            }
+            lockBecauseBackgrounded()
+        }
+    }
+
+    private fun lockBecauseBackgrounded() {
+        lockAfterPrompt = false
+        NativeAgent.deactivateUiSession(uiOwner)
+        epoch.incrementAndGet(); verification.cancelAuthentication()
+        channel.invokeMethod("onVaultLocked", null)
+        worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        worker.execute { clearTransferCache() }
     }
 
     private fun clearTransferCache() {

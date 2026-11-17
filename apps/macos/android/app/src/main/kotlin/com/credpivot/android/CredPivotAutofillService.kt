@@ -47,7 +47,7 @@ internal data class AutofillForm(
     companion object {
         fun parse(structure: AssistStructure): AutofillForm? {
             val packageName = structure.activityComponent?.packageName ?: return null
-            if (packageName == "com.credpivot.android") return null
+            if (packageName == "com.credpivot.android" || packageName == "com.credpivot.android.debug") return null
             val nodes = mutableListOf<AssistStructure.ViewNode>()
             val hosts = java.util.IdentityHashMap<AssistStructure.ViewNode, String?>()
             val schemes = java.util.IdentityHashMap<AssistStructure.ViewNode, String?>()

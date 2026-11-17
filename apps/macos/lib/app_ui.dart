@@ -202,7 +202,7 @@ ThemeData buildAppTheme({Brightness? brightness}) {
         TextButtonThemeData(style: TextButton.styleFrom(shape: shape)),
     iconButtonTheme: IconButtonThemeData(
         style: IconButton.styleFrom(
-      foregroundColor: muted,
+      // 不指定前景色。实心按钮要用 onPrimary，否则加号会变成次要文字色，贴在主色底上。
       iconSize: 19,
       shape: shape,
     )),

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="app_name">CredPivot</string>
     <string name="authentication_title">CredPivot 身份验证</string>
     <string name="authentication_master_title">请输入 CredPivot 主密码</string>
     <string name="authentication_master_hint">主密码</string>
@@ -9,14 +10,24 @@
     <string name="biometric_crypto_missing">指纹已通过，但系统未返回已授权的加密操作。请重新设置指纹解锁。</string>
     <string name="biometric_material_failed">指纹已通过，但读取保险库解锁材料失败。请使用主密码解锁后重新设置。</string>
     <string name="biometric_encrypt_failed">指纹已通过，但系统密钥加密解锁材料失败。请重新设置；若仍失败，可暂时使用主密码。</string>
+    <string name="biometric_encrypt_unauthenticated">指纹已通过，但系统没有把这次验证授权给密钥，解锁材料无法加密。正式版必须使用已授权的密钥，因此这次不能启用指纹。</string>
     <string name="biometric_policy_failed">指纹已通过，但加密本机认证策略失败。请使用主密码解锁后重新设置。</string>
     <string name="biometric_save_failed">指纹已通过，但本机安全存储写入失败。请检查存储空间后重新设置。</string>
     <string name="authentication_password_wrong">主密码不正确，请重新输入</string>
     <string name="authentication_biometric_unavailable">设备没有可用的生物识别，请使用主密码；如需启用指纹，请先在系统中设置。</string>
+    <string name="authentication_biometric_weak_release">系统指纹属于弱生物识别。正式版只接受强生物识别，不能用它启用指纹解锁。</string>
     <string name="webdav_response_invalid">WebDAV 目录响应解析失败，请检查服务端返回的 XML 内容。</string>
     <string name="passkey_preparing">正在检查请求来源。首次使用原生应用时，需要联网验证网站的应用关联。</string>
     <string name="autofill_submitted_account">本次保存的账号：%1$s</string>
     <string name="autofill_otp_length">验证码位数与页面输入格数不同，请选择对应的 MFA 记录。</string>
+    <string name="passkey_login_title">通行密钥登录</string>
+    <string name="passkey_subtitle">验证身份后，选择要用于这个网站的通行密钥。</string>
+    <string name="passkey_accounts">选择通行密钥</string>
+    <string name="passkey_confirm">确认</string>
+    <string name="passkey_partition">分区</string>
+    <string name="passkey_locked">保险库已锁定。请重新验证后再完成登录。</string>
+    <string name="passkey_auth_expired">刚才的验证已失效。请重新验证后再完成登录。</string>
+    <string name="passkey_response_invalid">通行密钥已经生成，但系统没有接受登录结果。请再试一次。</string>
     <string name="passkey_choose">解锁并选择通行密钥</string>
     <string name="passkey_create">创建通行密钥</string>
     <string name="passkey_failed">通行密钥操作失败，请核对网站及请求后重试。</string>

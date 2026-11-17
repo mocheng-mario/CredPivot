@@ -15242,6 +15242,24 @@
         "main_android.dart"
       ]
     },
+    "android.settings.simplifySingleConfirmation": {
+      "source": "唯一项直接确认",
+      "translation": "唯一项直接确认",
+      "description": "Skip a second selection when only one choice exists. Currently used by passkey sign-in.",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.settings.simplifySingleConfirmationHelp": {
+      "source": "只有一个可选项时跳过再次选择和确认。目前仅用于通行证登录。",
+      "translation": "只有一个可选项时跳过再次选择和确认。目前仅用于通行证登录。",
+      "description": "Skip a second selection when only one choice exists. Currently used by passkey sign-in.",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
     "android.biometric.enabledHelp": {
       "source": "已启用，修改指纹后需重新启用",
       "translation": "已启用，修改指纹后需重新启用",

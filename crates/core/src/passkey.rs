@@ -37,6 +37,7 @@ pub struct Summary {
     pub created_at_ms: i64,
     pub last_used_at_ms: Option<i64>,
     pub group_id: Option<String>,
+    pub partition_id: String,
     pub linked_logins: Vec<Value>,
 }
 
@@ -260,9 +261,11 @@ impl Request {
         if let Some(package) = &self.android_package { client_json["androidPackageName"] = json!(package); }
         let client_data = serde_json::to_vec(&client_json)
         .map_err(|_| invalid())?;
-        // 浏览器已计算的 hash 必须原样签名，不能用重新序列化的 JSON 替代。
+        // 浏览器给出的 hash 必须原样签名，不能改用本地重新序列化的 JSON。
+        // clientDataJSON 不能是空字符串：Chrome 会先按 WebAuthn JSON 解析响应，空值直接失败，
+        // 此时提供方页面已经关闭，网站只能看到登录失败。解析成功后浏览器会换回自己的 clientDataJSON。
         let client_hash: [u8; 32] = self.client_data_hash.unwrap_or_else(|| Sha256::digest(&client_data).into());
-        let client_encoded = if self.client_data_hash.is_some() { String::new() } else { URL_SAFE_NO_PAD.encode(&client_data) };
+        let client_encoded = URL_SAFE_NO_PAD.encode(&client_data);
         let mut auth_data = Sha256::digest(self.rp_id.as_bytes()).to_vec();
         // UP + UV + BE。可迁移凭据使用零计数；未确认异地备份，不能声称 BS=true。
         auth_data.push(if self.create { 0x4d } else { 0x0d });
@@ -419,7 +422,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Summary>> {
 }
 
 fn list_summaries(conn: &Connection) -> Result<Vec<Summary>> {
-    let mut stmt = conn.prepare("SELECT p.credential_id,p.item_id,p.rp_id,p.username,p.display_name,p.created_at_ms,u.last_used_at_ms,i.group_id
+    let mut stmt = conn.prepare("SELECT p.credential_id,p.item_id,p.rp_id,p.username,p.display_name,p.created_at_ms,u.last_used_at_ms,i.group_id,i.partition_id
         FROM passkey_credentials p JOIN items i ON i.id=p.item_id LEFT JOIN local_usage u ON u.item_id=p.item_id
         WHERE i.trashed=0 ORDER BY p.created_at_ms DESC,p.credential_id")?;
     let rows = stmt.query_map([], |r| {
@@ -432,6 +435,7 @@ fn list_summaries(conn: &Connection) -> Result<Vec<Summary>> {
             created_at_ms: r.get(5)?,
             last_used_at_ms: r.get(6)?,
             group_id: r.get(7)?,
+            partition_id: r.get(8)?,
             linked_logins: Vec::new(),
         })
     })?;

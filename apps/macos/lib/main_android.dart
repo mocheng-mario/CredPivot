@@ -648,7 +648,7 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
       final backup = AgentBridge.payloadOf(await AgentBridge.request({'type': 'app_settings_backup'}));
       final next = {...settings};
       // 只恢复本页配置，不改变保险库位置、WebDAV 接入或设备名称。
-      for (final key in [...fields.keys, 'theme', 'language', 'accent_color', 'auto_unlock_on_wake']) { next[key] = defaults[key]; }
+      for (final key in [...fields.keys, 'theme', 'language', 'accent_color', 'auto_unlock_on_wake', 'simplify_single_confirmation']) { next[key] = defaults[key]; }
       final response = await AgentBridge.saveAppSettings(next);
       final saved = Map<String, dynamic>.from(response['settings'] as Map);
       AppPresentation.instance.apply(saved);
@@ -718,7 +718,7 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
           }, child: const LText('android.language.export')),
         ]),
       ])),
-      if (matches('security', ['android.settings.wakeAuth', 'android.unlock.biometric', 'android.biometric.setup.title', 'android.settings.backgroundLock',
+      if (matches('security', ['android.settings.wakeAuth', 'android.settings.simplifySingleConfirmation', 'android.unlock.biometric', 'android.biometric.setup.title', 'android.settings.backgroundLock',
         for (final entry in fields.entries) if (fieldSections[entry.key] == 'security') entry.value]))
       AppPanel(title: tr('android.settings.security'), icon: Icons.security_outlined, child: Column(children: [
         if (matches('security', ['android.unlock.biometric', 'android.biometric.setup.title']))
@@ -738,6 +738,10 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
         SwitchListTile(contentPadding: EdgeInsets.zero, title: const LText('android.settings.wakeAuth'),
           subtitle: const LText('android.biometric.setup.wakeHelp'), value: settings['auto_unlock_on_wake'] == true,
           onChanged: busy ? null : (value) => setState(() => settings['auto_unlock_on_wake'] = value)),
+        if (matches('security', ['android.settings.simplifySingleConfirmation']))
+        SwitchListTile(contentPadding: EdgeInsets.zero, title: const LText('android.settings.simplifySingleConfirmation'),
+          subtitle: const LText('android.settings.simplifySingleConfirmationHelp'), value: settings['simplify_single_confirmation'] != false,
+          onChanged: busy ? null : (value) => setState(() => settings['simplify_single_confirmation'] = value)),
         ...numericFields('security'),
         if (matches('security', ['android.settings.backgroundLock']))
         const LText('android.settings.backgroundLock'),

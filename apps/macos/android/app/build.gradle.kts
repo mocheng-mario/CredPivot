@@ -47,6 +47,10 @@ android {
     sourceSets.getByName("main").jniLibs.srcDir("src/main/rustLibs")
 
     buildTypes {
+        debug {
+            // 与正式包分开安装，避免 debug 签名覆盖已安装的 release。
+            applicationIdSuffix = ".debug"
+        }
         release {
             // 发布密钥由开发者保管；缺少配置时不回退到 Debug 签名。
             val signingFile = rootProject.file("key.properties")
