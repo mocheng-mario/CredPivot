@@ -159,11 +159,11 @@ class PasskeyActivity : Activity() {
             } catch (error: Exception) {
                 main.post { if (active && current == epoch.get()) {
                     delivering = false
-                    preservingStop = false
                     updateBusy(false)
                     showNotice(if (error is AgentFailure) errorText(error.code, error.message, error.details, stage)
                         else strings.get(R.string.passkey_failed), true)
                     showVerification()
+                    releasePromptGuard()
                 } }
             }
         }
@@ -176,13 +176,13 @@ class PasskeyActivity : Activity() {
         updateBusy(true)
         val callback = object : MethodChannel.Result {
             override fun success(value: Any?) {
-                updateBusy(false)
                 if (!active) return
-                if (value == true) complete() else {
+                if (value == true) releasePromptGuard { updateBusy(false); complete() } else {
+                    updateBusy(false)
                     showNotice(strings.get(R.string.autofill_cancelled), true)
                     showVerification()
+                    releasePromptGuard()
                 }
-                releasePromptGuard()
             }
             override fun error(code: String, message: String?, details: Any?) {
                 updateBusy(false)
@@ -260,8 +260,8 @@ class PasskeyActivity : Activity() {
                 if (credentialPartition.isNotEmpty() && credentialId.isNotEmpty()) {
                     partition = credentialPartition
                     returning = true
-                    // 保险库已经在进入列表前验证过。唯一通行证不再次选择或确认。
-                    finishSelection(credentialId, "", partition)
+                    // 解锁状态不代表敏感操作授权仍有效；复用现有验证流程处理授权过期。
+                    authenticate { finishSelection(credentialId, "", credentialPartition) }
                     return@execute
                 }
             }
@@ -389,12 +389,26 @@ class PasskeyActivity : Activity() {
 
     private fun promptVisible() = ::verification.isInitialized && verification.isPrompting()
 
-    private fun releasePromptGuard() {
-        // 先让已经排队的 onStop 执行。生物识别窗口关闭时，这次 onStop 不能把刚通过的验证清掉。
-        main.post { main.post {
-            if (!active || delivering || stopped || promptVisible()) return@post
+    private fun releasePromptGuard(complete: (() -> Unit)? = null) {
+        // 等系统验证窗口关闭后的生命周期通知；仍在后台时结束会话，不能继续凭据操作。
+        main.post { main.post release@{
+            if (!active || delivering || promptVisible()) return@release
+            if (stopped) {
+                endSession()
+                if (!isFinishing) finish()
+                return@release
+            }
             preservingStop = false
+            complete?.invoke()
         } }
+    }
+
+    private fun endSession() {
+        if (!active) return
+        active = false; epoch.incrementAndGet(); generation++
+        NativeAgent.deactivateUiSession(uiOwner)
+        if (::verification.isInitialized) verification.cancelAuthentication()
+        worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
     }
 
     override fun onStop() {
@@ -402,19 +416,11 @@ class PasskeyActivity : Activity() {
         stopped = true
         // 系统生物识别和主密码框都会触发 onStop。这时结束页面会把已经通过的验证变成登录失败，而且来不及显示原因。
         if (preservingStop || delivering) return
-        active = false; epoch.incrementAndGet(); generation++
-        NativeAgent.deactivateUiSession(uiOwner)
-        if (::verification.isInitialized) verification.cancelAuthentication()
-        worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        endSession()
         if (!isFinishing) finish()
     }
     override fun onDestroy() {
-        if (active) {
-            active = false; epoch.incrementAndGet()
-            NativeAgent.deactivateUiSession(uiOwner)
-            if (::verification.isInitialized) verification.cancelAuthentication()
-            worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
-        }
+        endSession()
         main.removeCallbacksAndMessages(null); hash?.fill(0); worker.shutdown(); super.onDestroy()
     }
 

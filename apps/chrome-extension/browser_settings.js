@@ -190,17 +190,25 @@ export async function readBrowserSettings() {
   return settings;
 }
 
-export async function writeBrowserSettings(settings) {
+async function persistBrowserSettings(settings, current) {
+  const normalized = normalizeBrowserSettings(settings);
+  const error = settingsError(normalized);
+  if (error) throw new Error(error);
+  normalized.updated_at_ms = Math.max(Date.now(), current.updated_at_ms + 1);
+  normalized.device_name = "";
+  await chrome.storage.local.set({[STORAGE_KEY]: normalized});
+  await mirrorExactPasskeyDenies(normalized);
+  return normalized;
+}
+
+export async function writeBrowserSettings(settings, expected) {
   return serializeSettingsWrite(async () => {
-    const normalized = normalizeBrowserSettings(settings);
-    const error = settingsError(normalized);
-    if (error) throw new Error(error);
     const current = await readBrowserSettings();
-    normalized.updated_at_ms = Math.max(Date.now(), current.updated_at_ms + 1);
-    normalized.device_name = "";
-    await chrome.storage.local.set({[STORAGE_KEY]: normalized});
-    await mirrorExactPasskeyDenies(normalized);
-    return normalized;
+    // 与同步写入共用队列，检查和保存之间不能插入另一份设置。
+    if (expected !== undefined && JSON.stringify(current) !== JSON.stringify(expected)) {
+      throw new Error("设置已在其他页面或同步中更新，请刷新设置页后重新修改并保存");
+    }
+    return persistBrowserSettings(settings, current);
   });
 }
 
@@ -222,9 +230,13 @@ export async function acceptBrowserSettings(document, expected) {
 }
 
 export async function addExactDeny(section, origin) {
-  const settings = await readBrowserSettings();
-  const list = section === "save_prompt" ? settings.save_prompt.deny : settings[section]?.deny;
-  if (!list || rulesMatch(list, origin) || list.length >= 100) return settings;
-  list.push({id: ruleId(), uri: origin, match_mode: "exact_origin"});
-  return writeBrowserSettings(settings);
+  return serializeSettingsWrite(async () => {
+    const settings = await readBrowserSettings();
+    const list = section === "save_prompt" ? settings.save_prompt.deny : settings[section]?.deny;
+    if (!list) throw new Error("网站规则类型无效");
+    if (rulesMatch(list, origin)) return settings;
+    if (list.length >= 100) throw new Error("禁用规则已达 100 条，请先在插件设置中删除部分规则");
+    list.push({id: ruleId(), uri: origin, match_mode: "exact_origin"});
+    return persistBrowserSettings(settings, settings);
+  });
 }

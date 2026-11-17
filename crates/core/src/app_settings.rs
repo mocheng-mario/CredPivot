@@ -266,6 +266,10 @@ pub fn write_app_settings(settings: &AppSettings) -> io::Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let old = read_app_settings().ok();
+    // 界面可能在等待验证时收到同步更新，必须在同一写锁内拒绝旧快照。
+    if old.as_ref().is_some_and(|old| settings.updated_at_ms != old.updated_at_ms || settings.device_name != old.device_name) {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "配置已更新，请重新加载设置后再保存"));
+    }
     if old.as_ref().is_none_or(|old| crate::settings_sync::app_values(old) != crate::settings_sync::app_values(&settings)) {
         settings.updated_at_ms = crate::repo::now_ms().max(old.as_ref().map_or(0, |s| s.updated_at_ms) + 1);
         settings.device_name = crate::settings_sync::device_name();

@@ -591,7 +591,7 @@ class _SettingsPageState extends State<SettingsPage> {
       if (!mounted) return;
       final next = Map<String, dynamic>.from(current['settings'] as Map);
       for (final entry in _draft.entries) {
-        if (!entry.key.startsWith('shortcut_')) next[entry.key] = entry.value;
+        if (!entry.key.startsWith('shortcut_') && entry.key != 'updated_at_ms' && entry.key != 'device_name') next[entry.key] = entry.value;
       }
       for (final key in _numericKeys) {
         final value = int.parse(_numbers[key]!.text);

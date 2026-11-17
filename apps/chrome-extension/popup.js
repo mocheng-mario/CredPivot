@@ -505,7 +505,7 @@ async function saveCaptured() {
   try {
     await getTargetTab();
     const response = value.fromPrompt
-      ? await chrome.runtime.sendMessage({type: "save_prompt_commit", update, username, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId})
+      ? await chrome.runtime.sendMessage({type: "save_prompt_commit", offer_id: value.offerId, update, username, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId})
       : await chrome.runtime.sendMessage({ type: update ? "update_credential" : "save_credential", tab_id: value.tabId, document_id: value.documentId, username, password: value.password, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId });
     if (!response?.ok) { showError(response); return; }
     const saved = response.payload?.credential;
@@ -531,9 +531,9 @@ async function saveCaptured() {
 async function leaveSavePage() {
   if (busy) return;
   const saved = !$("saveResult").hidden;
-  const fromPrompt = captured?.fromPrompt === true;
+  const offerId = captured?.fromPrompt ? captured.offerId : null;
   clearCapturedForm();
-  if (fromPrompt && !saved) await chrome.runtime.sendMessage({type:"save_prompt_dismiss"}).catch(() => {});
+  if (offerId && !saved) await chrome.runtime.sendMessage({type:"save_prompt_dismiss", offer_id: offerId}).catch(() => {});
   setSavePage(false);
   if (!saved) {
     setStatus("已取消保存。");
@@ -567,7 +567,7 @@ $("saveBack").addEventListener("click", leaveSavePage);
 $("saveDone").addEventListener("click", leaveSavePage);
 $("saveMute").addEventListener("click", async () => {
   if (busy || !captured?.fromPrompt) return;
-  const response = await chrome.runtime.sendMessage({type:"save_prompt_mute"});
+  const response = await chrome.runtime.sendMessage({type:"save_prompt_mute", offer_id: captured.offerId});
   if (!response?.ok) { setStatus(response?.message || "设置失败", "error"); return; }
   clearCapturedForm();
   setSavePage(false);
@@ -575,7 +575,7 @@ $("saveMute").addEventListener("click", async () => {
 });
 window.addEventListener("pagehide", () => {
   if (captured?.fromPrompt && $("saveResult").hidden) {
-    chrome.runtime.sendMessage({type:"save_prompt_dismiss"}).catch(() => {});
+    chrome.runtime.sendMessage({type:"save_prompt_dismiss", offer_id: captured.offerId}).catch(() => {});
   }
 });
 
@@ -708,7 +708,7 @@ async function offerPendingSave() {
     setStatus(offer.kind === "update" ? "有一份待更新的密码。请先连接，再确认保存。" : "有一份待保存的密码。请先连接，再确认保存。", "warning");
     return;
   }
-  captured = {origin: offer.origin, username: offer.username || "", password: "", fromPrompt: true, documentId: "prompt", tabId: targetTab?.id};
+  captured = {offerId: offer.offer_id, origin: offer.origin, username: offer.username || "", password: "", fromPrompt: true, documentId: "prompt", tabId: targetTab?.id};
   if (offer.kind === "update" && offer.credential_id) {
     if (!candidates.some((row) => row.id === offer.credential_id)) {
       candidates.push({id: offer.credential_id, username: offer.username || "", current_revision: offer.expected_revision || "", password_fill_allowed: true, display_name: "", partition_name: ""});

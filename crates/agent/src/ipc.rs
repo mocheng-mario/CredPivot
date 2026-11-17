@@ -894,7 +894,10 @@ async fn handle_request_inner(
             if protection_changed && v.vault_exists() && !v.authorize_sensitive_operation() {
                 return AgentResponse::err("auth_required", "identity verification required");
             }
-            if credpivot_core::write_app_settings(&settings).is_err() {
+            if let Err(error) = credpivot_core::write_app_settings(&settings) {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    return AgentResponse::err("bad_settings", "配置已更新，请重新加载设置后再保存");
+                }
                 return AgentResponse::err("settings_write", "配置保存失败，原配置未变更");
             }
             settings = match credpivot_core::read_app_settings() {

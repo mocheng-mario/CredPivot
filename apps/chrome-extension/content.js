@@ -86,14 +86,15 @@
   function valid(target) {
     return target && targets.get(target.id) === target && target.url === location.href && target.el.form === target.form && role(target.el, target.manual) === target.kind;
   }
-  function loginFields(capture = false, target = null) {
+  function loginFields(capture = false, target = null, form = null) {
     const focused = valid(target) && target.kind !== 'otp' ? target.el : null;
-    let candidates = inputs(focused ? scopeFor(focused) : document,capture);
+    let candidates = form ? [...form.elements].filter((input) => usable(input,capture) && input.form === form)
+      : inputs(focused ? scopeFor(focused) : document,capture);
     const passwords = candidates.filter((input) => input.type === 'password' && !otpHint(hint(input)));
     const pass = (capture && passwords.find((input) => input.autocomplete === 'new-password')) ||
       (focused?.type === 'password' ? focused : null) ||
       passwords.find((input) => input.autocomplete === 'current-password') || passwords.find((input) => input.autocomplete !== 'new-password');
-    if (!focused && pass) candidates = inputs(scopeFor(pass),capture);
+    if (!form && !focused && pass) candidates = inputs(scopeFor(pass),capture);
     let user = focused && target.kind === 'username' ? focused : candidates.find((input) =>
       ['text','email','tel'].includes(input.type) && namedUsername(input) && !excluded(input) && !otpHint(hint(input)));
     if (!user && pass) user = candidates.filter((input) => ['text', 'email', 'tel'].includes(input.type) && !excluded(input) &&
@@ -512,7 +513,7 @@
   listen(document,'submit',(event) => {
     if (!savePrompt || !event.isTrusted || !(event.target instanceof HTMLFormElement)) return;
     const form = event.target;
-    const {user, pass} = loginFields(true);
+    const {user, pass} = loginFields(true, null, form);
     if (!pass?.value || (pass.form && pass.form !== form)) return;
     const username = user && (!user.form || user.form === form) ? user.value : '';
     void runtimeMessage({type:'save_prompt_capture', origin:location.origin, username, password:pass.value}).catch(() => {});

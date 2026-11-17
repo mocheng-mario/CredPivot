@@ -798,7 +798,7 @@ function currentSaveOffer() {
 }
 function publicSaveOffer(offer) {
   if (!offer) return null;
-  return {origin: offer.origin, username: offer.username, kind: offer.kind,
+  return {offer_id: offer.id, origin: offer.origin, username: offer.username, kind: offer.kind,
     credential_id: offer.credentialId, expected_revision: offer.revision};
 }
 const SAVE_BADGE = "存";
@@ -811,7 +811,9 @@ async function clearSaveBadge(tabId) {
   const text = await chrome.action.getBadgeText({tabId}).catch(() => "");
   if (text === SAVE_BADGE) await chrome.action.setBadgeText({tabId, text: ""}).catch(() => {});
 }
-function dropSaveOffer() {
+function dropSaveOffer(offerId) {
+  // 旧提示的取消或写入回调不能清除后来收到的新提示。
+  if (offerId !== undefined && saveOffer?.id !== offerId) return;
   const tabId = saveOffer?.tabId;
   if (saveOffer) saveOffer.password = "";
   saveOffer = null;
@@ -839,7 +841,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const settings = await readBrowserSettings();
         if (!savePromptEnabled(settings, origin)) { sendResponse({ok:true, prompt:false}); return; }
         const existing = currentSaveOffer();
-        if (existing && existing.origin === origin && Date.now() - existing.created < 2000) {
+        if (existing && existing.tabId === sender.tab.id && existing.documentId === sender.documentId &&
+            existing.origin === origin && existing.username === username && existing.password === password &&
+            Date.now() - existing.created < 2000) {
           sendResponse({ok:true, prompt:true, kind: existing.kind}); return;
         }
         let kind = "save", credentialId = "", revision = "";
@@ -855,7 +859,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const match = listed?.ok ? (listed.payload?.candidates || []).find((row) => row.username === username && row.password_fill_allowed !== false) : null;
           if (match) { kind = "update"; credentialId = match.id; revision = match.current_revision || ""; }
         }
-        saveOffer = {origin, username, password, kind, credentialId, revision, created: Date.now(), expires: Date.now() + 120000, tabId: sender.tab.id};
+        dropSaveOffer();
+        saveOffer = {id: crypto.randomUUID(), origin, username, password, kind, credentialId, revision,
+          created: Date.now(), expires: Date.now() + 120000, tabId: sender.tab.id, documentId: sender.documentId};
         const opened = await openSavePopup(sender.tab.windowId);
         if (!opened) await markSaveBadge(sender.tab.id);
         sendResponse({ok:true, prompt:true, kind, opened});
@@ -883,9 +889,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
       }
       if (msg.type === "browser_settings_save" && fromOptions) {
-        await writeBrowserSettings(msg.settings);
-        try { await syncBrowserSettings(); sendResponse({ok: true, synced: true}); }
-        catch (_) { sendResponse({ok: true, synced: false}); }
+        if (!msg.expected_settings || typeof msg.expected_settings !== "object") {
+          sendResponse({ok:false, message:"请刷新设置页后再保存"}); return;
+        }
+        try { await writeBrowserSettings(msg.settings, msg.expected_settings); }
+        catch (error) { sendResponse({ok:false, message:error.message || "保存失败"}); return; }
+        let synced = true;
+        try { await syncBrowserSettings(); } catch (_) { synced = false; }
+        sendResponse({ok: true, synced, settings: await readBrowserSettings()});
         return;
       }
       if (msg.type === "browser_settings_sync") {
@@ -905,21 +916,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (msg.type === "save_prompt_dismiss") {
-        dropSaveOffer();
+        if (typeof msg.offer_id === "string") dropSaveOffer(msg.offer_id);
         sendResponse({ok:true});
         return;
       }
       if (msg.type === "save_prompt_mute") {
         const offer = currentSaveOffer();
-        if (!offer) { sendResponse({ok:false, message:"保存提示已过期，请重新提交网页上的登录表单"}); return; }
-        await addExactDeny("save_prompt", offer.origin);
-        dropSaveOffer();
+        if (!offer || offer.id !== msg.offer_id) { sendResponse({ok:false, message:"保存提示已过期或已改变，请重新打开插件面板"}); return; }
+        try { await addExactDeny("save_prompt", offer.origin); }
+        catch (error) { sendResponse({ok:false, message:error.message || "设置失败"}); return; }
+        dropSaveOffer(offer.id);
         sendResponse({ok:true});
         return;
       }
       if (msg.type === "save_prompt_commit") {
         const offer = currentSaveOffer();
-        if (!offer) { sendResponse({ok:false, message:"保存提示已过期，请重新提交网页上的登录表单"}); return; }
+        if (!offer || offer.id !== msg.offer_id) { sendResponse({ok:false, message:"保存提示已过期或已改变，请重新打开插件面板"}); return; }
         const resp = await sendNative({
           action: msg.update === true ? "credential.update" : "credential.save",
           credential_id: msg.credential_id || offer.credentialId,
@@ -930,7 +942,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           display_name: msg.display_name ?? "",
           partition_id: msg.partition_id ?? "",
         });
-        if (resp?.ok) { dropSaveOffer(); await clearMetadataCache(); }
+        if (resp?.ok) { dropSaveOffer(offer.id); await clearMetadataCache(); }
         sendResponse(resp);
         return;
       }

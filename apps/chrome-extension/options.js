@@ -8,6 +8,8 @@ const lists = {
   fillDeny: $("fillDeny"),
   saveDeny: $("saveDeny"),
 };
+let loadedSettings = null;
+$("save").disabled = true;
 
 function setStatus(message, state = "idle") {
   $("status").textContent = message;
@@ -74,6 +76,7 @@ function syncVisibility() {
 }
 
 function show(settings) {
+  loadedSettings = settings;
   $("single").checked = settings.simplify_single_confirmation !== false;
   $("passkeyDefault").checked = settings.passkey.default_enabled !== false;
   $("fillDefault").checked = settings.fill.default_enabled !== false;
@@ -102,14 +105,17 @@ for (const button of document.querySelectorAll("[data-add]")) {
 for (const id of ["passkeyDefault", "fillDefault", "savePrompt"]) $(id).addEventListener("change", syncVisibility);
 
 $("save").addEventListener("click", async () => {
+  if (!loadedSettings || $("save").disabled) return;
   const settings = current();
   const error = settingsError(settings);
   if (error) { showToast(error, "error"); return; }
   hideToast();
-  $("save").disabled = true;
+  const controls = [...document.querySelectorAll("main input, main select, main button, #save")];
+  for (const control of controls) control.disabled = true;
   try {
-    const response = await chrome.runtime.sendMessage({type: "browser_settings_save", settings});
+    const response = await chrome.runtime.sendMessage({type: "browser_settings_save", settings, expected_settings: loadedSettings});
     if (!response?.ok) throw new Error(response?.message || "保存失败");
+    show(response.settings);
     if (response.synced) {
       showToast("已保存到 Mac App。可在 App 的同步范围中开启浏览器设置备份。", "success");
     } else {
@@ -118,7 +124,7 @@ $("save").addEventListener("click", async () => {
   } catch (cause) {
     showToast(cause?.message || "保存失败", "error");
   } finally {
-    $("save").disabled = false;
+    for (const control of controls) control.disabled = false;
   }
 });
 
@@ -147,5 +153,6 @@ $("versionsRefresh").addEventListener("click", async () => {
 chrome.runtime.sendMessage({type: "browser_settings_sync"}).catch(() => {})
   .then(() => readBrowserSettings()).then((settings) => {
   show(settings);
+  $("save").disabled = false;
   setStatus("Chrome 和 Firefox 共用此设置；可在 Mac App 的同步范围中开启 WebDAV 备份。");
 }).catch((cause) => setStatus(cause?.message || "读取配置失败", "error"));
