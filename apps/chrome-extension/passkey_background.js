@@ -1,3 +1,5 @@
+import {readBrowserSettings, siteEnabled, writeBrowserSettings, rulesMatch} from "./browser_settings.js";
+
 const ENABLED_SITES = "passkey_enabled_sites";
 let afterSiteChange = async () => {};
 export function onPasskeySitesChanged(listener) { afterSiteChange = listener; }
@@ -38,16 +40,22 @@ export async function enablePasskeySiteIfUnset(origin) {
 }
 
 export async function passkeySiteState(origin) {
-  const stored = await chrome.storage.local.get(ENABLED_SITES);
-  return siteEnabledInMap(stored[ENABLED_SITES] || {}, origin);
+  const settings = await readBrowserSettings();
+  return siteEnabled(settings.passkey, origin);
 }
 
 export async function setPasskeySiteState(origin, enabled) {
-  const stored = await chrome.storage.local.get(ENABLED_SITES);
-  const sites = stored[ENABLED_SITES] || {};
-  sites[origin] = enabled === true;
+  const settings = await readBrowserSettings();
+  if (enabled) {
+    settings.passkey.deny = settings.passkey.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
+    if (settings.passkey.default_enabled === false && !rulesMatch(settings.passkey.allow, origin) && settings.passkey.allow.length < 100) {
+      settings.passkey.allow.push({id: crypto.randomUUID(), uri: origin, match_mode: "exact_origin"});
+    }
+  } else if (!rulesMatch(settings.passkey.deny, origin) && settings.passkey.deny.length < 100) {
+    settings.passkey.deny.push({id: crypto.randomUUID(), uri: origin, match_mode: "exact_origin"});
+  }
+  await writeBrowserSettings(settings);
   await syncPasskeyScripts();
-  await chrome.storage.local.set({[ENABLED_SITES]: sites});
   try { await afterSiteChange(); } catch (_) { /* 本机 App 未连接时保留浏览器里的开关。 */ }
   for (const request of active.values()) {
     if (request.origin === origin && !enabled) request.cancelled = true;

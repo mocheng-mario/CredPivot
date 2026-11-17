@@ -19,8 +19,7 @@ let ready = false;
 let busy = false;
 let stopWaiting = false;
 let gateRequestId = null;
-let passkeyEnabled = false;
-let inlineHidden = false;
+let fillSiteEnabled = true;
 let siteAccessPattern = '';
 
 $("ver").textContent = `v${chrome.runtime.getManifest().version}`;
@@ -94,14 +93,13 @@ function updateControls() {
   $("connect").disabled = busy || !$("savePage").hidden;
   accountEl.disabled = busy || !ready || !candidates.length;
   $("accountSearch").disabled = busy || !ready;
-  $("fillLogin").disabled = busy || !ready || !row || row.password_fill_allowed === false;
+  $("fillLogin").disabled = busy || !ready || !fillSiteEnabled || !row || row.password_fill_allowed === false;
   $("fillOtp").disabled = busy || !ready || !mfaCandidates.some((m) => m.id === selectedTotpId);
   $("otp").disabled = busy || !ready || !mfaCandidates.length || (mfaCandidates.length === 1 && Boolean(selectedTotpId));
   $("otherMfas").disabled = busy || !ready;
   $("scanMfa").disabled = busy || !ready || !targetOrigin;
   $("uploadMfa").disabled = busy || !ready || !targetOrigin;
   $("cancelMfa").disabled = !targetOrigin;
-  $("passkeyToggle").disabled = busy || !targetOrigin?.startsWith("https://");
   $("otherMfas").hidden = !ready || !hasMoreMfas || allMfaMatches;
   $("capture").disabled = busy || !ready || !targetOrigin;
   const partitionReady = Boolean($("savePartition").value);
@@ -126,7 +124,7 @@ function updateControls() {
   $("saveBack").disabled = busy;
   $("saveDone").disabled = busy;
   $("retryCapture").disabled = busy || !ready;
-  $("fillLoginHint").textContent = row?.password_fill_allowed === false ? "此账号仅用于选择 MFA" : row ? `使用 ${row.username || "无用户名账号"}` : "先选择登录账号";
+  $("fillLoginHint").textContent = !fillSiteEnabled ? "此网站已关闭密码填充" : row?.password_fill_allowed === false ? "此账号仅用于选择 MFA" : row ? `使用 ${row.username || "无用户名账号"}` : "先选择登录账号";
   const mfa = mfaCandidates.find((m) => m.id === selectedTotpId);
   $("fillOtpHint").textContent = mfa ? `${mfa.issuer || "MFA"} · ${mfa.account || "无账号标签"}` : "选择当前网站的 MFA";
   const linkedCount = mfaCandidates.filter((m) => m.linked).length;
@@ -361,11 +359,6 @@ async function handshake(verify = false) {
       if (!state?.ok) { showError(state); return; }
       payload = {...payload, ...state.payload};
     }
-    const extensionVersion = chrome.runtime.getManifest().version;
-    $('componentVersions').textContent = `插件 ${extensionVersion} · Agent ${payload.agent_version || '未知'} · Native Host ${payload.native_host_version || '未知'} · 协议 ${payload.protocol_version || '未知'} · Schema ${payload.schema_user_version || '未知'}`;
-    $('componentUpdate').textContent = payload.expected_extension_version && extensionVersion !== payload.expected_extension_version
-      ? `App 配套插件为 ${payload.expected_extension_version}。请在 App 打开插件目录，在扩展管理页重新加载，再重新连接。`
-      : '更新 App 后请重新加载配套插件；本机组件不一致时，在 App 更新 Native Host，再重新连接。';
     if (!payload.unlocked || !payload.database_attached || !payload.extension_gate_active) {
       showError({ code: !payload.unlocked ? "locked" : !payload.database_attached ? "database_unavailable" : "extension_gate_required", message: "保险库未就绪，请在 App 中重新解锁后连接。" });
       return;
@@ -376,6 +369,7 @@ async function handshake(verify = false) {
     $("connectionState").dataset.state = "success";
     $("connect").textContent = "刷新连接";
     setStatus(!candidates.length ? (mfaCandidates.length ? "此网站有独立 MFA，可直接选择并填充验证码。" : "此网站暂无账号或 MFA，请在 App 中配置匹配网站。") : selectedAccount() ? "账号已就绪，选择下方按钮填充。" : "请先选择本次使用的账号，或选择独立 MFA。");
+    await offerPendingSave();
   } catch (e) {
     ready = false;
     candidates = [];
@@ -509,7 +503,9 @@ async function saveCaptured() {
   setStatus("正在保存…", "pending");
   try {
     await getTargetTab();
-    const response = await chrome.runtime.sendMessage({ type: update ? "update_credential" : "save_credential", tab_id: value.tabId, document_id: value.documentId, username, password: value.password, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId });
+    const response = value.fromPrompt
+      ? await chrome.runtime.sendMessage({type: "save_prompt_commit", update, username, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId})
+      : await chrome.runtime.sendMessage({ type: update ? "update_credential" : "save_credential", tab_id: value.tabId, document_id: value.documentId, username, password: value.password, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId });
     if (!response?.ok) { showError(response); return; }
     const saved = response.payload?.credential;
     const ignored = !update && (saved?.partition_id !== partitionId || (saved?.display_name ?? "") !== displayName);
@@ -566,18 +562,6 @@ $("saveAccount").addEventListener("change", updateControls);
 $("savePartition").addEventListener("change", updateControls);
 $("saveBack").addEventListener("click", leaveSavePage);
 $("saveDone").addEventListener("click", leaveSavePage);
-
-async function refreshPasskeyState() {
-  if (!targetOrigin?.startsWith("https://")) {
-    $("passkeyState").textContent = "需要 HTTPS";
-    return;
-  }
-  const response = await chrome.runtime.sendMessage({type:"passkey_site_state",tab_id:targetTab.id,origin:targetOrigin});
-  if (!response?.ok) return;
-  passkeyEnabled = response.enabled === true;
-  $("passkeyState").textContent = passkeyEnabled ? "此网站已启用" : "未启用";
-  $("passkeyToggle").textContent = passkeyEnabled ? "在此网站停用" : "在此网站启用";
-}
 
 async function startPageScan() {
   if (busy || !ready) return;
@@ -651,18 +635,7 @@ document.addEventListener("paste", (event) => {
   if (image && ready && !busy && $("savePage").hidden) { event.preventDefault(); void addMfaFile(image.getAsFile()); }
 });
 
-$("passkeyToggle").addEventListener("click", async () => {
-  if (busy) return;
-  setBusy(true);
-  try {
-    const tab = await getTargetTab();
-    const response = await chrome.runtime.sendMessage({type:"passkey_site_set",tab_id:tab.id,origin:targetOrigin,enabled:!passkeyEnabled});
-    if (!response?.ok) throw new Error(response?.message || "设置失败");
-    await refreshPasskeyState();
-    setStatus(passkeyEnabled ? "已启用。请刷新网页，再到网站安全设置中新建通行密钥。" : "已停用，将使用浏览器原有的通行密钥方式。");
-  } catch (e) { showError({error:e.message}); }
-  finally { setBusy(false); }
-});
+$("openOptions").addEventListener("click", () => chrome.runtime.openOptionsPage());
 
 async function refreshSiteAccess() {
   $('siteAccess').hidden = !siteAccessPattern || await chrome.permissions.contains({origins:[siteAccessPattern]});
@@ -696,11 +669,12 @@ async function init() {
   renderAccounts();
   await refreshSiteAccess();
   if (targetOrigin) {
-    try { await refreshInlinePreference(); }
-    catch (_) { $('inlineToggle').textContent = '网站设置暂不可用'; }
+    const policy = await chrome.runtime.sendMessage({type:"fill_site_state", origin: targetOrigin});
+    fillSiteEnabled = policy?.enabled !== false;
+    updateControls();
   }
-  await refreshPasskeyState();
   await handshake('automatic');
+  await offerPendingSave();
   const mfaResult = await chrome.runtime.sendMessage({type:'mfa_result',tab_id:targetTab?.id});
   if (mfaResult?.result) setStatus(mfaResult.result.message,mfaResult.result.ok ? 'success' : 'error');
   const prompt = await chrome.storage.session.get("mfaPermissionPrompt");
@@ -709,31 +683,30 @@ async function init() {
     setStatus(String(prompt.mfaPermissionPrompt), "warning");
   }
 }
-async function refreshInlinePreference() {
-  const response = await chrome.runtime.sendMessage({type:'inline_site_state',tab_id:targetTab.id,origin:targetOrigin});
-  if (!response?.ok) throw new Error(response?.message || '读取网站设置失败');
-  inlineHidden = response.hidden === true;
-  $('inlineToggle').textContent = inlineHidden ? '恢复此网站的填充图标' : '隐藏此网站的填充图标';
-  $('inlineToggle').disabled = false;
-  try {
-    const page = await requestPageContext(targetTab.id);
-    const state = page?.inline_status;
-    const kinds = {username:'用户名',password:'密码',otp:'验证码'};
-    const detail = state?.error || (inlineHidden ? '此网站已隐藏页面入口' :
-      state?.target_kind ? `已识别${kinds[state.target_kind] || '登录'}输入框` : '点击账号、密码或验证码输入框显示 CP 图标');
-    $('inlineStatus').textContent = `页面脚本 ${page?.content_version || '未知版本'} · ${detail}`;
-  } catch (_) {
-    $('inlineStatus').textContent = '无法连接页面入口，请检查扩展的网站访问权限；仍可尝试工具栏填充。';
+async function offerPendingSave() {
+  if (captured) return;
+  const pending = await chrome.runtime.sendMessage({type:"save_prompt_status"});
+  const offer = pending?.offer;
+  if (!offer) return;
+  if (!ready) {
+    setStatus(offer.kind === "update" ? "有一份待更新的密码。请先连接，再确认保存。" : "有一份待保存的密码。请先连接，再确认保存。", "warning");
+    return;
   }
+  captured = {origin: offer.origin, username: offer.username || "", password: "", fromPrompt: true, documentId: "prompt", tabId: targetTab?.id};
+  if (offer.kind === "update" && offer.credential_id) {
+    if (!candidates.some((row) => row.id === offer.credential_id)) {
+      candidates.push({id: offer.credential_id, username: offer.username || "", current_revision: offer.expected_revision || "", password_fill_allowed: true, display_name: "", partition_name: ""});
+    }
+    selectedId = offer.credential_id;
+    saveMode = "update";
+  }
+  const listed = await chrome.runtime.sendMessage({type:"list_partitions"});
+  setSavePage(true);
+  showCapturedForm(captured, listed?.ok ? listed.payload : null);
+  if (saveMode === "update" && offer.credential_id) {
+    $("saveAccount").value = offer.credential_id;
+    updateControls();
+  }
+  setStatus(offer.kind === "update" ? "网页刚提交了已有账号的密码。确认后更新，密码不会在这里显示。" : "网页刚提交了登录表单。确认后保存，密码不会在这里显示。");
 }
-$('inlineToggle').addEventListener('click',async () => {
-  $('inlineToggle').disabled = true;
-  try {
-    const tab = await getTargetTab();
-    const response = await chrome.runtime.sendMessage({type:'inline_site_set',tab_id:tab.id,origin:targetOrigin,hidden:!inlineHidden});
-    if (!response?.ok) throw new Error(response?.message || '设置失败');
-    await refreshInlinePreference();
-  } catch (error) { setStatus(error.message,'error'); }
-  finally { $('inlineToggle').disabled = !targetOrigin; }
-});
 init().catch((e) => showError({ error: e.message }));

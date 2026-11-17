@@ -74,24 +74,6 @@
         <button id="cancelMfa" class="text-button">取消待处理的 MFA 添加</button>
         <p class="muted">也可在此面板按 Ctrl+V / ⌘V 粘贴图片，或在网页右键识别。识别和账密关联将在 App 中确认。</p>
       </section>
-      <details class="more-panel">
-        <summary>更多</summary>
-        <section class="account-panel" aria-labelledby="inlineTitle">
-          <div class="section-heading"><h2 id="inlineTitle">网页内填充</h2></div>
-          <button id="inlineToggle" class="secondary-button" disabled>读取网站设置…</button>
-          <p id="inlineStatus" class="muted" role="status"></p>
-          <p class="muted">在登录或验证码输入框旁显示填充入口。隐藏后，仍可通过输入框右键菜单或此面板填充。</p>
-        </section>
-        <section class="account-panel" aria-labelledby="passkeyTitle">
-          <div class="section-heading"><h2 id="passkeyTitle">通行密钥 · 预览</h2><span id="passkeyState">已启用</span></div>
-          <button id="passkeyToggle" class="secondary-button" disabled>在此网站停用</button>
-          <p id="passkeyNote" class="muted">默认在本网站使用 CredPivot 保存通行密钥；可在此关闭当前网站以改用浏览器方式。每次操作需在 App 确认并验证身份；密钥随加密备份保存。</p>
-        </section>
-        <details class="account-panel"><summary>组件版本与更新</summary>
-          <p id="componentVersions" class="muted">连接后显示 App 侧组件、协议和 Schema 版本。</p>
-          <p id="componentUpdate" class="muted"></p>
-        </details>
-      </details>
     </main>
     <main id="savePage" hidden>
       <div class="save-page-heading">
@@ -126,7 +108,7 @@
         </div>
       </section>
     </main>
-    <footer id="popupFooter"><span>仅填充，不会自动提交表单</span><span id="ver"></span></footer>
+    <footer id="popupFooter"><button id="openOptions" class="text-button" type="button">插件设置</button><span>仅填充，不会自动提交表单</span><span id="ver"></span></footer>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

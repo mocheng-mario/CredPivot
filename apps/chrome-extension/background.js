@@ -6,10 +6,11 @@ import {
 } from "./fill_flow.js";
 import {handlePasskey, cancelPasskey, passkeySiteState, setPasskeySiteState, syncPasskeyScripts, enablePasskeySiteIfUnset, onPasskeySitesChanged} from "./passkey_background.js";
 import {addMfa, cancelMfa, cancelMfaIfOriginChanged} from "./mfa_background.js";
+import {readBrowserSettings, writeBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny} from "./browser_settings.js";
 
 chrome.runtime.onInstalled.addListener(() => {
+  void readBrowserSettings().then(() => publishPasskeySites()).catch(() => {});
   void syncPasskeyScripts().catch(() => {});
-  void publishPasskeySites();
   // 更新后旧标签页的脚本上下文可能失效，主动升级非敏感 UI，不重放填充或认证。
   void chrome.tabs.query({}).then((tabs) => Promise.allSettled(tabs
     .filter((tab) => tab.id && /^https?:\/\//.test(tab.url || ''))
@@ -17,8 +18,8 @@ chrome.runtime.onInstalled.addListener(() => {
     .catch(() => {});
 });
 chrome.runtime.onStartup.addListener(() => {
+  void readBrowserSettings().then(() => publishPasskeySites()).catch(() => {});
   void syncPasskeyScripts().catch(() => {});
-  void publishPasskeySites();
 });
 
 const HOST_NAME = "com.credpivot.chrome.m0";
@@ -340,10 +341,30 @@ chrome.alarms.create("passkey-sites", {periodInMinutes: 1});
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "passkey-sites") void publishPasskeySites();
 });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.browser_settings) {
+    void broadcastBrowserPreference();
+    void publishPasskeySites();
+  }
+});
+async function broadcastBrowserPreference() {
+  const settings = await readBrowserSettings();
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    try {
+      if (!tab.id || !/^https?:\/\//.test(tab.url || "")) continue;
+      const origin = new URL(tab.url).origin;
+      await chrome.tabs.sendMessage(tab.id, {
+        type: "browser_preference",
+        hidden: !siteEnabled(settings.fill, origin),
+        save_prompt: savePromptEnabled(settings, origin),
+      }, {frameId: 0});
+    } catch (_) { /* 页面没有内容脚本时跳过。 */ }
+  }
+}
 
 // 页面入口只建立短期操作；候选界面和选取操作必须来自扩展自己的 iframe。
 const inlineSessions = new Map();
-const INLINE_HIDDEN_SITES = 'inline_hidden_sites';
 const INLINE_TTL_MS = 5 * 60 * 1000;
 function inlineUIUrl() { return chrome.runtime.getURL('inline.html'); }
 function inlineError(message, code) { return Object.assign(new Error(message),{code}); }
@@ -520,21 +541,14 @@ async function fillInline(record, id) {
       record.mode === 'otp' ? 'MFA 验证码已填充，请在网页确认后继续。' : '账号与密码已填充，请在网页确认后继续。'};
 }
 async function setInlineHidden(origin, hidden) {
-  const stored = await chrome.storage.local.get(INLINE_HIDDEN_SITES);
-  const sites = {...(stored[INLINE_HIDDEN_SITES] || {})};
   if (hidden) {
-    if (!sites[origin] && Object.keys(sites).length >= 512) throw inlineError('隐藏的网站过多，请先在插件中恢复部分网站');
-    sites[origin] = true;
-  } else delete sites[origin];
-  await chrome.storage.local.set({[INLINE_HIDDEN_SITES]:sites});
-  const tabs = await chrome.tabs.query({});
-  for (const tab of tabs) {
-    try {
-      if (new URL(tab.url).origin === origin) {
-        void chrome.tabs.sendMessage(tab.id,{type:'inline_preference',hidden},{frameId:0}).catch(() => {});
-      }
-    } catch (_) { /* 跳过浏览器内部页面。 */ }
+    const settings = await addExactDeny("fill", origin);
+    if (siteEnabled(settings.fill, origin)) throw inlineError("禁用的网站过多，请先在插件设置中删除部分规则");
+    return;
   }
+  const settings = await readBrowserSettings();
+  settings.fill.deny = settings.fill.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
+  await writeBrowserSettings(settings);
 }
 async function handleInlineMessage(message, sender) {
   if (sender.id !== chrome.runtime.id) throw inlineError('来源未授权');
@@ -576,11 +590,13 @@ async function handleInlineMessage(message, sender) {
     const origin = fromPopup ? await originFromSender(sender,message) : new URL(sender.url).origin;
     if (!origin || (fromPopup && message.origin !== origin)) throw inlineError('网站已改变，请重新操作');
     if (message.type === 'inline_site_set') await setInlineHidden(origin,message.hidden === true);
-    const stored = await chrome.storage.local.get(INLINE_HIDDEN_SITES);
-    return {ok:true,hidden:stored[INLINE_HIDDEN_SITES]?.[origin] === true};
+    const settings = await readBrowserSettings();
+    return {ok:true,hidden:!siteEnabled(settings.fill, origin),save_prompt:savePromptEnabled(settings, origin)};
   }
   if (message.type === 'inline_open') {
     if (!fromPage || typeof message.target_id !== 'string' || message.target_id.length > 80) throw inlineError('请点击输入框旁的填充图标');
+    const pageOrigin = new URL(sender.url).origin;
+    if (!siteEnabled((await readBrowserSettings()).fill, pageOrigin)) throw inlineError('此网站已关闭密码填充');
     const tab = await chrome.tabs.get(sender.tab.id);
     const page = await requestPageContext(tab.id,message.target_id);
     if (!tab.active || tab.url !== sender.url || page?.documentId !== message.document_id ||
@@ -647,8 +663,9 @@ async function handleInlineMessage(message, sender) {
     }
     const firstLoad = ['inline_load','inline_connect'].includes(message.type) && !record.autoUsed;
     record.autoUsed = true;
-    // 只有一个无歧义候选才一次点击填充；多账号或多 MFA 始终由用户选择。
-    if (firstLoad && record.candidates.length === 1 && !record.more &&
+    // 只有一个无歧义候选才一次点击填充；关闭「唯一项直接使用」后始终由用户选择。
+    const single = usesSingleConfirmation(await readBrowserSettings());
+    if (single && firstLoad && record.candidates.length === 1 && !record.more &&
         (record.mode === 'login' || record.accounts.length === 0 || record.accountChoiceKnown)) {
       return await fillInline(record,record.candidates[0].id);
     }
@@ -742,9 +759,60 @@ async function refreshInlinePage(tabId) {
 if (chrome.tabs.query) void chrome.tabs.query({active:true,currentWindow:true})
   .then((tabs) => { if (tabs[0]?.id) return refreshInlinePage(tabs[0].id); }).catch(() => {});
 
+let saveOffer = null;
+function currentSaveOffer() {
+  if (!saveOffer || saveOffer.expires < Date.now()) {
+    if (saveOffer) saveOffer.password = "";
+    saveOffer = null;
+  }
+  return saveOffer;
+}
+function publicSaveOffer(offer) {
+  if (!offer) return null;
+  return {origin: offer.origin, username: offer.username, kind: offer.kind,
+    credential_id: offer.credentialId, expected_revision: offer.revision};
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
+      if (msg?.type === "save_prompt_capture" && sender.frameId === 0 && sender.tab?.id && /^https?:\/\//.test(sender.url || "")) {
+        const origin = new URL(sender.url).origin;
+        const password = typeof msg.password === "string" ? msg.password : "";
+        const username = typeof msg.username === "string" ? msg.username.slice(0, 500) : "";
+        msg.password = "";
+        if (msg.origin !== origin || !password || password.length > 4096) { sendResponse({ok:true, prompt:false}); return; }
+        const settings = await readBrowserSettings();
+        if (!savePromptEnabled(settings, origin)) { sendResponse({ok:true, prompt:false}); return; }
+        const existing = currentSaveOffer();
+        if (existing && existing.origin === origin && Date.now() - existing.created < 2000) {
+          sendResponse({ok:true, prompt:true, kind: existing.kind}); return;
+        }
+        let kind = "save", credentialId = "", revision = "";
+        const listed = await suggestMetadata({action:"credential.suggest_for_origin", origin}).catch(() => null);
+        const match = listed?.ok ? (listed.payload?.candidates || []).find((row) => row.username === username && row.password_fill_allowed !== false) : null;
+        if (match) { kind = "update"; credentialId = match.id; revision = match.current_revision || ""; }
+        saveOffer = {origin, username, password, kind, credentialId, revision, created: Date.now(), expires: Date.now() + 120000, tabId: sender.tab.id};
+        try { await chrome.tabs.sendMessage(sender.tab.id, {type:"save_prompt_offer", kind}, {frameId:0}); } catch (_) {}
+        sendResponse({ok:true, prompt:true, kind});
+        return;
+      }
+      if (msg?.type === "save_prompt_dismiss" && sender.tab?.id) {
+        const offer = currentSaveOffer();
+        if (offer && offer.tabId === sender.tab.id) { offer.password = ""; saveOffer = null; }
+        sendResponse({ok:true}); return;
+      }
+      if (msg?.type === "save_prompt_mute" && sender.frameId === 0 && /^https?:\/\//.test(sender.url || "")) {
+        const origin = new URL(sender.url).origin;
+        await addExactDeny("save_prompt", origin);
+        const offer = currentSaveOffer();
+        if (offer && offer.origin === origin) { offer.password = ""; saveOffer = null; }
+        sendResponse({ok:true}); return;
+      }
+      if (msg?.type === "save_prompt_accept" && sender.tab?.id) {
+        try { await chrome.action.openPopup(); } catch (_) { /* 页面里的点击不一定带有工具栏手势。 */ }
+        sendResponse({ok:true, offer: publicSaveOffer(currentSaveOffer())}); return;
+      }
       if (typeof msg?.type === 'string' && msg.type.startsWith('inline_')) {
         try { sendResponse(await handleInlineMessage(msg,sender)); }
         catch (error) { sendResponse({ok:false,code:error.code,message:error.message || '操作未完成，请重试'}); }
@@ -756,8 +824,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       // 只有扩展自己的界面能发起操作；网页及内容脚本不能自行保存或领取秘密。
-      if (sender.id !== chrome.runtime.id || sender.tab || sender.url?.split("#")[0] !== chrome.runtime.getURL("popup.html")) {
+      const extensionPage = sender.url?.split("#")[0];
+      const fromPopup = !sender.tab && extensionPage === chrome.runtime.getURL("popup.html");
+      const fromOptions = !sender.tab && extensionPage === chrome.runtime.getURL("options.html");
+      if (sender.id !== chrome.runtime.id || sender.tab || (!fromPopup && !fromOptions)) {
         sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
+      }
+      if (fromOptions && msg.type !== "agent_status") {
+        sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
+      }
+      if (msg.type === "fill_site_state") {
+        const settings = await readBrowserSettings();
+        const origin = typeof msg.origin === "string" ? msg.origin : "";
+        sendResponse({ok:true, enabled: !origin || siteEnabled(settings.fill, origin)});
+        return;
+      }
+      if (msg.type === "save_prompt_status") {
+        sendResponse({ok:true, offer: publicSaveOffer(currentSaveOffer())});
+        return;
+      }
+      if (msg.type === "save_prompt_commit") {
+        const offer = currentSaveOffer();
+        if (!offer) { sendResponse({ok:false, message:"保存提示已过期，请重新提交网页上的登录表单"}); return; }
+        const resp = await sendNative({
+          action: msg.update === true ? "credential.update" : "credential.save",
+          credential_id: msg.credential_id || offer.credentialId,
+          expected_revision: msg.expected_revision || offer.revision,
+          origin: offer.origin,
+          username: typeof msg.username === "string" ? msg.username : offer.username,
+          password: offer.password,
+          display_name: msg.display_name ?? "",
+          partition_id: msg.partition_id ?? "",
+        });
+        if (resp?.ok) { offer.password = ""; saveOffer = null; await clearMetadataCache(); }
+        sendResponse(resp);
+        return;
       }
       if (msg.type === "add_mfa_qr") {
         const tabId = msg.tab_id;
