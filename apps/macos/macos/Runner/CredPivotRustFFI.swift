@@ -25,8 +25,19 @@ private func credpivot_browser_auth_event(_ stage: UInt32, _ elapsedMs: UInt64)
 @_silgen_name("credpivot_webdav_error")
 private func credpivot_webdav_error(_ operation: UInt32, _ phase: UInt32, _ directory: UInt32, _ status: UInt32, _ reason: UInt32)
 
+@_silgen_name("credpivot_webdav_concurrent_probe")
+private func credpivot_webdav_concurrent_probe(_ first: Int32, _ second: Int32, _ firstMs: UInt64, _ secondMs: UInt64,
+                                               _ readback: Int32, _ matched: UInt32, _ passed: UInt32)
+
 enum CredPivotRustFFI {
-  private static let webDAVLogQueue = DispatchQueue(label: "credpivot.webdav.cleanup-log", qos: .utility)
+  private static let webDAVLogQueue = DispatchQueue(label: "credpivot.webdav.log", qos: .utility)
+  static func logWebDAVConcurrentProbe(_ first: Int, _ second: Int, _ firstMs: UInt64, _ secondMs: UInt64,
+                                     readbackStatus: Int, matched: Bool, passed: Bool) {
+    webDAVLogQueue.async {
+      credpivot_webdav_concurrent_probe(Int32(clamping:first), Int32(clamping:second), firstMs, secondMs,
+        Int32(clamping:readbackStatus), matched ? 1 : 0, passed ? 1 : 0)
+    }
+  }
   static func logWebDAVCleanup(_ phase: UInt32, status: Int = 0, reason: UInt32 = 5, gate: Bool = false) {
     let code = UInt32((100...599).contains(status) ? status : 0)
     // 固定阶段/原因编码，不记录 URL、目录名、认证信息或服务端正文；串行写入保留事件顺序。

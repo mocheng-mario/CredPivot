@@ -677,11 +677,9 @@ class WebDavSyncPage extends StatelessWidget {
     var testing = false;
     var confirmingSave = false;
     var testStarted = false, cancelRequested = false;
-    var hasTested = false;
     Map<String, dynamic>? testReport;
     void clearTest() {
       testReport = null;
-      hasTested = false;
     }
     Map<String, dynamic> draftValues() => {
           'sync_policy': chosenPolicy,
@@ -1114,11 +1112,7 @@ class WebDavSyncPage extends StatelessWidget {
                                     final report =
                                         await sync.testConfiguration(draft);
                                     if (ctx.mounted) {
-                                      setLocal(() {
-                                        testReport = report;
-                                        // 已执行过测试即可只保存，不以成功结果作为重复测试的条件。
-                                        hasTested = true;
-                                      });
+                                      setLocal(() => testReport = report);
                                     }
                                   } finally {
                                     draft['password'] = '';
@@ -1143,12 +1137,12 @@ class WebDavSyncPage extends StatelessWidget {
                                     // 确认和身份验证完成前保留表单；取消时继续编辑当前草稿。
                                     if (!bootstrap && !await requireTouchId(ctx, reason: 'sync.auth.configure')) return;
                                     if (!ctx.mounted || (!bootstrap && !sync.unlocked)) return;
-                                    Navigator.pop(ctx, {...draftValues(), 'sync_policy': chosenPolicy, 'verify': !hasTested});
+                                    Navigator.pop(ctx, {...draftValues(), 'verify': testReport?['ok'] != true});
                                   } finally {
                                     if (ctx.mounted) setLocal(() => confirmingSave = false);
                                   }
                                 },
-                          child: LText(bootstrap ? 'common.continue' : hasTested ? 'common.save' : 'sync.configure.save')),
+                          child: LText(bootstrap ? 'common.continue' : testReport?['ok'] == true ? 'common.save' : 'sync.configure.save')),
                     ],
                   )));
     } finally {

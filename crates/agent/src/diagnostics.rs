@@ -111,6 +111,15 @@ pub fn webdav_error(operation: u32, phase: u32, directory: u32, status: u32, rea
     ));
 }
 
+pub fn webdav_concurrent_probe(statuses: [i32; 3], elapsed_ms: [u64; 2], matched: bool, passed: bool) {
+    let [first, second, readback] = statuses.map(|status| if (100..=599).contains(&status) { status } else { 0 });
+    let [first_ms, second_ms] = elapsed_ms;
+    let level = if passed { LogLevel::Info } else { LogLevel::Error };
+    log(level, "webdav", &format!(
+        "operation=probe; phase=match_concurrent; http_statuses={first},{second}; elapsed_ms={first_ms},{second_ms}; readback_status={readback}; readback_matches_winner={matched}; passed={passed}"
+    ));
+}
+
 fn log(level: LogLevel, target: &'static str, event: &str) {
     if level < self::level() {
         return;

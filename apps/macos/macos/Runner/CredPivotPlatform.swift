@@ -218,8 +218,13 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
   private var cancellationKey = "sync.errors.locked"
   private var rateLimits: [String: Date] = [:]
   private let maxSnapshot = 64 * 1024 * 1024
+  private typealias WriteCapabilities = (location: String, policy: WebDAVProviderPolicy, createOnly: Bool, initialCreation: String)
   // 能力只缓存于当前解锁会话，切换服务器或重新启动后必须重新探测。
-  private var writeCapabilities: (location: String, policy: WebDAVProviderPolicy, createOnly: Bool, initialCreation: String)?
+  private var writeCapabilities: WriteCapabilities?
+  private var testedDraft: (identity: String, capabilities: WriteCapabilities?)?
+  // 记录已经观察到的双成功，重启或自动重试都不能清除它。
+  private let blockedWritesKey = "credpivot.webdav.blockedWrites"
+  private lazy var blockedWrites = Set(UserDefaults.standard.stringArray(forKey:blockedWritesKey) ?? [])
   private var cleanupLocation = ""
   private var cleanupDue = Date.distantPast
   private var cleanupReferences: [String: HistoryReference] = [:]
@@ -228,6 +233,21 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
   // 仅记录本机生成的随机临时路径；不是用户配置，也不保存认证信息或文件内容。
   private let probeJournalKey = "credpivot.webdav.pendingProbes"
   private let testDirectoryRoot = ".credpivot-tests"
+  private func setWritesBlocked(_ blocked: Bool, location: String) {
+    if blocked {
+      blockedWrites.insert(location)
+      if writeCapabilities?.location == location { writeCapabilities = nil }
+      if testedDraft?.capabilities?.location == location { testedDraft = nil }
+    } else { blockedWrites.remove(location) }
+    UserDefaults.standard.set(blockedWrites.sorted(),forKey:blockedWritesKey)
+  }
+
+  private func draftIdentity(_ draft: [String: Any], password: String) throws -> String {
+    let identity: [String: Any] = ["location":draft["location"] ?? "", "provider":draft["provider"] ?? "",
+      "server_url":draft["server_url"] ?? "", "policy":try scopePolicy(draft), "credential":hash(Data(password.utf8))]
+    return hash(try JSONSerialization.data(withJSONObject:identity,options:[.sortedKeys]))
+  }
+
   private func testDirectoryPath(_ path: String) -> Bool {
     let container = testDirectoryRoot + "/"
     guard path.hasPrefix(container) else { return false }
@@ -280,6 +300,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     for transfer in transfers.values { transfer.cancel() }
     cleanupReferences.removeAll(); cleanupLocation = ""; cleanupDeleteVerified = false
     writeCapabilities = nil
+    testedDraft = nil
   }
   private func unlocked() -> Bool {
     LocalVaultUnlock.request(["type":"status"])?["unlocked"] as? Bool == true
@@ -446,6 +467,10 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     guard let root = config["root"] as? String, let base = URL(string:root),
           let location = config["location"] as? String, let username = config["username"] as? String else {
       throw WebDAVFailure("sync.errors.configuration")
+    }
+    if !["GET", "HEAD", "PROPFIND"].contains(method), blockedWrites.contains(location),
+       config["_manual_probe"] as? Bool != true {
+      throw WebDAVFailure("sync.errors.probeMatchConcurrent", stage:"matchConcurrent")
     }
     rateLimits = rateLimits.filter { $0.value > Date() }
     if let until = rateLimits[location] {
@@ -641,14 +666,19 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     return try await removeEmptyTestCollection(scratch,"")
   }
 
-  private func probe(_ config: [String: Any], onCheck: (([String: Any]) -> Void)? = nil) async throws {
+  private func probe(_ config: [String: Any], onCheck: (([String: Any]) -> Void)? = nil) async throws -> WriteCapabilities {
     let policy = WebDAVProviderPolicy(config)
     func checked(_ key: String, _ statuses: [Int] = [], passed: Bool = true, skipped: Bool = false) {
       onCheck?(["key":key,"passed":passed,"statuses":statuses,"skipped":skipped])
     }
-    writeCapabilities = nil
-    guard let server = config["server_url"] as? String, !server.isEmpty,
+    guard let location = config["location"] as? String, let server = config["server_url"] as? String, !server.isEmpty,
           let root = config["root"] as? String else { throw WebDAVFailure("sync.errors.configuration") }
+    if blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
+      throw WebDAVFailure("sync.errors.probeMatchConcurrent", stage:"matchConcurrent")
+    }
+    var bothWritesAccepted = false
+    // 先清理本次探测目录，再暂停这条连接的后续写入。
+    defer { if bothWritesAccepted { setWritesBlocked(true,location:location) } }
     var parent = config
     parent["root"] = server
     // 服务器入口必须存在；仅逐级创建用户指定的相对目录，不猜测 /dav 等服务路径。
@@ -755,16 +785,30 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         checked("matchStale",[stale.response.statusCode])
         stage = "matchConcurrent"
         let concurrentTag = try etag(final), third = Data(("credpivot-probe-three-" + UUID().uuidString).utf8)
-        async let one = request(config,path,method:"PUT",data:first,headers:["If-Match":concurrentTag],limit:1024)
-        async let two = request(config,path,method:"PUT",data:third,headers:["If-Match":concurrentTag],limit:1024)
-        let (a,b) = try await (one,two)
-        let aWon = [200,201,204].contains(a.response.statusCode), bWon = [200,201,204].contains(b.response.statusCode)
-        let concurrent = try await request(config,path,limit:1024)
-        guard aWon != bWon, (aWon ? b.response.statusCode : a.response.statusCode) == 412,
-              concurrent.response.statusCode == 200, concurrent.data == (aWon ? first : third) else {
-          throw WebDAVFailure("sync.errors.probeMatchConcurrent", statuses:[a.response.statusCode,b.response.statusCode])
+        async let one = timedProbeWrite(config,path,body:first,tag:concurrentTag)
+        async let two = timedProbeWrite(config,path,body:third,tag:concurrentTag)
+        let (a,b) = await (one,two)
+        let success = [200,201,204]
+        let aWon = success.contains(a.status), bWon = success.contains(b.status)
+        bothWritesAccepted = (200...299).contains(a.status) && (200...299).contains(b.status)
+        var readbackStatus = 0, matched = false, passed = false
+        defer {
+          CredPivotRustFFI.logWebDAVConcurrentProbe(a.status,b.status,a.elapsed,b.elapsed,
+            readbackStatus:readbackStatus,matched:matched,passed:passed)
         }
-        checked("matchConcurrent",[a.response.statusCode,b.response.statusCode])
+        if let failure = [a.failure,b.failure].compactMap({ $0 }).first(where: { $0.status == 429 }) ?? a.failure ?? b.failure {
+          throw failure
+        }
+        let concurrent: WebDAVTransfer.Reply
+        do { concurrent = try await request(config,path,limit:1024) }
+        catch let failure as WebDAVFailure { readbackStatus = failure.status ?? 0; throw failure }
+        readbackStatus = concurrent.response.statusCode
+        matched = aWon != bWon && readbackStatus == 200 && concurrent.data == (aWon ? first : third)
+        passed = matched && (aWon ? b.status : a.status) == 412
+        guard passed else {
+          throw WebDAVFailure("sync.errors.probeMatchConcurrent", statuses:[a.status,b.status])
+        }
+        checked("matchConcurrent",[a.status,b.status])
         stage = "cleanup"
         let deleted = try await testCleanupRequest(config,path,phase:8,method:"DELETE",limit:1024)
         guard [200,204,404].contains(deleted.response.statusCode) else { throw WebDAVFailure("sync.errors.probeCleanup") }
@@ -816,7 +860,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       guard try await cleanupTestDirectory(original,testDirectory) else { throw WebDAVFailure("sync.errors.probeCleanup", stage:"cleanup") }
       recordProbe(original,path:testDirectory,pending:false)
       checked("cleanup")
-      writeCapabilities = (location:config["location"] as? String ?? "", policy:policy, createOnly:createOnly, initialCreation:initialCreation)
+      guard config["_transfer_generation"] as? Int == generation else { throw WebDAVFailure(cancellationKey) }
+      return (location:location, policy:policy, createOnly:createOnly, initialCreation:initialCreation)
     } catch {
       if (try? await cleanupTestDirectory(original,testDirectory)) == true { recordProbe(original,path:testDirectory,pending:false) }
       if let failure = error as? WebDAVFailure {
@@ -824,6 +869,16 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       }
       throw WebDAVFailure("sync.errors.network", stage:outerStage)
     }
+  }
+  private func timedProbeWrite(_ config: [String: Any], _ path: String, body: Data, tag: String) async -> (status: Int, elapsed: UInt64, failure: WebDAVFailure?) {
+    let started = ProcessInfo.processInfo.systemUptime
+    func elapsed() -> UInt64 { UInt64((ProcessInfo.processInfo.systemUptime - started) * 1000) }
+    do {
+      let reply = try await request(config,path,method:"PUT",data:body,headers:["If-Match":tag],limit:1024)
+      return (reply.response.statusCode, elapsed(), nil)
+    } catch let failure as WebDAVFailure {
+      return (failure.status ?? 0, elapsed(), failure)
+    } catch { return (0, elapsed(), WebDAVFailure("sync.errors.network")) }
   }
   private func probeInitialMove(_ config: [String: Any], onCheck: (([String: Any]) -> Void)?) async throws {
     // 固定文件名只用于本次随机测试目录，不触碰 head.json 或已有同步数据。
@@ -1002,7 +1057,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     publishing["_publish_head"] = head
     let preservePrevious = try authorizePublish(publishing)
     let policy = WebDAVProviderPolicy(config)
-    if writeCapabilities?.location != config["location"] as? String || writeCapabilities?.policy != policy { try await probe(config) }
+    if writeCapabilities?.location != config["location"] as? String || writeCapabilities?.policy != policy { writeCapabilities = try await probe(config) }
     guard let capabilities = writeCapabilities, capabilities.location == config["location"] as? String, capabilities.policy == policy else {
       throw WebDAVFailure("sync.errors.conditionalWrite")
     }
@@ -1424,7 +1479,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     config["_sync_scope"] = "template"
     if writeCapabilities?.location != config["location"] as? String ||
         writeCapabilities?.policy != WebDAVProviderPolicy(config) {
-      try await probe(config)
+      writeCapabilities = try await probe(config)
     }
     let path = "settings/templates/macos.json"
     guard let template = try settingsAgent(["type":"settings_template_get"])["template"] else {
@@ -1489,40 +1544,44 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
           let supplied = args["password"] as? String ?? ""
           let previousPassword = try? password(location)
           guard let credential = supplied.isEmpty ? previousPassword : supplied else { throw WebDAVFailure("sync.errors.passwordMissing") }
+          var draft = next
+          draft["_sync_policy"] = args["sync_policy"]
+          draft["_sync_scope"] = "connection"
+          draft["_transfer_generation"] = generation
+          draft["_password"] = credential
           if call.method == "webdavTest" {
-            let previousCapabilities = writeCapabilities, testGeneration = generation
-            defer {
-              // 草稿测试不能改变已保存连接的运行能力，也不能恢复被锁定操作清除的缓存。
-              if generation == testGeneration { writeCapabilities = previousCapabilities }
-            }
-            var draft = next
-            draft["_sync_policy"] = args["sync_policy"]
-            draft["_sync_scope"] = "connection"
-            draft["_transfer_generation"] = generation
-            draft["_password"] = credential
+            testedDraft = nil
+            let identity = try draftIdentity(draft,password:credential)
+            var capabilities: WriteCapabilities? = nil
             if try scopeAllowed(draft,writing:true) {
+              draft["_manual_probe"] = true
               await retryProbeCleanup(draft,testDirectoriesOnly:true)
-              try await probe(draft,onCheck:{ testChecks.append($0) })
+              capabilities = try await probe(draft,onCheck:{ testChecks.append($0) })
             } else {
               try await directory(draft,"",create:false)
               testChecks.append(["key":"readOnly","passed":true])
             }
-            result(["ok":true,"checks":testChecks,"initial_creation":writeCapabilities?.initialCreation ?? ""])
+            guard draft["_transfer_generation"] as? Int == generation else { throw WebDAVFailure(cancellationKey) }
+            testedDraft = (identity,capabilities)
+            result(["ok":true,"checks":testChecks,"initial_creation":capabilities?.initialCreation ?? ""])
             return
           }
-          // 显式 false 表示当前草稿已手动测试过，保存时不再重复发起探测。
-          let shouldVerify = args["verify"] as? Bool ?? (settings()?["location"] as? String != location || WebDAVProviderPolicy(settings() ?? [:]) != WebDAVProviderPolicy(next) || !supplied.isEmpty)
+          let savedConfig = settings() ?? [:]
+          var reusableTest = false
+          if args["verify"] as? Bool == false, let testedDraft {
+            reusableTest = testedDraft.identity == (try draftIdentity(draft,password:credential))
+          }
+          let shouldVerify = !reusableTest && (args["verify"] != nil || savedConfig["location"] as? String != location ||
+            WebDAVProviderPolicy(savedConfig) != WebDAVProviderPolicy(next) || !supplied.isEmpty)
+          var verifiedCapabilities = reusableTest ? testedDraft?.capabilities : nil
           if shouldVerify {
-            var draft = next
-            draft["_sync_policy"] = args["sync_policy"]
-            draft["_sync_scope"] = "connection"
-            draft["_transfer_generation"] = generation
-            draft["_password"] = credential
             if try scopeAllowed(draft,writing:true) {
+              if blockedWrites.contains(location) { throw WebDAVFailure("sync.errors.probeMatchConcurrent", stage:"matchConcurrent") }
               await retryProbeCleanup(draft,testDirectoriesOnly:true)
-              try await probe(draft)
+              verifiedCapabilities = try await probe(draft)
             } else { try await directory(draft,"",create:false) }
           }
+          guard draft["_transfer_generation"] as? Int == generation else { throw WebDAVFailure(cancellationKey) }
           guard unlocked() else { throw WebDAVFailure("sync.errors.locked") }
           guard let previousPolicy = try settingsAgent(["type":"sync_policy_get","location":location])["policy"] else {
             throw WebDAVFailure("sync.policy.invalid")
@@ -1541,7 +1600,13 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
             }
             throw error
           }
-          if args["verify"] as? Bool == true || !supplied.isEmpty {
+          if reusableTest || shouldVerify {
+            writeCapabilities = verifiedCapabilities
+            // 已暂停的连接只在同一草稿完整测试成功且由用户保存后恢复写入。
+            if reusableTest, verifiedCapabilities != nil, blockedWrites.contains(location) {
+              setWritesBlocked(false,location:location)
+            }
+            testedDraft = nil
             cleanupLocation = ""; cleanupReferences.removeAll(); cleanupDeleteVerified = false
           }
           var saved = next
@@ -1552,7 +1617,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         config["_transfer_generation"] = generation
         if try scopeAllowed(config,writing:true) { await retryProbeCleanup(config) }
         switch call.method {
-        case "webdavProbe": try await probe(config); result(["ok":true])
+        case "webdavProbe": writeCapabilities = try await probe(config); result(["ok":true])
         case "webdavRead": result(try await read(config,knownETag:args["etag"] as? String))
         case "webdavPublish": result(try await publish(config,args:args))
         case "webdavCleanup": result(try await cleanup(config,args:args))

@@ -35,6 +35,13 @@ pub extern "C" fn credpivot_webdav_error(operation: u32, phase: u32, directory: 
     credpivot_agent::diagnostics::webdav_error(operation, phase, directory, status, reason);
 }
 
+#[no_mangle]
+pub extern "C" fn credpivot_webdav_concurrent_probe(
+    first: i32, second: i32, first_ms: u64, second_ms: u64, readback: i32, matched: u32, passed: u32,
+) {
+    credpivot_agent::diagnostics::webdav_concurrent_probe([first, second, readback], [first_ms, second_ms], matched == 1, passed == 1);
+}
+
 fn with_state<F, T>(f: F) -> Result<T, String>
 where
     F: FnOnce(&mut FfiState) -> Result<T, String>,
