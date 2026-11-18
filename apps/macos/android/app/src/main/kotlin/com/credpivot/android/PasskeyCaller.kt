@@ -62,9 +62,17 @@ internal object PasskeyCaller {
         val certificates = info.signingInfo.apkContentsSigners
         if (certificates.size != 1) throw AgentFailure("caller_signature", "无法确认应用发布签名")
         val digest = MessageDigest.getInstance("SHA-256").digest(certificates[0].toByteArray())
-        val fingerprint = digest.joinToString(":") { "%02X".format(it) }
+        verifyAssetLinks(host, info.packageName, fingerprint(digest))
+        return "android:apk-key-hash:" + Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    fun fingerprint(digest: ByteArray): String = digest.joinToString(":") { "%02X".format(it) }
+
+    fun isTrustedBrowser(packageName: String, fingerprint: String): Boolean = browsers[packageName] == fingerprint
+
+    fun verifyAssetLinks(host: String, packageName: String, fingerprint: String, timeoutMs: Int = 8000) {
         val connection = URL("https://$host/.well-known/assetlinks.json").openConnection() as HttpsURLConnection
-        connection.instanceFollowRedirects = false; connection.connectTimeout = 8000; connection.readTimeout = 8000
+        connection.instanceFollowRedirects = false; connection.connectTimeout = timeoutMs; connection.readTimeout = timeoutMs
         try {
             if (connection.responseCode != 200) throw AgentFailure("asset_links", "该网站未授权此 Android 应用使用其通行密钥")
             val bytes = connection.inputStream.use { input ->
@@ -83,12 +91,12 @@ internal object PasskeyCaller {
                 val target = statement.optJSONObject("target") ?: return@any false
                 val relations = statement.optJSONArray("relation") ?: JSONArray()
                 val signatures = target.optJSONArray("sha256_cert_fingerprints") ?: JSONArray()
-                target.optString("namespace") == "android_app" && target.optString("package_name") == info.packageName &&
+                target.optString("namespace") == "android_app" && target.optString("package_name") == packageName &&
                     (0 until relations.length()).any { relations.optString(it) == "delegate_permission/common.get_login_creds" } &&
                     (0 until signatures.length()).any { signatures.optString(it).equals(fingerprint, true) }
             }
             if (!valid) throw AgentFailure("asset_links", "网站未同时授权此应用的包名和发布签名")
         } finally { connection.disconnect() }
-        return "android:apk-key-hash:" + Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
     }
 }

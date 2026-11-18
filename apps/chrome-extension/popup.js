@@ -1,5 +1,5 @@
-import {mountPasswordGenerator} from "./password_generator.js";
 import { requestPageContext } from "./fill_flow.js";
+import { mountPasswordGenerator } from "./password_generator.js";
 
 const $ = (id) => document.getElementById(id);
 const accountEl = $("account");
@@ -21,7 +21,10 @@ let busy = false;
 let stopWaiting = false;
 let gateRequestId = null;
 let fillSiteEnabled = true;
+let unsupportedFillDenyRegex = false;
 let siteAccessPattern = '';
+let loadHomeOnReturn = false;
+let disposeGenerator = null;
 
 $("ver").textContent = `v${chrome.runtime.getManifest().version}`;
 
@@ -91,7 +94,7 @@ function showError(result) {
 function updateControls() {
   const row = selectedAccount();
   accountEl.title = row?.username || "选择登录账号";
-  $("connect").disabled = busy || !$("savePage").hidden;
+  $("connect").disabled = busy || $("homeView").hidden;
   accountEl.disabled = busy || !ready || !candidates.length;
   $("accountSearch").disabled = busy || !ready;
   $("fillLogin").disabled = busy || !ready || !fillSiteEnabled || !row || row.password_fill_allowed === false;
@@ -125,7 +128,9 @@ function updateControls() {
   $("saveBack").disabled = busy;
   $("saveDone").disabled = busy;
   $("retryCapture").disabled = busy || !ready;
-  $("fillLoginHint").textContent = !fillSiteEnabled ? "此网站已关闭密码填充" : row?.password_fill_allowed === false ? "此账号仅用于选择 MFA" : row ? `使用 ${row.username || "无用户名账号"}` : "先选择登录账号";
+  $("fillLoginHint").textContent = unsupportedFillDenyRegex ? "禁用列表中有不受支持的正则" :
+    !fillSiteEnabled ? "此网站已关闭密码填充" : row?.password_fill_allowed === false ? "此账号仅用于选择 MFA" : row ? `使用 ${row.username || "无用户名账号"}` : "先选择登录账号";
+  $("fixFillRules").hidden = !unsupportedFillDenyRegex;
   const mfa = mfaCandidates.find((m) => m.id === selectedTotpId);
   $("fillOtpHint").textContent = mfa ? `${mfa.issuer || "MFA"} · ${mfa.account || "无账号标签"}` : "选择当前网站的 MFA";
   const linkedCount = mfaCandidates.filter((m) => m.linked).length;
@@ -142,14 +147,35 @@ function setBusy(value) {
   updateControls();
 }
 
-function setSavePage(open) {
-  $("homeView").hidden = open;
-  $("savePage").hidden = !open;
-  $("popupFooter").hidden = open;
-  (open ? $("saveFeedback") : $("homeFeedback")).append($("feedback"));
+function setPage(page) {
+  $("homeView").hidden = page !== "home";
+  $("savePage").hidden = page !== "save";
+  $("generatorPage").hidden = page !== "generator";
+  $("headerConnect").hidden = page === "generator";
+  $("popupFooter").hidden = page !== "home";
+  (page === "save" ? $("saveFeedback") : $("homeFeedback")).append($("feedback"));
   window.scrollTo(0, 0);
-  if (open) $("saveTitle").focus();
+  if (page === "save") $("saveTitle").focus();
+  if (page === "generator") $("generatorTitle").focus();
   updateControls();
+}
+
+function setSavePage(open) {
+  if ($("generatorPage").hidden) setPage(open ? "save" : "home");
+}
+
+function showGenerator(target) {
+  const send = async (type, password) => {
+    const reply = await chrome.runtime.sendMessage({type, password, ...(type === "generator_fill" ? {target} : {})});
+    if (!reply?.ok) throw new Error(reply?.message || reply?.error || "操作未完成，请重试");
+  };
+  $("generatorTarget").textContent = target ? `填入 ${target.origin} 的已选密码框` :
+    "可在此生成并复制密码。如需直接填入，请先选中网页上的密码框，再打开生成器。";
+  disposeGenerator = mountPasswordGenerator($("generator"), {
+    onCopy: (password) => send("generator_copy", password),
+    onFill: target ? (password) => send("generator_fill", password) : null,
+  });
+  setPage("generator");
 }
 
 function clearCapturedForm() {
@@ -575,6 +601,7 @@ $("saveMute").addEventListener("click", async () => {
   setStatus("此网站不再询问保存。");
 });
 window.addEventListener("pagehide", () => {
+  disposeGenerator?.();
   if (captured?.fromPrompt && $("saveResult").hidden) {
     chrome.runtime.sendMessage({type:"save_prompt_dismiss", offer_id: captured.offerId}).catch(() => {});
   }
@@ -649,10 +676,11 @@ $("cancelMfa").addEventListener("click", async () => {
 });
 document.addEventListener("paste", (event) => {
   const image = [...(event.clipboardData?.items || [])].find((item) => item.kind === "file" && item.type.startsWith("image/"));
-  if (image && ready && !busy && $("savePage").hidden) { event.preventDefault(); void addMfaFile(image.getAsFile()); }
+  if (image && ready && !busy && !$("homeView").hidden) { event.preventDefault(); void addMfaFile(image.getAsFile()); }
 });
 
 $("openOptions").addEventListener("click", () => chrome.runtime.openOptionsPage());
+$("fixFillRules").addEventListener("click", () => chrome.runtime.openOptionsPage());
 
 async function refreshSiteAccess() {
   $('siteAccess').hidden = !siteAccessPattern || await chrome.permissions.contains({origins:[siteAccessPattern]});
@@ -684,10 +712,21 @@ async function init() {
     $("site").textContent = "请选择普通网页";
   }
   renderAccounts();
+  const pending = await chrome.runtime.sendMessage({type:"generator_context",from_inline:true}).catch(() => null);
+  if (pending?.target) {
+    loadHomeOnReturn = true;
+    showGenerator(pending.target);
+    return;
+  }
+  await loadHome();
+}
+
+async function loadHome() {
   await refreshSiteAccess();
   if (targetOrigin) {
     const policy = await chrome.runtime.sendMessage({type:"fill_site_state", origin: targetOrigin});
     fillSiteEnabled = policy?.enabled !== false;
+    unsupportedFillDenyRegex = policy?.unsupported_deny_regex === true;
     updateControls();
   }
   await handshake('automatic');
@@ -701,10 +740,10 @@ async function init() {
   }
 }
 async function offerPendingSave() {
-  if (captured) return;
+  if (captured || !$("generatorPage").hidden) return;
   const pending = await chrome.runtime.sendMessage({type:"save_prompt_status"});
   const offer = pending?.offer;
-  if (!offer) return;
+  if (!offer || captured || !$("generatorPage").hidden) return;
   if (!ready) {
     setStatus(offer.kind === "update" ? "有一份待更新的密码。请先连接，再确认保存。" : "有一份待保存的密码。请先连接，再确认保存。", "warning");
     return;
@@ -729,15 +768,28 @@ async function offerPendingSave() {
 }
 init().catch((e) => showError({ error: e.message }));
 
-// 绑定打开面板时的网页，生成期间的跳转不能把密码投递到另一页面。
-const generatorPage = chrome.tabs.query({active:true,currentWindow:true}).then(async ([tab]) => {
-  if (!tab?.id || !/^https?:\/\//.test(tab.url || '')) return null;
-  return {tab, context:await requestPageContext(tab.id)};
-}).catch(() => null);
-mountPasswordGenerator($('passwordGenerator'), async (password) => {
-  const page = await generatorPage;
-  if (!page) throw new Error('请在普通网页的密码输入框中使用填入功能');
-  const result = await chrome.runtime.sendMessage({type:'generated_password_fill', tab_id:page.tab.id,
-    context:page.context, password});
-  if (!result?.ok) throw new Error(result?.message || '填入失败，请重新打开插件面板');
+$("openGenerator").addEventListener("click", async (event) => {
+  if (!event.isTrusted || $("openGenerator").disabled) return;
+  $("openGenerator").disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({type:"generator_context"});
+    if (!result?.ok) throw new Error(result?.message || result?.error || "无法打开密码生成器");
+    if (!$("homeView").hidden && !captured) showGenerator(result.target);
+  } catch (error) { setStatus(error.message, "error"); }
+  finally { $("openGenerator").disabled = false; }
+});
+
+$("generatorBack").addEventListener("click", async () => {
+  disposeGenerator?.();
+  disposeGenerator = null;
+  setPage("home");
+  $("openGenerator").focus();
+  try {
+    if (loadHomeOnReturn) {
+      loadHomeOnReturn = false;
+      await loadHome();
+    } else if (!busy) {
+      await offerPendingSave();
+    }
+  } catch (error) { showError({error:error.message}); }
 });

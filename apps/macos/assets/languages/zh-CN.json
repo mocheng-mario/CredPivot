@@ -18638,9 +18638,164 @@
         "vault_bundle_tools.dart"
       ]
     },
+    "sync.template.title": {
+      "source": "App 设置模板",
+      "translation": "App 设置模板",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.template.description": {
+      "source": "手动上传当前平台的 App 设置，供新设备首次通过 WebDAV 初始化时使用。",
+      "translation": "手动上传当前平台的 App 设置，供新设备首次通过 WebDAV 初始化时使用。",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.template.upload": {
+      "source": "上传 App 设置模板",
+      "translation": "上传 App 设置模板",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.template.published": {
+      "source": "已上传本机 App 设置模板",
+      "translation": "已上传本机 App 设置模板",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.template.lastUpload": {
+      "source": "本次上传时间：{time}",
+      "translation": "本次上传时间：{time}",
+      "description": "保险库设置和备份",
+      "placeholders": {
+        "time": "时间"
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.template.adopt": {
+      "source": "使用远端 App 设置模板",
+      "translation": "使用远端 App 设置模板",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.review": {
+      "source": "模板只在此次初始化时应用。请核对下面列出的变化，尤其是锁定、验证和信任规则。",
+      "translation": "模板只在此次初始化时应用。请核对下面列出的变化，尤其是锁定、验证和信任规则。",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.readFailed": {
+      "source": "未能读取远端设置模板，可以重试或继续初始化。",
+      "translation": "未能读取远端设置模板，可以重试或继续初始化。",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.retry": {
+      "source": "重试读取模板",
+      "translation": "重试读取模板",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.applyFailed": {
+      "source": "保险库已就绪，设置模板未能应用。请在本机检查 App 设置。",
+      "translation": "保险库已就绪，设置模板未能应用。请在本机检查 App 设置。",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.noChanges": {
+      "source": "远端模板与本机设置一致。",
+      "translation": "远端模板与本机设置一致。",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.simplify": {
+      "source": "简化单条记录确认",
+      "translation": "简化单条记录确认",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.on": {
+      "source": "开启",
+      "translation": "开启",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "sync.template.off": {
+      "source": "关闭",
+      "translation": "关闭",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "webdav_bootstrap.dart"
+      ]
+    },
+    "bundle.useRecovery": {
+      "source": "使用恢复密钥",
+      "translation": "使用恢复密钥",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.settingsDamaged": {
+      "source": "备份配置无法读取，仍可单独恢复加密保险库。",
+      "translation": "备份配置无法读取，仍可单独恢复加密保险库。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.legacy": {
+      "source": "这是包含明文凭据的旧版备份。此处仅使用其中的加密 OVB 恢复保险库。",
+      "translation": "这是包含明文凭据的旧版备份。此处仅使用其中的加密 OVB 恢复保险库。",
+      "description": "保险库设置和备份",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
     "bundle.exportHelp": {
-      "source": "导出当前保险库全部分区的资料（含密码、历史和回收站）、OVB 快照、App 设置、自定义语言包，以及最近同步到 App 的浏览器设置。ZIP 不加密，内含明文凭据，请妥善保管。不包含系统钥匙串和生物识别材料。",
-      "translation": "导出当前保险库全部分区的资料（含密码、历史和回收站）、OVB 快照、App 设置、自定义语言包，以及最近同步到 App 的浏览器设置。ZIP 不加密，内含明文凭据，请妥善保管。不包含系统钥匙串和生物识别材料。",
+      "source": "备份包含完整加密 OVB，以及加密的 App、浏览器、语言包和同步设置。迁移后需重新授权本机集成。",
+      "translation": "备份包含完整加密 OVB，以及加密的 App、浏览器、语言包和同步设置。迁移后需重新授权本机集成。",
       "description": "完整备份导入导出",
       "placeholders": {},
       "locations": [
@@ -18648,12 +18803,11 @@
       ]
     },
     "bundle.preview": {
-      "source": "保险库：{vault}\n记录总数（含回收站）：{count}\n分区：",
-      "translation": "保险库：{vault}\n记录总数（含回收站）：{count}\n分区：",
+      "source": "保险库：{vault}",
+      "translation": "保险库：{vault}",
       "description": "完整备份导入导出",
       "placeholders": {
-        "vault": "值",
-        "count": "值"
+        "vault": "值"
       },
       "locations": [
         "vault_bundle_tools.dart"
@@ -18669,8 +18823,8 @@
       ]
     },
     "bundle.settingsHelp": {
-      "source": "保留本机目录、浏览器连接、终端、开机启动及 WebDAV 连接配置。浏览器设置在下次连接时同步。",
-      "translation": "保留本机目录、浏览器连接、终端、开机启动及 WebDAV 连接配置。浏览器设置在下次连接时同步。",
+      "source": "恢复 App 设置、语言包和浏览器设置，并保留本机目录和设备集成。相同 WebDAV 连接可以恢复同步范围。",
+      "translation": "恢复 App 设置、语言包和浏览器设置，并保留本机目录和设备集成。相同 WebDAV 连接可以恢复同步范围。",
       "description": "完整备份导入导出",
       "placeholders": {},
       "locations": [

@@ -6,7 +6,7 @@ import {
 } from "./fill_flow.js";
 import {handlePasskey, cancelPasskey, passkeySiteState, setPasskeySiteState, syncPasskeyScripts, enablePasskeySiteIfUnset, onPasskeySitesChanged} from "./passkey_background.js";
 import {addMfa, cancelMfa, cancelMfaIfOriginChanged} from "./mfa_background.js";
-import {readBrowserSettings, writeBrowserSettings, acceptBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny} from "./browser_settings.js";
+import {readBrowserSettings, writeBrowserSettings, acceptBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny, isUnsupportedRegex} from "./browser_settings.js";
 
 chrome.runtime.onInstalled.addListener(() => {
   void syncBrowserSettings().catch(() => {});
@@ -579,23 +579,53 @@ async function setInlineHidden(origin, hidden) {
   settings.fill.deny = settings.fill.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
   await writeBrowserSettings(settings);
 }
-async function fillGeneratedPassword(tabId, expected, password) {
-  if (typeof password !== 'string' || password.length < 5 || password.length > 128 || !expected || expected.targetKind === 'otp') {
-    return {ok:false,message:'生成的密码参数无效'};
+async function fillGeneratedPassword(expected, password) {
+  const tabId = expected?.tabId;
+  if (!Number.isInteger(tabId) || !expected.targetId || expected.targetKind !== 'password') {
+    return {ok:false,message:'请从要填写的密码框重新打开生成器'};
   }
-  const tab = await chrome.tabs.get(tabId);
   const page = await requestPageContext(tabId, expected.targetId);
-  if (!tab.active || !(await chrome.windows.get(tab.windowId)).focused || tab.url !== expected.url ||
-      page.documentId !== expected.documentId || page.url !== expected.url || page.origin !== expected.origin ||
-      (expected.targetId && (!page.targetValid || page.targetId !== expected.targetId))) {
+  if (!page || page.documentId !== expected.documentId || page.url !== expected.url || page.origin !== expected.origin ||
+      !page.targetValid || page.targetId !== expected.targetId || page.targetKind !== 'password') {
     return {ok:false,message:'页面或目标输入框已改变，请重新打开生成器'};
   }
   if (!siteEnabled((await readBrowserSettings()).fill, page.origin)) return {ok:false,message:'此网站已关闭密码填充'};
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.active || tab.url !== expected.url || !(await chrome.windows.get(tab.windowId)).focused) {
+    return {ok:false,message:'请回到原来的标签页重新打开生成器'};
+  }
   try {
     const result = await chrome.tabs.sendMessage(tabId, {type:'deliver_secret',mode:'generated_password',
-      document_id:page.documentId,origin:page.origin,url:page.url,target_id:['password','username'].includes(page.targetKind) ? page.targetId : undefined,password}, {frameId:0});
+      document_id:page.documentId,origin:page.origin,url:page.url,target_id:expected.targetId,password}, {frameId:0});
     return result?.password_filled ? {ok:true} : {ok:false,message:'未找到可填写的密码框，或密码超过输入框长度限制'};
   } finally { password = ''; }
+}
+
+let pendingGenerator = null;
+function passwordGeneratorTarget(tabId, page) {
+  if (!page?.documentId || !page.origin || !page.targetId || page.targetKind !== 'password') return null;
+  const {url, origin, documentId, targetId, targetKind} = page;
+  return {tabId, url, origin, documentId, targetId, targetKind};
+}
+
+async function handleGenerator(message) {
+  const password = message.password;
+  message.password = '';
+  if (typeof password !== 'string' || !/^[!-~]{5,128}$/.test(password)) throw new Error('生成的密码参数无效');
+  if (message.type === 'generator_copy') {
+    const response = await sendNative({action:'clipboard.copy',password});
+    if (!response?.ok) throw new Error(response?.message || '请先打开 CredPivot App 再复制');
+    const id = response.payload?.id;
+    if (typeof id !== 'string') throw new Error('请更新 Native Host 后再复制');
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const status = await sendNative({action:'clipboard.status',copy_id:id});
+      if (!status?.ok || status.payload?.copied === false) throw new Error('未能写入系统剪贴板，请重试');
+      if (status.payload?.copied === true) return {ok:true};
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new Error('复制请求未得到确认，请检查本机 App');
+  }
+  return fillGeneratedPassword(message.target, password);
 }
 
 async function handleInlineMessage(message, sender) {
@@ -694,15 +724,18 @@ async function handleInlineMessage(message, sender) {
   if (record.busy) throw inlineError('正在处理，请稍候');
   record.busy = true;
   try {
-    if (message.type === 'inline_generate_fill') {
+    if (message.type === 'inline_open_generator') {
       await checkInline(record);
-      if (record.mode !== 'login') throw inlineError('请从密码输入框打开生成器');
-      let result;
-      try { result = await fillGeneratedPassword(record.tabId, record, message.password); }
-      finally { message.password = ''; }
-      if (!result.ok) throw inlineError(result.message);
-      record.completed = true;
-      return {ok:true,filled:true,message:'新密码已填入，请在网页确认并保存账号。'};
+      const target = passwordGeneratorTarget(record.tabId, record);
+      if (!target || record.mode !== 'login') throw inlineError('请从密码输入框打开生成器');
+      const offer = {target, expires:Date.now() + 10000};
+      pendingGenerator = offer;
+      if (!await openActionPopup(record.windowId)) {
+        if (pendingGenerator === offer) pendingGenerator = null;
+        throw inlineError('请点击浏览器工具栏的 CredPivot 图标，在「操作」中打开密码生成器');
+      }
+      cancelInline(record);
+      return {ok:true};
     }
     if (message.type === 'inline_hide_site') {
       await checkInline(record); await setInlineHidden(record.origin,true);
@@ -850,7 +883,7 @@ function dropSaveOffer(offerId) {
   saveOffer = null;
   void clearSaveBadge(tabId);
 }
-async function openSavePopup(windowId) {
+async function openActionPopup(windowId) {
   try {
     await chrome.action.openPopup(windowId ? {windowId} : undefined);
     return true;
@@ -893,7 +926,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         dropSaveOffer();
         saveOffer = {id: crypto.randomUUID(), origin, username, password, kind, credentialId, revision,
           created: Date.now(), expires: Date.now() + 120000, tabId: sender.tab.id, documentId: sender.documentId};
-        const opened = await openSavePopup(sender.tab.windowId);
+        const opened = await openActionPopup(sender.tab.windowId);
         if (!opened) await markSaveBadge(sender.tab.id);
         sendResponse({ok:true, prompt:true, kind, opened});
         return;
@@ -919,9 +952,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (fromOptions && !["agent_status", "browser_settings_sync", "browser_settings_save"].includes(msg.type)) {
         sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
       }
-      if (msg.type === 'generated_password_fill' && fromPopup) {
-        try { sendResponse(await fillGeneratedPassword(msg.tab_id, msg.context, msg.password)); }
-        finally { msg.password = ''; }
+      if (msg.type === 'generator_context') {
+        const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
+        if (msg.from_inline === true) {
+          const offer = pendingGenerator;
+          if (offer?.expires > Date.now() && offer.target.tabId === tab?.id && offer.target.url === tab.url) {
+            pendingGenerator = null;
+            sendResponse({ok:true,target:offer.target}); return;
+          }
+          if (offer?.expires <= Date.now()) pendingGenerator = null;
+          sendResponse({ok:true,target:null}); return;
+        }
+        const page = tab?.id && /^https?:\/\//.test(tab.url || '')
+          ? await requestPageContext(tab.id).catch(() => null) : null;
+        const target = page?.targetFocused && page.url === tab.url ? passwordGeneratorTarget(tab.id, page) : null;
+        sendResponse({ok:true,target});
+        return;
+      }
+      if (msg.type === 'generator_copy' || msg.type === 'generator_fill') {
+        sendResponse(await handleGenerator(msg));
         return;
       }
       if (msg.type === "browser_settings_save" && fromOptions) {
@@ -942,7 +991,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === "fill_site_state") {
         const settings = await readBrowserSettings();
         const origin = typeof msg.origin === "string" ? msg.origin : "";
-        sendResponse({ok:true, enabled: !origin || siteEnabled(settings.fill, origin)});
+        sendResponse({ok:true, enabled: !origin || siteEnabled(settings.fill, origin),
+          unsupported_deny_regex: settings.fill.deny.some(isUnsupportedRegex)});
         return;
       }
       if (msg.type === "save_prompt_status") {

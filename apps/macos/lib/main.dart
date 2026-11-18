@@ -107,6 +107,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   bool _busy = false;
   bool _skippedSetup = false;
   bool _creatingVault = false;
+  Map<String, dynamic>? _createTemplate;
   bool _openingRemote = false;
   bool _initializing = true;
   bool _bootstrapping = false;
@@ -507,7 +508,19 @@ class _VaultHomePageState extends State<VaultHomePage> {
     if (scopes == null || !mounted) return;
     await _run(tr('vault.createVault.text.item2'), () async {
       await saveSyncScopes('', scopes);
-      final recovery = await AgentBridge.vaultCreate(pw);
+      final usedTemplate = _createTemplate != null;
+      final created = await AgentBridge.vaultCreate(pw, template: _createTemplate);
+      final recovery = created.recoveryKey;
+      _createTemplate = null;
+      if (created.templateFailed) {
+        _appendLog(tr('sync.template.applyFailed'));
+      } else if (usedTemplate) {
+        try {
+          final response = AgentBridge.payloadOf(await AgentBridge.request({'type': 'app_settings_get'}));
+          AppPresentation.instance.apply(Map<String, dynamic>.from(response['settings'] as Map));
+          AgentBridge.notifySettingsChanged();
+        } catch (_) { _appendLog(tr('bundle.settingsRefreshFailed')); }
+      }
       Object? hostNameError;
       try {
         await AgentBridge.setSyncHostName(_syncHostName.text.trim());
@@ -780,7 +793,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
     WebDavBootstrapOutcome? outcome;
     setState(() { _busy = true; _openingRemote = true; _operationMessage = ''; });
     try {
-      outcome = await openWebDavBootstrap(context);
+      outcome = await openWebDavBootstrap(context, onCreateTemplate: (template) => _createTemplate = template);
     } on AgentException catch (error) {
       _appendLog(AgentBridge.diagnosticMessage(error));
     } catch (_) {
@@ -796,7 +809,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
 
   Widget _initialVaultView() => SafeArea(child: _creatingVault ? Column(children: [
     Align(alignment: Alignment.centerLeft, child: TextButton.icon(
-      onPressed: _busy ? null : () => setState(() { _creatingVault = false; _password.clear(); _syncHostName.clear(); }),
+      onPressed: _busy ? null : () => setState(() { _creatingVault = false; _createTemplate = null; _password.clear(); _syncHostName.clear(); }),
       icon: const Icon(Icons.arrow_back), label: const LText('setup.back'))),
     if (_operationMessage.isNotEmpty) Padding(padding: const EdgeInsets.all(16), child: AppNotice(_operationMessage)),
     Expanded(child: _vaultOverview()),

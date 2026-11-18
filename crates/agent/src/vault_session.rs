@@ -498,9 +498,8 @@ impl VaultSession {
     pub fn export_bundle(&mut self, path: &str, password: &str) -> Result<serde_json::Value> {
         self.verify_master_password(password)?;
         let db = self.db.as_ref().ok_or(AgentError::Locked)?;
-        let logical = credpivot_core::export_logical_json(db.conn()).map_err(|e| AgentError::Vault(e.to_string()))?;
         let ovb = export_ovb_from_dir(&self.vault_dir, password).map_err(|e| AgentError::Vault(e.to_string()))?;
-        let result = crate::vault_bundle::export(path, ovb, logical)?;
+        let result = crate::vault_bundle::export(path, ovb, self.vmk.as_ref().ok_or(AgentError::Locked)?)?;
         let _ = mark_ovb_export_verified(db.conn());
         Ok(result)
     }

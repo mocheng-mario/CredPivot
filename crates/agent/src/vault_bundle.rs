@@ -5,17 +5,36 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::OnceLock};
 use zeroize::Zeroizing;
 
-const FILES: &[&str] = &["manifest.json", "vault.ovb", "credentials.json", "app-settings.json", "browser-settings.json"];
-const LANGUAGE_FILE: &str = "language-packs.json";
 const MAX_LANGUAGE: u64 = 4 * 1024 * 1024;
-const MAX_JSON: u64 = 64 * 1024 * 1024;
+const MAX_SETTINGS: u64 = 72 * 1024 * 1024;
 const MAX_OVB: u64 = 256 * 1024 * 1024;
-type BundleFiles = BTreeMap<String, Zeroizing<Vec<u8>>>;
+const MANIFEST: &str = "manifest.json";
+const OVB: &str = "vault.ovb";
+const SETTINGS: &str = "settings.enc";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupSettings {
+    app: credpivot_core::AppSettings,
+    browser: Option<SettingsDocument>,
+    languages: BTreeMap<String, Value>,
+    sync_policy: credpivot_core::sync_policy::SyncPolicy,
+}
+
+struct Bundle {
+    manifest: Zeroizing<Vec<u8>>,
+    ovb: Zeroizing<Vec<u8>>,
+    settings: Option<Zeroizing<Vec<u8>>>,
+    legacy: bool,
+}
+
 fn error(message: &str) -> AgentError { AgentError::Vault(message.into()) }
 fn io_error(_: impl std::fmt::Display) -> AgentError { error("备份文件读写失败，请检查目录权限与可用空间") }
 fn invalid(_: impl std::fmt::Display) -> AgentError { error("备份不完整、已损坏或版本不受支持") }
 fn hash(bytes: &[u8]) -> String { hex::encode(Sha256::digest(bytes)) }
-fn limit(name: &str) -> u64 { if name == "vault.ovb" { MAX_OVB } else if name == "credentials.json" || name == LANGUAGE_FILE { MAX_JSON } else { 4 * 1024 * 1024 } }
+fn limit(name: &str) -> u64 {
+    match name { OVB => MAX_OVB, SETTINGS => MAX_SETTINGS, _ => 64 * 1024 }
+}
 
 struct Staging(PathBuf);
 impl Staging {
@@ -109,16 +128,9 @@ fn read_language_packs() -> Result<BTreeMap<String, Value>> {
         let Some(locale) = pack["locale"].as_str() else { continue; };
         if validate_language_pack(locale, &pack).is_err() { continue; }
         total += bytes.len() as u64;
-        if total > MAX_JSON { return Err(error("语言包总大小超出备份限制")); }
+        if total > 64 * 1024 * 1024 { return Err(error("语言包总大小超出备份限制")); }
         if packs.insert(locale.to_string(), pack).is_some() { return Err(error("存在重复语言标识，请先整理应用语言目录")); }
     }
-    Ok(packs)
-}
-
-fn bundle_language_packs(files: &BundleFiles) -> Result<BTreeMap<String, Value>> {
-    let Some(bytes) = files.get(LANGUAGE_FILE) else { return Ok(BTreeMap::new()); };
-    let packs: BTreeMap<String, Value> = serde_json::from_slice(bytes).map_err(invalid)?;
-    for (locale, pack) in &packs { validate_language_pack(locale, pack)?; }
     Ok(packs)
 }
 
@@ -150,7 +162,7 @@ fn restore_language_packs(packs: &BTreeMap<String, Value>) -> Result<()> {
     fs::File::open(&directory).and_then(|file| file.sync_all()).map_err(io_error)
 }
 
-pub(crate) fn export(output: &str, ovb: Vec<u8>, logical: String) -> Result<Value> {
+pub(crate) fn export(output: &str, ovb: Vec<u8>, vmk: &[u8; 32]) -> Result<Value> {
     if !cfg!(target_os = "macos") { return Err(error("完整 ZIP 备份仅支持 macOS")); }
     let output = Path::new(output);
     let staging = Staging::new(output.parent().ok_or_else(|| error("请选择导出文件"))?)?;
@@ -159,18 +171,17 @@ pub(crate) fn export(output: &str, ovb: Vec<u8>, logical: String) -> Result<Valu
     let app = credpivot_core::read_app_settings().map_err(io_error)?;
     let browser = credpivot_core::settings_sync::read_settings_document("browser").map_err(io_error)?;
     let browser_present = browser.is_some();
-    let (header, _) = credpivot_core::parse_ovb_file(&ovb).map_err(invalid)?;
-    let mut files = BundleFiles::new();
-    files.insert("vault.ovb".into(), Zeroizing::new(ovb));
-    files.insert("credentials.json".into(), Zeroizing::new(logical.into_bytes()));
-    files.insert("app-settings.json".into(), Zeroizing::new(serde_json::to_vec_pretty(&app).map_err(invalid)?));
-    files.insert("browser-settings.json".into(), Zeroizing::new(serde_json::to_vec_pretty(&browser).map_err(invalid)?));
-    files.insert(LANGUAGE_FILE.into(), Zeroizing::new(serde_json::to_vec(&read_language_packs()?).map_err(invalid)?));
-    let manifest = json!({"format":"credpivot-bundle","version":1,"created_at_ms":chrono::Utc::now().timestamp_millis(),
+    let sync_policy = credpivot_core::sync_policy::get(app.webdav.as_ref().map_or("", |v| v.location.as_str())).map_err(io_error)?;
+    let settings = BackupSettings { app, browser, languages: read_language_packs()?, sync_policy };
+    let plain = Zeroizing::new(serde_json::to_vec(&settings).map_err(invalid)?);
+    let sealed = credpivot_core::seal_ovb_settings(vmk, &ovb, &plain).map_err(invalid)?;
+    let header = credpivot_core::parse_ovb_header(&ovb).map_err(invalid)?;
+    let files = [(OVB, ovb.as_slice()), (SETTINGS, sealed.as_slice())];
+    let manifest = json!({"format":"credpivot-bundle","version":2,"created_at_ms":chrono::Utc::now().timestamp_millis(),
         "vault_id":header.vault_id.to_string(), "schema_version":credpivot_core::SCHEMA_USER_VERSION,
-        "files":files.iter().map(|(name, bytes)| (name.clone(),json!({"size":bytes.len(),"sha256":hash(bytes)}))).collect::<BTreeMap<_,_>>()});
-    files.insert("manifest.json".into(), Zeroizing::new(serde_json::to_vec_pretty(&manifest).map_err(invalid)?));
-    for (name, bytes) in &files {
+        "files":files.iter().map(|(name, bytes)| (*name,json!({"size":bytes.len(),"sha256":hash(bytes)}))).collect::<BTreeMap<_,_>>()});
+    write_private(&content.join(MANIFEST), &serde_json::to_vec_pretty(&manifest).map_err(invalid)?)?;
+    for (name, bytes) in files {
         if bytes.len() as u64 > limit(name) { return Err(error("备份内容超出支持的大小")); }
         write_private(&content.join(name), bytes)?;
     }
@@ -226,73 +237,84 @@ fn read_bundle_file(path: &Path, name: &str) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-fn read_bundle(input: &str) -> Result<BundleFiles> {
+fn read_bundle(input: &str) -> Result<Bundle> {
     if !cfg!(target_os = "macos") { return Err(error("完整 ZIP 备份仅支持 macOS")); }
     let path = fs::canonicalize(input).map_err(io_error)?;
-    if !path.is_dir() && fs::metadata(&path).map_err(io_error)?.len() > MAX_OVB + MAX_JSON * 2 + 16 * 1024 * 1024 {
+    if !path.is_dir() && fs::metadata(&path).map_err(io_error)?.len() > MAX_OVB + 2 * MAX_SETTINGS + 16 * 1024 * 1024 {
         return Err(error("ZIP 文件过大"));
     }
-    let mut files = BundleFiles::new();
-    for name in FILES { files.insert((*name).into(), read_bundle_file(&path, name)?); }
-    let manifest: Value = serde_json::from_slice(&files["manifest.json"]).map_err(invalid)?;
-    let has_languages = manifest["files"].get(LANGUAGE_FILE).is_some();
-    if manifest["format"] != "credpivot-bundle" || manifest["version"] != 1
-        || manifest["schema_version"] != credpivot_core::SCHEMA_USER_VERSION
-        || manifest["files"].as_object().is_none_or(|f| f.len() != FILES.len()-1 + usize::from(has_languages)) {
+    let raw = read_bundle_file(&path, MANIFEST)?;
+    let manifest: Value = serde_json::from_slice(&raw).map_err(invalid)?;
+    let version = manifest["version"].as_u64().unwrap_or(0);
+    if manifest["format"] != "credpivot-bundle" || !matches!(version, 1 | 2)
+        || manifest["schema_version"] != credpivot_core::SCHEMA_USER_VERSION {
         return Err(error("备份格式或版本不受支持"));
     }
-    // 旧备份没有语言包字段；新增文件仍只能来自固定白名单。
-    if has_languages { files.insert(LANGUAGE_FILE.into(), read_bundle_file(&path, LANGUAGE_FILE)?); }
-    for (name, bytes) in files.iter().filter(|(name, _)| name.as_str() != "manifest.json") {
+    if version == 2 && manifest["files"].as_object().is_none_or(|files| files.len() != 2) {
+        return Err(error("备份文件清单无效"));
+    }
+    let read_verified = |name: &str| -> Result<Zeroizing<Vec<u8>>> {
+        let bytes = read_bundle_file(&path, name)?;
         if manifest["files"][name]["size"].as_u64() != Some(bytes.len() as u64)
-            || manifest["files"][name]["sha256"].as_str() != Some(hash(bytes).as_str()) { return Err(error("备份文件完整性校验失败")); }
-    }
-    let (header, _) = credpivot_core::parse_ovb_file(&files["vault.ovb"]).map_err(invalid)?;
+            || manifest["files"][name]["sha256"].as_str() != Some(hash(&bytes).as_str()) {
+            return Err(error("备份文件完整性校验失败"));
+        }
+        Ok(bytes)
+    };
+    // 旧版只读取 OVB，始终跳过明文凭据和未认证的旧设置。
+    let ovb = read_verified(OVB)?;
+    // 配置损坏时仍可用通过完整性检查的 OVB 单独恢复。
+    let settings = if version == 2 { read_verified(SETTINGS).ok() } else { None };
+    let header = credpivot_core::parse_ovb_header(&ovb).map_err(invalid)?;
     if manifest["vault_id"].as_str() != Some(header.vault_id.to_string().as_str()) { return Err(error("备份保险库标识不一致")); }
-    let app: credpivot_core::AppSettings = serde_json::from_slice(&files["app-settings.json"]).map_err(invalid)?;
-    app.validate().map_err(invalid)?;
-    let browser: Option<SettingsDocument> = serde_json::from_slice(&files["browser-settings.json"]).map_err(invalid)?;
-    if let Some(document) = browser { document.validate("browser").map_err(invalid)?; }
-    let logical: Value = serde_json::from_slice(&files["credentials.json"]).map_err(invalid)?;
-    if logical["format"] != "credpivot-logical" || logical["version"] != 1
-        || logical["schema_version"] != credpivot_core::SCHEMA_USER_VERSION
-        || !logical["tables"]["partitions"].is_array() || !logical["tables"]["items"].is_array() {
-        return Err(error("备份中的保险库信息无效"));
-    }
-    bundle_language_packs(&files)?;
-    Ok(files)
+    Ok(Bundle { manifest: raw, ovb, settings, legacy: version == 1 })
 }
 
 pub(crate) fn inspect(input: &str) -> Result<Value> {
-    let files = read_bundle(input)?;
-    let manifest: Value = serde_json::from_slice(&files["manifest.json"]).map_err(invalid)?;
-    let logical: Value = serde_json::from_slice(&files["credentials.json"]).map_err(invalid)?;
+    let bundle = read_bundle(input)?;
+    let manifest: Value = serde_json::from_slice(&bundle.manifest).map_err(invalid)?;
     Ok(json!({"vault_id":manifest["vault_id"],"created_at_ms":manifest["created_at_ms"],
-        "preview_token":hash(&files["manifest.json"]),"partitions":logical["tables"]["partitions"],
-        "item_count":logical["tables"]["items"].as_array().map_or(0, Vec::len),
-        "browser_settings_present":serde_json::from_slice::<Value>(&files["browser-settings.json"]).map_err(invalid)? != Value::Null}))
+        "preview_token":hash(&bundle.manifest),"settings_present":bundle.settings.is_some(),"legacy":bundle.legacy}))
 }
 
-pub(crate) fn import(input: &str, target: &str, password: &str, token: &str, restore_settings: bool) -> Result<Value> {
-    let files = read_bundle(input)?;
-    if hash(&files["manifest.json"]) != token { return Err(error("备份文件已改变，请重新读取预览")); }
+pub(crate) fn import(input: &str, target: &str, password: &str, use_recovery: bool, token: &str, restore_settings: bool) -> Result<Value> {
+    let bundle = read_bundle(input)?;
+    if hash(&bundle.manifest) != token { return Err(error("备份文件已改变，请重新读取预览")); }
+    let unlock = if use_recovery {
+        let secret = Zeroizing::new(credpivot_core::parse_recovery_display(password.trim()).map_err(invalid)?);
+        credpivot_core::RecoveryUnlock::RecoverySecret(secret.as_slice().try_into().map_err(invalid)?)
+    } else {
+        credpivot_core::RecoveryUnlock::MasterPassword(password.into())
+    };
+    let settings = if restore_settings {
+        let sealed = bundle.settings.as_ref().ok_or_else(|| error("此备份仅支持单独恢复保险库"))?;
+        let clear = credpivot_core::open_ovb_settings(&bundle.ovb, &unlock, sealed)
+            .map_err(|_| error("配置校验失败，请检查解锁材料与备份。也可单独恢复保险库。"))?;
+        let settings: BackupSettings = serde_json::from_slice(&clear).map_err(invalid)?;
+        settings.app.validate().map_err(invalid)?;
+        settings.sync_policy.validate().map_err(invalid)?;
+        if let Some(browser) = &settings.browser { browser.validate("browser").map_err(invalid)?; }
+        for (locale, pack) in &settings.languages { validate_language_pack(locale, pack)?; }
+        Some(settings)
+    } else { None };
     let target = Path::new(target);
     credpivot_core::ensure_empty_target(target).map_err(|_| error("请选择空目录，现有保险库不会被覆盖"))?;
     let staging = Staging::new(target.parent().ok_or_else(|| error("请选择恢复目录"))?)?;
     let vault = staging.0.join("vault");
-    credpivot_core::recover_ovb_to_dir(&files["vault.ovb"], &vault,
-        credpivot_core::RecoveryUnlock::MasterPassword(password.into())).map_err(|_| error("保险库恢复失败，请检查原保险库主密码与备份内容"))?;
+    credpivot_core::recover_ovb_to_dir(&bundle.ovb, &vault, unlock)
+        .map_err(|_| error("保险库恢复失败，请检查主密码、恢复密钥与备份内容"))?;
     credpivot_core::ensure_empty_target(target).map_err(|_| error("目标目录已改变，请重新选择空目录"))?;
     fs::rename(&vault, target).map_err(io_error)?;
     if let Some(parent) = target.parent() { let _ = fs::File::open(parent).and_then(|f| f.sync_all()); }
     // 保险库已经交付后，设置恢复失败单独报告，避免用户重复导入。
-    let settings_error = restore_settings && restore_preferences(&files).is_err();
+    let settings_error = settings.is_some_and(|settings| restore_preferences(settings).is_err());
     Ok(json!({"imported":true,"target_dir":target.to_string_lossy(),"settings_restored":restore_settings && !settings_error,
         "settings_warning":if settings_error { "保险库已恢复，但设置未能完整恢复，请检查应用设置" } else { "" }}))
 }
 
-fn restore_preferences(files: &BundleFiles) -> Result<()> {
-    let mut app: credpivot_core::AppSettings = serde_json::from_slice(&files["app-settings.json"]).map_err(invalid)?;
+fn restore_preferences(settings: BackupSettings) -> Result<()> {
+    let BackupSettings { mut app, browser, languages, sync_policy } = settings;
+    let original_location = app.webdav.as_ref().map(|v| v.location.clone());
     let current = credpivot_core::read_app_settings().map_err(io_error)?;
     // 备份保留完整配置供查看；迁移时本机路径、集成与连接仍由本机管理。
     app.updated_at_ms = current.updated_at_ms;
@@ -304,11 +326,13 @@ fn restore_preferences(files: &BundleFiles) -> Result<()> {
     app.sync_host_names = current.sync_host_names;
     app.launch_at_login = current.launch_at_login;
     app.validate().map_err(invalid)?;
-    let browser: Option<SettingsDocument> = serde_json::from_slice(&files["browser-settings.json"]).map_err(invalid)?;
-    if let Some(document) = &browser { document.validate("browser").map_err(invalid)?; }
-    let packs = bundle_language_packs(files)?;
-    restore_language_packs(&packs)?;
+    restore_language_packs(&languages)?;
     credpivot_core::write_app_settings(&app).map_err(io_error)?;
+    if let Some(location) = original_location.filter(|location|
+        app.webdav.as_ref().is_some_and(|config| &config.location == location))
+    {
+        credpivot_core::sync_policy::set(&location, sync_policy).map_err(io_error)?;
+    }
     if let Some(mut document) = browser {
         let previous = credpivot_core::settings_sync::read_settings_document("browser").map_err(io_error)?;
         document.updated_at_ms = chrono::Utc::now().timestamp_millis().max(previous.map_or(0, |d| d.updated_at_ms + 1));

@@ -213,31 +213,42 @@ class _AndroidHomeState extends State<_AndroidHome> {
     } finally { await route?.completed; first.dispose(); second.dispose(); }
   }
 
-  Future<void> _create() async {
+  Future<void> _create({Map<String, dynamic>? template}) async {
     final secret = await _askPassword(tr('android.vault.create'), confirm: true);
     if (secret == null || !mounted) return;
     final scopes = await chooseSavedSyncScopes(context);
     if (scopes == null || !mounted) return;
     await _run(() async {
       await saveSyncScopes('', scopes);
-      final recovery = await AgentBridge.vaultCreate(secret);
+      final created = await AgentBridge.vaultCreate(secret, template: template);
       await refresh();
-      if (mounted) await _notice(tr('android.vault.recoveryTitle'), tr('android.vault.recoveryBody', args: {'key': recovery}));
+      if (template != null && !created.templateFailed) {
+        try {
+          final response = AgentBridge.payloadOf(await AgentBridge.request({'type': 'app_settings_get'}));
+          AppPresentation.instance.apply(Map<String, dynamic>.from(response['settings'] as Map));
+          AgentBridge.notifySettingsChanged();
+        } catch (_) { /* 创建已成功，必须先交付恢复密钥。 */ }
+      }
+      if (mounted) {
+        final body = tr('android.vault.recoveryBody', args: {'key': created.recoveryKey});
+        await _notice(tr('android.vault.recoveryTitle'), created.templateFailed ? '$body\n\n${tr('sync.template.applyFailed')}' : body);
+      }
     });
   }
 
   Future<void> _openRemote() async {
     if (busy) return;
     WebDavBootstrapOutcome? outcome;
+    Map<String, dynamic>? template;
     setState(() { busy = true; openingRemote = true; message = ''; });
-    try { outcome = await openWebDavBootstrap(context); }
+    try { outcome = await openWebDavBootstrap(context, onCreateTemplate: (value) => template = value); }
     catch (problem) { if (mounted) setState(() => message = problem is AgentException ? tr(problem.message) : tr('common.operationFailed')); }
     finally {
       openingRemote = false;
       await refresh();
       if (mounted) setState(() => busy = false);
     }
-    if (mounted && outcome == WebDavBootstrapOutcome.createNew) await _create();
+    if (mounted && outcome == WebDavBootstrapOutcome.createNew) await _create(template: template);
   }
 
   Future<void> _restore() => _backupOperation('android.backup.restore', () async {

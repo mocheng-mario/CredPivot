@@ -75,6 +75,8 @@ h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
 .rules { display: grid; gap: 8px; }
 .rules:empty::before { content: "还没有规则"; color: var(--muted); font-size: 12px; }
 .rule { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 6px; border-radius: 12px; background: var(--page); }
+.rule-error { grid-column: 1 / -1; color: var(--error); }
+.rule input[aria-invalid="true"] { border-color: var(--error); }
 input[type="text"], select {
   width: 100%;
   padding: 9px 10px;

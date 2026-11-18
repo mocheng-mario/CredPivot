@@ -1,4 +1,4 @@
-use crate::app_settings::{persist_app_settings, SETTINGS_WRITE_LOCK};
+use crate::app_settings::SETTINGS_WRITE_LOCK;
 use crate::{app_settings_path, read_app_settings, AppSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -127,6 +127,7 @@ pub fn read_settings_document(kind: &str) -> io::Result<Option<SettingsDocument>
 
 /// 单写者锁内再次比较本机版本，下载期间的本地编辑不能被旧快照覆盖。
 pub fn apply_settings_document(kind: &str, mut document: SettingsDocument, from_browser: bool) -> io::Result<SettingsDocument> {
+    if kind != "browser" { return Err(invalid()); }
     document.validate(kind)?;
     let _guard = SETTINGS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let current = read_settings_document(kind)?;
@@ -134,28 +135,68 @@ pub fn apply_settings_document(kind: &str, mut document: SettingsDocument, from_
         if !document.newer_than(&current) { return Ok(current); }
     }
     if from_browser { document.device_name = device_name(); }
-    match kind {
-        kind if kind == app_kind() => {
-            let current = read_app_settings()?;
-            let mut value = serde_json::to_value(&current).map_err(io::Error::other)?;
-            for (key, item) in document.settings.as_object().unwrap() { value[key] = item.clone(); }
-            value["updated_at_ms"] = json!(document.updated_at_ms);
-            value["device_name"] = json!(document.device_name);
-            let settings: AppSettings = serde_json::from_value(value).map_err(|_| invalid())?;
-            settings.validate()?;
-            persist_app_settings(&settings)?;
-        }
-        "browser" => {
-            let path = browser_settings_path();
-            fs::create_dir_all(path.parent().unwrap())?;
-            let next = path.with_extension("json.next");
-            fs::write(&next, serde_json::to_vec_pretty(&document).map_err(io::Error::other)?)?;
-            fs::File::open(&next)?.sync_all()?;
-            fs::rename(next, path)?;
-        }
-        _ => return Err(invalid()),
-    }
+    let path = browser_settings_path();
+    fs::create_dir_all(path.parent().unwrap())?;
+    let next = path.with_extension("json.next");
+    fs::write(&next, serde_json::to_vec_pretty(&document).map_err(io::Error::other)?)?;
+    fs::File::open(&next)?.sync_all()?;
+    fs::rename(next, path)?;
     Ok(document)
 }
 
 pub fn app_kind() -> &'static str { if cfg!(target_os = "android") { "android" } else { "macos" } }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsTemplate {
+    pub format: String,
+    pub platform: String,
+    pub document: SettingsDocument,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateSelection {
+    pub template: SettingsTemplate,
+    pub preview_revision: String,
+}
+
+impl SettingsTemplate {
+    pub fn new() -> io::Result<Self> {
+        let mut document = read_settings_document(app_kind())?.ok_or_else(invalid)?;
+        document.updated_at_ms = crate::repo::now_ms();
+        document.device_name = device_name();
+        Ok(Self { format: "credpivot-app-settings-template".into(), platform: app_kind().into(), document })
+    }
+
+    fn changes(&self, current: &AppSettings) -> io::Result<(String, serde_json::Map<String, Value>)> {
+        if self.format != "credpivot-app-settings-template" || self.platform != app_kind() {
+            return Err(invalid());
+        }
+        self.document.validate(app_kind())?;
+        let local = app_values(current);
+        let revision = crate::sync::digest(&serde_json::to_vec(&(&local, self)).map_err(io::Error::other)?);
+        let changed = self.document.settings.as_object().ok_or_else(invalid)?.iter()
+            .filter(|(key, value)| local.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Ok((revision, changed))
+    }
+
+    pub fn preview(&self) -> io::Result<(String, serde_json::Map<String, Value>)> {
+        self.changes(&read_app_settings()?)
+    }
+}
+
+impl TemplateSelection {
+    pub fn apply(&self) -> io::Result<()> {
+        let current = read_app_settings()?;
+        let (revision, changes) = self.template.changes(&current)?;
+        if self.preview_revision != revision { return Err(invalid()); }
+        if changes.is_empty() { return Ok(()); }
+        let mut next = serde_json::to_value(&current).map_err(io::Error::other)?;
+        for (key, value) in changes { next[key] = value; }
+        let next: AppSettings = serde_json::from_value(next).map_err(|_| invalid())?;
+        crate::write_app_settings(&next)
+    }
+}

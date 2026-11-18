@@ -118,6 +118,7 @@ async fn forward_to_agent(envelope: Value) -> Result<Value, Box<dyn std::error::
     if (matches!(&resp, AgentResponse::Err { code, .. } if code == "extension_gate_required")
         && matches!(action, "handshake" | "extension.connect" | "passkey.begin"))
         || action == "extension.cancel"
+        || (action == "clipboard.copy" && matches!(&resp, AgentResponse::Ok { .. }))
     {
         notify_browser_verification();
     }
@@ -153,6 +154,12 @@ fn map_extension_to_agent(
             request_id: envelope["gate_request_id"].as_str().unwrap_or("").into(),
         }),
         "status" | "agent.status" => Ok(AgentRequest::Status),
+        "clipboard.copy" => Ok(AgentRequest::BrowserClipboardCopy {
+            password: envelope["password"].as_str().unwrap_or("").into(),
+        }),
+        "clipboard.status" => Ok(AgentRequest::BrowserClipboardStatus {
+            id: envelope["copy_id"].as_str().unwrap_or("").into(),
+        }),
         "browser.settings_sync" => Ok(AgentRequest::BrowserSettingsSync {
             document: envelope.get("document").filter(|v| !v.is_null()).cloned()
                 .map(serde_json::from_value).transpose()?,

@@ -34,6 +34,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   String error = '', backupPath = '', remoteBackupPath = '';
   String cleanupNotice = '';
   String settingsNotice = '';
+  String templateError = '';
+  DateTime? templateUploadedAt;
   String progress = '', lastResult = '';
   Map<String, dynamic>? errorRecord;
   Future<void> Function(String message)? onFailure;
@@ -119,6 +121,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       remoteBackupPath = '';
       cleanupNotice = '';
       settingsNotice = '';
+      templateError = '';
+      templateUploadedAt = null;
       progress = '';
       lastResult = '';
       _attention = false;
@@ -152,6 +156,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final hostInfo = await AgentBridge.syncHostInfo();
     if (epoch != _epoch || !unlocked) return;
     if (settings['location'] != nextSettings['location']) {
+      templateError = '';
+      templateUploadedAt = null;
       scopeDraft = null;
       scopeSaveError = '';
       _remote = null;
@@ -188,7 +194,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     } else { check(); }
   }
 
-  Future<void> _run(Future<void> Function(int epoch) action, {bool vaultOperation = true}) async {
+  Future<void> _run(Future<void> Function(int epoch) action,
+      {bool vaultOperation = true, bool scheduleNext = true}) async {
     if (busy || !unlocked || _showingFailure) return;
     busy = true;
     if (vaultOperation) { error = ''; errorRecord = null; lastResult = ''; }
@@ -241,20 +248,14 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
                     .clamp(60, 3600)
                     .toInt()));
         _recordRateLimit(e);
-        error = e is AgentException
-            ? (e.code == 'sync_error'
-                ? tr(e.message)
-                : AgentBridge.friendlyMessage(e))
-            : e is PlatformException
-                ? (e.message ?? tr('sync.errors.network'))
-                : tr('sync.errors.operation');
+        error = _operationError(e);
         // 首次应用已提交但网络发布失败时，也要展示待发布状态并允许自动重试。
         try {
           await refresh();
         } catch (_) {}
       }
     } finally {
-      if (epoch == _epoch) {
+      if (epoch == _epoch && scheduleNext) {
         _due = DateTime.now().add(Duration(
             seconds: (settings['interval_seconds'] as num?)?.toInt() ?? 300));
       }
@@ -270,6 +271,18 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         _showingFailure = false;
       }
     }
+  }
+
+  String _operationError(Object error) {
+    if (error is AgentException) {
+      return error.code == 'sync_error'
+          ? tr(error.message)
+          : AgentBridge.friendlyMessage(error);
+    }
+    if (error is PlatformException) {
+      return error.message ?? tr('sync.errors.network');
+    }
+    return tr('sync.errors.operation');
   }
 
   void _recordRateLimit(Object error) {
@@ -290,6 +303,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         final saved = await _native('webdavSave', {...values, 'verify': values['verify'] != false});
         if (epoch != _epoch) return;
         if (settings['location'] != saved['location']) {
+          templateError = '';
+          templateUploadedAt = null;
           _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
           _retryAfter = _serverRetryAfter;
         }
@@ -560,8 +575,6 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         final newer = (result['local_newer'] as List? ?? []).map((kind) => tr(syncScopeNames[kind] ?? 'settings.sync.macos')).join('、');
         settingsNotice = [if (failed.isNotEmpty) tr('settings.sync.failed', args: {'files': failed}),
           if (newer.isNotEmpty) tr('sync.scope.localNewer', args: {'files': newer})].join('\n');
-        final app = result['app_settings'];
-        if (app is Map) AppPresentation.instance.apply(Map<String, dynamic>.from(app));
         AgentBridge.notifySettingsChanged();
         if (lastResult.isEmpty && failed.isEmpty) lastResult = tr('sync.scope.settingsDone');
       } catch (_) {
@@ -569,6 +582,25 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
   }
+
+  Future<void> publishTemplate() => _run((epoch) async {
+    templateError = '';
+    progress = 'sync.template.upload';
+    notifyListeners();
+    try {
+      final result = await _native('webdavPublishTemplate');
+      if (epoch != _epoch || !unlocked) return;
+      if (result['published'] != true) {
+        templateError = tr('sync.errors.operation');
+        return;
+      }
+      templateUploadedAt = DateTime.now();
+    } catch (error) {
+      if (epoch != _epoch || !unlocked) return;
+      _recordRateLimit(error);
+      templateError = _operationError(error);
+    }
+  }, vaultOperation: false, scheduleNext: false);
 
   Future<void> pause(bool automatic) => _run((epoch) async {
         final saved =
@@ -590,6 +622,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           remoteBackupPath = '';
           cleanupNotice = '';
           settingsNotice = '';
+          templateError = '';
+          templateUploadedAt = null;
           lastResult = '';
         }
       });
@@ -598,6 +632,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
 class WebDavSyncPage extends StatelessWidget {
   const WebDavSyncPage({super.key});
   WebDavSync get sync => WebDavSync.instance;
+  bool get _uploadingTemplate =>
+      sync.busy && sync.progress == 'sync.template.upload';
 
   static Future<Map<String, dynamic>?> configurationDraft(BuildContext context, {bool bootstrap = false, Map<String, dynamic>? initialSettings}) async {
     final sync = WebDavSync.instance;
@@ -1567,7 +1603,7 @@ class WebDavSyncPage extends StatelessWidget {
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (sync.busy) ...[
+                          if (sync.busy && !_uploadingTemplate) ...[
                             const LinearProgressIndicator(),
                             const SizedBox(height: 8),
                             LText(sync.progress.isEmpty
@@ -1688,6 +1724,40 @@ class WebDavSyncPage extends StatelessWidget {
                                       const LText('sync.actions.disconnect')),
                           ]),
                         ])),
+                if (sync.unlocked && sync.configured) ...[
+                  const SizedBox(height: 20),
+                  AppPanel(
+                    title: tr('sync.template.title'),
+                    subtitle: tr('sync.template.description'),
+                    icon: Icons.upload_outlined,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (_uploadingTemplate) ...[
+                          const LinearProgressIndicator(),
+                          const SizedBox(height: 12),
+                        ],
+                        OutlinedButton.icon(
+                          onPressed: sync.busy ? null : () => sync.interact(() async {
+                            if (await requireTouchId(context, reason: 'sync.template.upload')) {
+                              await sync.publishTemplate();
+                            }
+                          }),
+                          icon: const Icon(Icons.upload_outlined),
+                          label: const LText('sync.template.upload'),
+                        ),
+                        if (sync.templateUploadedAt case final uploaded?) ...[
+                          const SizedBox(height: 8),
+                          LText('sync.template.lastUpload', args: {
+                            'time': MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(uploaded)),
+                          }),
+                        ],
+                        if (sync.templateError.isNotEmpty)
+                          AppNotice(sync.templateError, icon: Icons.error_outline_rounded),
+                      ],
+                    ),
+                  ),
+                ],
                 if (sync.configured) ...[
                   const SizedBox(height: 20),
                   AppPanel(child: ExpansionTile(
@@ -1738,7 +1808,7 @@ class WebDavSyncPage extends StatelessWidget {
                       child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            if (sync.busy) ...[
+                            if (sync.busy && !_uploadingTemplate) ...[
                               const LinearProgressIndicator(),
                               const SizedBox(height: 8),
                               LText(sync.progress.isEmpty

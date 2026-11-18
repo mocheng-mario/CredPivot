@@ -37,3 +37,4 @@ pub use runtime::AgentRuntime;
 pub use ssh_session::{classify_askpass_prompt, AskpassKind, SSH_SESSION_TTL_MS};
 pub use single_writer::SingleWriterLock;
 pub use vault_session::{FakeCredential, VaultSession};
+mod browser_clipboard;

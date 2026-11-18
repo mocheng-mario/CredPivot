@@ -24,6 +24,11 @@ impl Default for SyncPolicy {
 }
 
 impl SyncPolicy {
+    fn disable_app_sync(&mut self) {
+        self.macos = Direction::default();
+        self.android = Direction::default();
+    }
+
     pub fn direction(&self, kind: &str) -> io::Result<Direction> {
         match kind { "vault" => Ok(self.vault), "browser" => Ok(self.browser), "macos" => Ok(self.macos),
             "android" => Ok(self.android), _ => Err(invalid()) }
@@ -46,8 +51,9 @@ fn read() -> io::Result<Policies> {
     match fs::read(path()) {
         Ok(bytes) => {
             if bytes.len() > 256 * 1024 { return Err(invalid()); }
-            let value: Policies = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let mut value: Policies = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             if value.version != 1 || value.connections.len() > 128 { return Err(invalid()); }
+            for policy in value.connections.values_mut() { policy.disable_app_sync(); }
             for (location, policy) in &value.connections { if !valid_location(location) { return Err(invalid()); } policy.validate()?; }
             Ok(value)
         }
@@ -62,8 +68,9 @@ pub fn get(location: &str) -> io::Result<SyncPolicy> {
     let values = read()?;
     Ok(values.connections.get(location).cloned().unwrap_or_default())
 }
-pub fn set(location: &str, policy: SyncPolicy) -> io::Result<()> {
+pub fn set(location: &str, mut policy: SyncPolicy) -> io::Result<()> {
     if !valid_location(location) { return Err(invalid()); }
+    policy.disable_app_sync();
     policy.validate()?;
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut values = read()?;

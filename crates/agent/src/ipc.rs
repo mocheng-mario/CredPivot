@@ -140,6 +140,7 @@ fn native_host_request_forbidden(req: &AgentRequest) -> bool {
         | AgentRequest::CredentialFillPrepare { .. } | AgentRequest::CredentialFillConsume { .. }
         | AgentRequest::PasskeyBegin { .. } | AgentRequest::PasskeyPoll { .. } | AgentRequest::PasskeyCancel { .. }
         | AgentRequest::PasskeySitesReport { .. } | AgentRequest::BrowserSettingsSync { .. }
+        | AgentRequest::BrowserClipboardCopy { .. } | AgentRequest::BrowserClipboardStatus { .. }
         | AgentRequest::BrowserMfaBegin { .. } | AgentRequest::BrowserMfaPoll { .. } | AgentRequest::BrowserMfaCancel { .. }
         | AgentRequest::CancelRequest { .. })
 }
@@ -418,6 +419,8 @@ async fn handle_request_inner(
         | AgentRequest::SensitiveAuthGrant | AgentRequest::ExtensionGateGrant { .. }
         | AgentRequest::AppSettingsGet | AgentRequest::AppSettingsBackup | AgentRequest::AppSettingsSet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. }
+        | AgentRequest::SettingsTemplateGet | AgentRequest::SettingsTemplatePreview { .. }
+        | AgentRequest::AppAutofillLogin { .. }
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
         | AgentRequest::SyncPreviewPage { .. }
@@ -431,7 +434,7 @@ async fn handle_request_inner(
         | AgentRequest::VaultResetRecoveryKey { .. } | AgentRequest::VaultExportJson { .. }
         | AgentRequest::VaultExportBundle { .. } | AgentRequest::VaultInspectBundle { .. } | AgentRequest::VaultImportBundle { .. }
         | AgentRequest::VaultImportJson { .. } | AgentRequest::VaultVerifyRecoveryKey { .. } | AgentRequest::VaultOpenDir { .. }
-        | AgentRequest::UnlockPassword { .. } | AgentRequest::VaultCreate { .. }
+        | AgentRequest::UnlockPassword { .. } | AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }
         | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesGet) && !peer.from_app {
         return AgentResponse::err("forbidden", "authentication control is App-only");
     }
@@ -447,7 +450,9 @@ async fn handle_request_inner(
         | AgentRequest::SshAuthorizationsPending | AgentRequest::PasskeyRequestsPending { .. }
         | AgentRequest::TerminalConnectPending | AgentRequest::TerminalConnectResolve { .. }
         | AgentRequest::BrowserMfaPending { .. } | AgentRequest::BrowserMfaPoll { .. } | AgentRequest::BrowserMfaCancel { .. }
-        | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesReport { .. } | AgentRequest::PasskeySitesGet) {
+        | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesReport { .. } | AgentRequest::PasskeySitesGet
+        | AgentRequest::BrowserClipboardCopy { .. } | AgentRequest::BrowserClipboardStatus { .. }
+        | AgentRequest::BrowserClipboardTake | AgentRequest::BrowserClipboardDone { .. }) {
         let mut v = st.vault.lock().await;
         if v.unlocked {
             let _ = v.try_restore_point_if_due();
@@ -493,6 +498,7 @@ async fn handle_request_inner(
     let bump_gate_activity = peer.from_native_host && req_requires_extension_gate(&req);
     if peer.from_app && (matches!(&req,
         AgentRequest::CredentialGet { .. } | AgentRequest::CredentialUpdate { .. } | AgentRequest::AppCredentialPasswordUpdate { .. } | AgentRequest::AppPasskey { complete: true, .. }
+        | AgentRequest::AppAutofillLogin { expected_revision: Some(_), .. }
         | AgentRequest::CredentialTrash { .. }
         | AgentRequest::TotpReveal { .. } | AgentRequest::RecoveryCodesGet { .. }
         | AgentRequest::RecoveryCodesUpdate { .. }
@@ -506,6 +512,9 @@ async fn handle_request_inner(
         if !v.authorize_sensitive_operation() { return AgentResponse::err("auth_required", "identity verification required"); }
     }
     let resp = match req {
+        request @ (AgentRequest::BrowserClipboardCopy { .. } | AgentRequest::BrowserClipboardStatus { .. }
+            | AgentRequest::BrowserClipboardTake | AgentRequest::BrowserClipboardDone { .. }) =>
+            crate::browser_clipboard::handle(request, peer),
         AgentRequest::PartitionRequest {..} => AgentResponse::err("bad_args","nested partition scope is not supported"),
         request @ (AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
             | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
@@ -516,6 +525,10 @@ async fn handle_request_inner(
             let result=crate::sync::handle(&mut vault,request);
             let locked = !vault.unlocked;
             drop(vault);
+            if result.as_ref().is_ok_and(|payload| payload["template_applied"] == true) {
+                revoke_extension_gate(st);
+                st.pending_ssh_sessions.clear();
+            }
             // 切换后的会话刷新失败会锁定；错误响应也必须清除切换前的浏览器/SSH 授权。
             if applies && (locked || result.as_ref().is_ok_and(|p|p["changed"]==true)) {
                 st.pending_fills.clear(); st.pending_ssh_sessions.clear();
@@ -533,6 +546,38 @@ async fn handle_request_inner(
         }
         AgentRequest::BrowserRequest { .. } => AgentResponse::err("forbidden", "nested browser request"),
         AgentRequest::Ping => AgentResponse::ok(json!({ "pong": true })),
+        AgentRequest::AppAutofillLogin { credential_id, expected_revision } => {
+            if !cfg!(target_os = "android") {
+                return AgentResponse::err("unsupported", "Android autofill only");
+            }
+            let Some(partition) = partition else {
+                return AgentResponse::err("bad_args", "autofill partition required");
+            };
+            let mut vault = st.vault.lock().await;
+            if !vault.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            vault.touch_activity();
+            let Some(db) = vault.db.as_ref() else { return AgentResponse::err("locked", "vault locked"); };
+            let Ok(row) = db.login_summary(&credential_id) else {
+                return AgentResponse::err("account_changed", "填充记录已改变，请重新选择");
+            };
+            if !credpivot_core::partitions::item_partition(db.conn(), &row.item_id).is_ok_and(|id| id == partition) {
+                return AgentResponse::err("account_changed", "填充记录已改变，请重新选择");
+            }
+            if let Some(expected) = expected_revision {
+                if row.current_revision != expected {
+                    return AgentResponse::err("account_changed", "填充记录已改变，请重新选择");
+                }
+                match vault.get_credential(&credential_id) {
+                    Ok(login) if !login.password.is_empty() => {
+                        let _ = credpivot_core::record_credential_use(db.conn(), &credential_id);
+                        AgentResponse::ok(json!({"username":login.username,"password":login.password}))
+                    }
+                    _ => AgentResponse::err("account_changed", "凭据没有可填入的密码"),
+                }
+            } else {
+                AgentResponse::ok(json!({"item":row}))
+            }
+        }
         AgentRequest::AppPasskey { kind, origin, options, package_name, client_data_hash, complete, credential_id, linked_login_id } => {
             #[cfg(target_os = "android")]
             {
@@ -831,6 +876,23 @@ async fn handle_request_inner(
                 Err(_) => AgentResponse::err("settings_read", "设置文件无法读取或内容无效"),
             }
         }
+        AgentRequest::SettingsTemplateGet => {
+            if !st.vault.lock().await.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            match credpivot_core::settings_sync::SettingsTemplate::new() {
+                Ok(template) => AgentResponse::ok(json!({"template":template})),
+                Err(_) => AgentResponse::err("settings_read", "sync.errors.settingsRead"),
+            }
+        }
+        AgentRequest::SettingsTemplatePreview { template } => {
+            if st.vault.lock().await.vault_exists() {
+                return AgentResponse::err("forbidden", "sync.bootstrap.existing");
+            }
+            match template.preview() {
+                Ok((revision, changes)) => AgentResponse::ok(json!({"changes":changes,
+                    "selection":{"template":template,"preview_revision":revision}})),
+                Err(_) => AgentResponse::err("bad_settings", "sync.errors.settingsInvalid"),
+            }
+        }
         AgentRequest::BrowserSettingsSync { document } => {
             let result = match document {
                 Some(document) => credpivot_core::settings_sync::apply_settings_document("browser", document, true).map(Some),
@@ -842,26 +904,19 @@ async fn handle_request_inner(
             }
         }
         AgentRequest::SettingsSyncApply { kind, document } => {
-            let mut v = st.vault.lock().await;
-            if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            if kind != "browser" {
+                return AgentResponse::err("forbidden", "应用设置只能在初始化时从模板恢复");
+            }
+            if !st.vault.lock().await.unlocked { return AgentResponse::err("locked", "vault locked"); }
             let enabled = credpivot_core::read_app_settings().ok().and_then(|settings| settings.webdav)
                 .and_then(|settings| credpivot_core::sync_policy::get(&settings.location).ok())
                 .and_then(|policy| policy.direction(&kind).ok()).is_some_and(|direction| direction.download);
             if !enabled { return AgentResponse::err("sync_error", "sync.policy.disabled"); }
-            let old = credpivot_core::effective_app_settings();
             let document = match credpivot_core::settings_sync::apply_settings_document(&kind, document, false) {
                 Ok(document) => document,
                 Err(_) => return AgentResponse::err("settings_write", "同步设置保存失败，原设置未变更"),
             };
-            let next = credpivot_core::effective_app_settings();
-            let security_changed = old.security_differs(&next);
-            if kind == credpivot_core::settings_sync::app_kind() { v.apply_settings(next.clone()); }
-            let locked = v.idle_expired();
-            if locked { v.lock(); }
-            drop(v);
-            if security_changed || locked { revoke_extension_gate(st); }
-            if locked { st.pending_ssh_sessions.clear(); }
-            AgentResponse::ok(json!({"document": document, "settings": next}))
+            AgentResponse::ok(json!({"document": document}))
         }
         AgentRequest::AppSettingsGet => {
             let warning = if credpivot_core::read_app_settings().is_err() {
@@ -1065,15 +1120,24 @@ async fn handle_request_inner(
                 Err(e) => AgentResponse::err("bad_unlock", e.to_string()),
             }
         }
-        AgentRequest::VaultCreate { password } => {
+        request @ (AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }) => {
+            let (password, template) = match request {
+                AgentRequest::VaultCreate { password } => (password, None),
+                AgentRequest::VaultCreateFromTemplate { password, template } => (password, Some(template)),
+                _ => unreachable!(),
+            };
             if credpivot_core::read_app_settings().is_err() {
                 return AgentResponse::err("bad_settings", "请先在设置页修复配置文件，再创建保险库");
             }
-            match st.vault.lock().await.create_vault(&password) {
-                Ok(recovery_display) => AgentResponse::ok(json!({
-                    "created": true,
-                    "recovery_key": recovery_display,
-                })),
+            let mut vault = st.vault.lock().await;
+            match vault.create_vault(&password) {
+                Ok(recovery_display) => {
+                    let template_failed = template.as_ref().is_some_and(|template| template.apply().is_err());
+                    if template.is_some() && !template_failed {
+                        vault.apply_settings(credpivot_core::effective_app_settings());
+                    }
+                    AgentResponse::ok(json!({"created":true,"recovery_key":recovery_display,"template_failed":template_failed}))
+                }
                 Err(e) => AgentResponse::err("vault_create", e.to_string()),
             }
         }
@@ -1945,12 +2009,12 @@ async fn handle_request_inner(
             Ok(result) => AgentResponse::ok(result),
             Err(e) => AgentResponse::err("vault", e.to_string()),
         },
-        AgentRequest::VaultImportBundle { input_path, target_dir, password, preview_token, restore_settings } => {
+        AgentRequest::VaultImportBundle { input_path, target_dir, password, preview_token, restore_settings, use_recovery } => {
             let mut v = st.vault.lock().await;
             if restore_settings && v.vault_exists() && !v.authorize_sensitive_operation() {
                 return AgentResponse::err("auth_required", "identity verification required");
             }
-            match crate::vault_bundle::import(&input_path, &target_dir, &password, &preview_token, restore_settings) {
+            match crate::vault_bundle::import(&input_path, &target_dir, &password, use_recovery, &preview_token, restore_settings) {
                 Ok(result) => {
                     v.apply_settings(credpivot_core::effective_app_settings());
                     if v.idle_expired() { v.lock(); }

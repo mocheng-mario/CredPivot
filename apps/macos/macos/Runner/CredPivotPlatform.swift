@@ -424,8 +424,9 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     return policy
   }
   private func scopeAllowed(_ config: [String: Any], writing: Bool) throws -> Bool {
-    let policy = try scopePolicy(config), direction = writing ? "upload" : "download"
     let scope = config["_sync_scope"] as? String ?? "vault"
+    if scope == "template" { return true }
+    let policy = try scopePolicy(config), direction = writing ? "upload" : "download"
     if scope == "connection" { return !writing || policy.values.contains { $0[direction] == true } }
     return policy[scope]?[direction] == true
   }
@@ -1358,74 +1359,87 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     return payload
   }
 
-  private func syncSettings(_ config: [String: Any]) async throws -> [String: Any] {
-    var failures: [String] = [], localNewer: [String] = []
-    var appSettings: [String: Any]?
-    // 设置是独立备份；一个文件失败也继续另一份，不影响已经完成的保险库同步。
-    for kind in ["browser", "macos"] {
+  private func putSettings(_ config: [String: Any], path: String, data: Data,
+                           remote: WebDAVTransfer.Reply) async throws {
+    try await directory(config,"settings/")
+    if path.hasPrefix("settings/templates/") { try await directory(config,"settings/templates/") }
+    if remote.response.statusCode == 404,
+       WebDAVProviderPolicy(config) == .nutstore || writeCapabilities?.createOnly == false {
+      // 沿用现有坚果云兼容方式；忽略 If-None-Match 的服务不能直接覆盖首次设置备份。
+      let staged = ".credpivot-probe-" + UUID().uuidString.lowercased()
       do {
-        var scoped = config
-        scoped["_sync_scope"] = kind
-        let config = scoped
-        guard try scopeAllowed(config,writing:false) else { continue }
-        let path = "settings/\(kind).json"
-        let remote = try await request(config,path,limit:4 * 1024 * 1024)
-        guard [200,404].contains(remote.response.statusCode) else { throw WebDAVFailure("sync.errors.settingsRead") }
-        var document = try settingsAgent(["type":"settings_sync_get","kind":kind])["document"] as? [String: Any]
-        var remoteDocument: [String: Any]?
-        if remote.response.statusCode == 200 {
-          guard let value = try JSONSerialization.jsonObject(with:remote.data) as? [String: Any] else { throw WebDAVFailure("sync.errors.settingsInvalid") }
-          remoteDocument = value
-          let applied = try settingsAgent(["type":"settings_sync_apply","kind":kind,"document":value])
-          document = applied["document"] as? [String: Any]
-          if kind == "macos" { appSettings = applied["settings"] as? [String: Any] }
-        }
-        guard let document else { continue }
-        let data = try JSONSerialization.data(withJSONObject:document,options:[.sortedKeys])
-        if let remoteDocument, data == (try JSONSerialization.data(withJSONObject:remoteDocument,options:[.sortedKeys])) { continue }
-        guard try scopeAllowed(config,writing:true) else {
-          if remoteDocument != nil { localNewer.append(kind) }
-          continue
-        }
-        try await directory(config,"settings/")
-        if remote.response.statusCode == 404,
-           WebDAVProviderPolicy(config) == .nutstore || writeCapabilities?.createOnly == false {
-          // 沿用现有坚果云兼容方式；忽略 If-None-Match 的服务不能直接覆盖首次设置备份。
-          let staged = ".credpivot-probe-" + UUID().uuidString.lowercased()
-          do {
-            try await uploadUnique(config,path:staged,data:data,limit:4 * 1024 * 1024,createOnly:false)
-            guard let root = config["root"] as? String, let base = URL(string:root),
-                  let target = URL(string:path,relativeTo:base)?.absoluteURL else { throw WebDAVFailure("sync.errors.configuration") }
-            let moved = try await request(config,staged,method:"MOVE",
-              headers:["Destination":target.absoluteString,"Overwrite":"F"],limit:64 * 1024)
-            guard moved.response.statusCode == 201 else { throw WebDAVFailure("sync.errors.remoteChanged") }
-            let visible = try await request(config,path,limit:4 * 1024 * 1024)
-            guard visible.response.statusCode == 200, visible.data == data else { throw WebDAVFailure("sync.errors.integrity") }
-          } catch {
-            _ = try? await request(config,staged,method:"DELETE",limit:1024)
-            throw error
-          }
-          continue
-        }
-        var condition = ["If-None-Match":"*"]
-        if remote.response.statusCode == 200 { condition = ["If-Match":try etag(remote)] }
-        condition["Content-Type"] = "application/json"
-        let uploaded = try await request(config,path,method:"PUT",data:data,headers:condition,limit:64 * 1024)
-        guard [200,201,204].contains(uploaded.response.statusCode) else { throw WebDAVFailure("sync.errors.settingsWrite") }
+        try await uploadUnique(config,path:staged,data:data,limit:4 * 1024 * 1024,createOnly:false)
+        guard let root = config["root"] as? String, let base = URL(string:root),
+              let target = URL(string:path,relativeTo:base)?.absoluteURL else { throw WebDAVFailure("sync.errors.configuration") }
+        let moved = try await request(config,staged,method:"MOVE",
+          headers:["Destination":target.absoluteString,"Overwrite":"F"],limit:64 * 1024)
+        guard moved.response.statusCode == 201 else { throw WebDAVFailure("sync.errors.remoteChanged") }
         let visible = try await request(config,path,limit:4 * 1024 * 1024)
         guard visible.response.statusCode == 200, visible.data == data else { throw WebDAVFailure("sync.errors.integrity") }
       } catch {
-        // 缺失文件走正常初始化；格式、网络和写入错误只汇总为设置同步提示。
-        failures.append(kind)
+        _ = try? await request(config,staged,method:"DELETE",limit:1024)
+        throw error
       }
+      return
     }
-    var value: [String: Any] = ["failed":failures,"local_newer":localNewer]
-    if let appSettings { value["app_settings"] = appSettings }
-    return value
+    var condition = ["If-None-Match":"*"]
+    if remote.response.statusCode == 200 { condition = ["If-Match":try etag(remote)] }
+    condition["Content-Type"] = "application/json"
+    let uploaded = try await request(config,path,method:"PUT",data:data,headers:condition,limit:64 * 1024)
+    guard [200,201,204].contains(uploaded.response.statusCode) else { throw WebDAVFailure("sync.errors.settingsWrite") }
+    let visible = try await request(config,path,limit:4 * 1024 * 1024)
+    guard visible.response.statusCode == 200, visible.data == data else { throw WebDAVFailure("sync.errors.integrity") }
+  }
+
+  private func syncSettings(_ original: [String: Any]) async -> [String: Any] {
+    var config = original
+    config["_sync_scope"] = "browser"
+    do {
+      guard try scopeAllowed(config,writing:false) else { return ["failed":[]] }
+      let path = "settings/browser.json"
+      let remote = try await request(config,path,limit:4 * 1024 * 1024)
+      guard [200,404].contains(remote.response.statusCode) else { throw WebDAVFailure("sync.errors.settingsRead") }
+      var document = try settingsAgent(["type":"settings_sync_get","kind":"browser"])["document"] as? [String: Any]
+      var remoteDocument: [String: Any]?
+      if remote.response.statusCode == 200 {
+        guard let value = try JSONSerialization.jsonObject(with:remote.data) as? [String: Any] else { throw WebDAVFailure("sync.errors.settingsInvalid") }
+        remoteDocument = value
+        let applied = try settingsAgent(["type":"settings_sync_apply","kind":"browser","document":value])
+        document = applied["document"] as? [String: Any]
+      }
+      guard let document else { return ["failed":[]] }
+      let data = try JSONSerialization.data(withJSONObject:document,options:[.sortedKeys])
+      if let remoteDocument, data == (try JSONSerialization.data(withJSONObject:remoteDocument,options:[.sortedKeys])) { return ["failed":[]] }
+      guard try scopeAllowed(config,writing:true) else { return ["failed":[],"local_newer":remoteDocument == nil ? [] : ["browser"]] }
+      try await putSettings(config,path:path,data:data,remote:remote)
+      return ["failed":[]]
+    } catch {
+      return ["failed":["browser"]]
+    }
+  }
+
+  private func publishTemplate(_ original: [String: Any]) async throws -> [String: Any] {
+    try authorize()
+    var config = original
+    config["_sync_scope"] = "template"
+    if writeCapabilities?.location != config["location"] as? String ||
+        writeCapabilities?.policy != WebDAVProviderPolicy(config) {
+      try await probe(config)
+    }
+    let path = "settings/templates/macos.json"
+    guard let template = try settingsAgent(["type":"settings_template_get"])["template"] else {
+      throw WebDAVFailure("sync.errors.settingsRead")
+    }
+    let data = try JSONSerialization.data(withJSONObject:template,options:[.sortedKeys])
+    guard data.count <= 4 * 1024 * 1024 else { throw WebDAVFailure("sync.errors.responseTooLarge") }
+    let remote = try await request(config,path,limit:4 * 1024 * 1024)
+    guard [200,404].contains(remote.response.statusCode) else { throw WebDAVFailure("sync.errors.settingsRead") }
+    try await putSettings(config,path:path,data:data,remote:remote)
+    return ["published":true]
   }
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    let bootstrap = call.method == "webdavBootstrapRead"
+    let bootstrap = ["webdavBootstrapRead", "webdavBootstrapTemplate"].contains(call.method)
     if bootstrap {
       guard let state = LocalVaultUnlock.request(["type":"status"]), state["vault_exists"] as? Bool == false, state["unlocked"] as? Bool != true else {
         result(FlutterError(code:"sync.bootstrap.existing",message:NativePresentation.tr("sync.bootstrap.existing"),details:nil)); return
@@ -1449,6 +1463,16 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
           var config = next
           config["_sync_policy"] = args["sync_policy"]
           config["_password"] = password; config["_bootstrap_read_only"] = true; config["_transfer_generation"] = generation
+          if call.method == "webdavBootstrapTemplate" {
+            config["_sync_scope"] = "template"
+            let reply = try await request(config,"settings/templates/macos.json",limit:4 * 1024 * 1024)
+            if reply.response.statusCode == 404 { result([String: Any]()); return }
+            guard reply.response.statusCode == 200,
+                  let template = try JSONSerialization.jsonObject(with:reply.data) as? [String: Any] else {
+              throw WebDAVFailure("sync.errors.settingsInvalid")
+            }
+            result(["template":template]); return
+          }
           var value = try await read(config,knownETag:args["etag"] as? String)
           value["configuration"] = next; result(value); return
         }
@@ -1532,7 +1556,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         case "webdavRead": result(try await read(config,knownETag:args["etag"] as? String))
         case "webdavPublish": result(try await publish(config,args:args))
         case "webdavCleanup": result(try await cleanup(config,args:args))
-        case "webdavSyncSettings": result(try await syncSettings(config))
+        case "webdavSyncSettings": result(await syncSettings(config))
+        case "webdavPublishTemplate": result(try await publishTemplate(config))
         default: result(FlutterMethodNotImplemented)
         }
       } catch let error as WebDAVFailure {
@@ -2057,15 +2082,8 @@ final class CredPivotPlatform: NSObject {
         return
       }
       result(nil)
-    case "webdavBootstrapRead", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup", "webdavSyncSettings":
-      Task { @MainActor in CredPivotWebDAV.shared.handle(call) { value in
-        if call.method == "webdavSyncSettings", let payload = value as? [String: Any],
-           let settings = payload["app_settings"] as? [String: Any] {
-          NativePresentation.reload()
-          self.shortcutController?.apply(settings)
-        }
-        result(value)
-      } }
+    case "webdavBootstrapRead", "webdavBootstrapTemplate", "webdavPublishTemplate", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup", "webdavSyncSettings":
+      Task { @MainActor in CredPivotWebDAV.shared.handle(call, result:result) }
     case "captureAppIntegrations":
       do {
         try CredPivotGitSsh.captureForReset()
@@ -2176,9 +2194,18 @@ final class CredPivotPlatform: NSObject {
          let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
          response.contains("\"type\":\"ok\"") {
         switch request["type"] as? String {
-        case "vault_create", "vault_security_rebuild":
+        case "vault_create", "vault_create_from_template", "vault_security_rebuild":
           Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.errors.localControlChanged") }
           LocalVaultUnlock.enroll()
+          if request["type"] as? String == "vault_create_from_template" {
+            NativePresentation.reload()
+            shortcutController?.apply(AppPreferences.settings())
+          }
+        case "sync_bootstrap_finish":
+          if request["template"] is [String: Any] {
+            NativePresentation.reload()
+            shortcutController?.apply(AppPreferences.settings())
+          }
         case "vault_change_password", "vault_reset_recovery_key":
           Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.errors.localChanged") }
           LocalVaultUnlock.enroll()
@@ -2535,6 +2562,7 @@ enum ExtensionGateCoordinator {
     }
     _ = notify_register_dispatch("com.credpivot.browser-verification", &notificationToken, .main) { _ in
       consumePendingIfNeeded()
+      consumeBrowserClipboard()
     }
     let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
       consumePendingIfNeeded()
@@ -2542,6 +2570,14 @@ enum ExtensionGateCoordinator {
     RunLoop.main.add(timer, forMode: .common)
     RunLoop.main.add(timer, forMode: .modalPanel)
     consumePendingIfNeeded()
+  }
+
+  private static func consumeBrowserClipboard() {
+    guard let request = LocalVaultUnlock.request(["type":"browser_clipboard_take"]),
+          let id = request["id"] as? String, let secret = request["secret"] as? String else { return }
+    let seconds = (AppPreferences.settings()["clipboard_clear_seconds"] as? NSNumber)?.doubleValue ?? 5
+    let copied = ConcealedPasteboard.copyConcealed(secret, clearAfterSeconds: seconds)
+    _ = LocalVaultUnlock.request(["type":"browser_clipboard_done","id":id,"copied":copied])
   }
 
   private static var pendingPath: URL {
@@ -3650,23 +3686,37 @@ enum AppRelauncher {
 
 enum ConcealedPasteboard {
   private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+  private static let copyMarker = NSPasteboard.PasteboardType("com.credpivot.clipboard-copy")
   private static var clearWorkItem: DispatchWorkItem?
+  private static var ownership: (change: Int, marker: String)?
 
-  static func copyConcealed(_ secret: String, clearAfterSeconds: TimeInterval) {
+  @discardableResult
+  static func copyConcealed(_ secret: String, clearAfterSeconds: TimeInterval) -> Bool {
     let pb = NSPasteboard.general
-    let baseline = pb.changeCount
+    let item = NSPasteboardItem()
+    let marker = UUID().uuidString
+    guard item.setString(secret, forType: .string), item.setString("", forType: concealed),
+          item.setString(marker, forType: copyMarker) else { return false }
     pb.clearContents()
-    pb.setString(secret, forType: .string)
-    pb.setString("", forType: concealed)
+    guard pb.writeObjects([item]) else { return false }
+    // 只清除本次取得的所有权。相同文本也可能是用户后来从别处复制的。
+    ownership = (pb.changeCount, marker)
     clearWorkItem?.cancel()
     let work = DispatchWorkItem {
-      let current = NSPasteboard.general
-      if current.changeCount == baseline + 1 || current.string(forType: .string) == secret {
-        current.clearContents()
-      }
+      if ownership?.marker == marker { clearIfOwned() }
     }
     clearWorkItem = work
     DispatchQueue.main.asyncAfter(deadline: .now() + clearAfterSeconds, execute: work)
+    return true
+  }
+
+  static func clearIfOwned() {
+    guard let copy = ownership else { return }
+    ownership = nil
+    let board = NSPasteboard.general
+    if board.changeCount == copy.change, board.string(forType: copyMarker) == copy.marker {
+      board.clearContents()
+    }
   }
 }
 

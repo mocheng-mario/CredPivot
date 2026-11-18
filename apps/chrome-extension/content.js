@@ -101,9 +101,10 @@
       !otpHint(hint(input)) && Boolean(input.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING)).at(-1);
     return {user, pass};
   }
-  function setValue(el, value) {
+  function setValue(el, value, canSet) {
     if (!usable(el) || typeof value !== 'string' || !value) return false;
     el.focus();
+    if (canSet && !canSet()) return false;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
     el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
     el.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
@@ -298,7 +299,7 @@
       clearInlineError();
       token = response.token;
       panel = document.createElement('iframe');
-      panel.title = 'CredPivot 填充'; panel.referrerPolicy = 'no-referrer'; panel.allow = 'clipboard-write';
+      panel.title = 'CredPivot 填充'; panel.referrerPolicy = 'no-referrer';
       // 账号候选属于扩展源，网页不能读取面板 DOM；地址中只有短期、绑定文档的操作标识。
       panel.src = `${chrome.runtime.getURL('inline.html')}#${token}`;
       shadow.append(panel);
@@ -325,6 +326,7 @@
       inline_status:{hidden, error:inlineFailure, target_kind:valid(target) ? target.kind : null},
       panelToken:panel?.isConnected ? token : null,
       targetId:valid(target) ? target.id : null, targetKind:valid(target) ? target.kind : null,
+      targetFocused:Boolean(valid(target) && target.el.getRootNode().activeElement === target.el),
       newPassword:valid(target) && target.el.autocomplete === 'new-password',
       targetValid:message.target_id ? Boolean(valid(target)) : true};
   }
@@ -477,9 +479,9 @@
     delivering = true;
     try {
     if (msg.mode === 'generated_password') {
-      const pass = valid(target) && target.el.type === 'password' && target.kind === 'password'
-        ? target.el : loginFields(true, target).pass;
-      const ok = pass?.type === 'password' && (pass.maxLength <= 0 || pass.maxLength >= msg.password?.length) && setValue(pass, msg.password);
+      const canSet = () => valid(target) && target.kind === 'password' && target.el.type === 'password' &&
+        (target.el.maxLength < 0 || target.el.maxLength >= msg.password?.length);
+      const ok = canSet() && setValue(target.el, msg.password, canSet);
       respond({filled:Boolean(ok),password_filled:Boolean(ok),reason:ok ? undefined : 'no_password_field'}); return;
     }
     if (msg.mode === 'otp') { const ok = fillOtp(msg.totp_code,target); respond({filled:ok,otp_filled:ok,reason:ok ? undefined : 'no_otp_field'}); return; }

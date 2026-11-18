@@ -1,19 +1,11 @@
-import {mountPasswordGenerator} from "./password_generator.js";
-
 const $ = (id) => document.getElementById(id);
 const token = location.hash.slice(1);
 const documentId = crypto.randomUUID();
 let tabId, metadata = null, busy = false, invalid = false;
-const generator = mountPasswordGenerator($('passwordGenerator'), async (password) => {
-  if (busy || invalid) throw new Error('请等待当前操作完成，或重新打开输入框面板');
-  setBusy(true);
-  try { render(await request('inline_generate_fill', {password})); }
-  finally { setBusy(false); }
-});
 function status(message, kind = '') { $('status').textContent = message; $('status').className = kind; }
 function setBusy(value) {
   busy = value;
-  for (const button of document.querySelectorAll('button:not(#close)')) button.disabled = value || invalid || (button.dataset.requiresPassword === 'true' && !document.querySelector('.generated-password')?.value);
+  for (const button of document.querySelectorAll('button:not(#close)')) button.disabled = value || invalid;
   $('account').disabled = value || invalid;
   $('search').disabled = value || invalid;
 }
@@ -103,6 +95,10 @@ async function perform(type, values = {}) {
 }
 $('search').addEventListener('input',renderList);
 $('account').addEventListener('change',(event) => { if (event.isTrusted) void perform('inline_account',{credential_id:$('account').value}); });
+$('openGenerator').addEventListener('click',(event) => {
+  if (!event.isTrusted || busy || invalid) return;
+  void request('inline_open_generator').catch((error) => status(error.message,'error'));
+});
 $('more').addEventListener('click',(event) => { if (event.isTrusted) void perform('inline_more'); });
 $('connect').addEventListener('click',(event) => { if (event.isTrusted) void perform('inline_connect'); });
 $('retry').addEventListener('click',(event) => { if (event.isTrusted) void perform('inline_load'); });
@@ -133,8 +129,9 @@ window.addEventListener('pagehide',() => { clearInterval(heartbeat); });
     started = true;
     const info = await request('inline_ping');
     $('site').textContent = info.origin;
+    $('openGenerator').hidden = info.target_kind !== 'password';
     if (info.new_password) {
-      generator.open = true; $('connect').hidden = true;
+      $('connect').hidden = true;
       status('生成并填入新密码后，请在网页确认，再保存账号。');
       return;
     }

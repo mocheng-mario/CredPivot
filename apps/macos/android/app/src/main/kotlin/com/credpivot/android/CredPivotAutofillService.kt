@@ -32,6 +32,7 @@ internal data class AutofillForm(
     val otpFields: List<FillField> = listOfNotNull(otp),
     val otpFocused: Boolean = false,
     val port: Int? = null,
+    val secureWebsite: Boolean = false,
 ) {
     val origin: String? get() = domain?.let { "$scheme://$it" + (port?.let { value -> ":$value" } ?: "") }
     val ids: Array<AutofillId> get() = (listOfNotNull(username?.id, password?.id) + otpFields.map { it.id }).distinct().toTypedArray()
@@ -55,8 +56,10 @@ internal data class AutofillForm(
             fun visit(node: AssistStructure.ViewNode, depth: Int, domain: String? = null, scheme: String? = null, form: AssistStructure.ViewNode? = null) {
                 if (depth > 50 || nodes.size >= 5000) return
                 val host = node.webDomain?.lowercase()?.trimEnd('.') ?: domain
-                val protocol = node.webScheme ?: scheme
-                val owner = if (node.htmlInfo?.tag.equals("form", true)) node else form
+                // 子文档声明不同域名时，父文档的 HTTPS 和表单归属不再适用。
+                val protocol = node.webScheme?.lowercase() ?: scheme.takeIf { host == domain }
+                val owner = if (node.htmlInfo?.tag.equals("form", true)) node
+                    else form.takeIf { host == domain && protocol == scheme }
                 hosts[node] = host; schemes[node] = protocol; forms[node] = owner
                 nodes.add(node)
                 for (i in 0 until node.childCount.coerceAtMost(5000)) visit(node.getChildAt(i), depth + 1, host, protocol, owner)
@@ -65,9 +68,12 @@ internal data class AutofillForm(
             val focused = nodes.firstOrNull { it.isFocused }
             // 多个 WebView 声明不同域名时不猜测；不让隐藏 WebView 决定填充目标。
             val domains = nodes.mapNotNull { hosts[it]?.lowercase()?.trimEnd('.') }.distinct()
-            val rawDomain = focused?.let { hosts[it] } ?: domains.singleOrNull()
+            val rawDomain = if (focused != null) hosts[focused] else domains.singleOrNull()
             if (domains.size > 1 && rawDomain == null) return null
-            val scheme = focused?.let { schemes[it] }?.lowercase() ?: "https"
+            val declaredScheme = if (focused != null) schemes[focused]
+                else nodes.filter { hosts[it] == rawDomain && it.autofillType == android.view.View.AUTOFILL_TYPE_TEXT }
+                    .map { schemes[it] }.distinct().singleOrNull()
+            val scheme = declaredScheme ?: "https"
             if (scheme !in listOf("https", "http")) return null
             var port: Int? = null
             val domain = rawDomain?.let {
@@ -87,7 +93,10 @@ internal data class AutofillForm(
             val otpCandidates = mutableListOf<FillField>()
             val singleDigits = mutableListOf<FillField>()
             val focusedForm = focused?.let { forms[it] }
-            val candidates = nodes.filter { hosts[it] == rawDomain && (focusedForm == null || forms[it] === focusedForm) }
+            val candidates = nodes.filter {
+                hosts[it] == rawDomain && (schemes[it] == scheme || (declaredScheme == null && schemes[it] == null)) &&
+                    (focusedForm == null || forms[it] === focusedForm)
+            }
             for (node in candidates) {
                 val id = node.autofillId ?: continue
                 if (node.visibility != android.view.View.VISIBLE || node.autofillType != android.view.View.AUTOFILL_TYPE_TEXT) continue
@@ -125,7 +134,7 @@ internal data class AutofillForm(
                     ?.let { username = FillField(it.autofillId!!, it.autofillValue?.takeIf { v -> v.isText }?.textValue?.toString().orEmpty()) }
             }
             if (username == null && password == null && newPassword == null && otp == null) return null
-            return AutofillForm(packageName, domain, scheme, username, password, newPassword, otp, splitOtp, splitOtp.any { it.id == focused?.autofillId }, port)
+            return AutofillForm(packageName, domain, scheme, username, password, newPassword, otp, splitOtp, splitOtp.any { it.id == focused?.autofillId }, port, domain != null && declaredScheme == "https")
         }
     }
 }

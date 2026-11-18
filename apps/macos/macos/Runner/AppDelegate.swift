@@ -83,4 +83,9 @@ class AppDelegate: FlutterAppDelegate {
     _ = CredPivotRustFFI.stop()
     NSApp.terminate(nil)
   }
+
+  override func applicationWillTerminate(_ notification: Notification) {
+    ConcealedPasteboard.clearIfOwned()
+    super.applicationWillTerminate(notification)
+  }
 }

@@ -20,6 +20,7 @@ class _VaultBundleDialogState extends State<_VaultBundleDialog> {
   Map<String, dynamic>? preview;
   String input = '', result = '', error = '', warning = '';
   bool busy = false, restoreSettings = false, canRestore = false, currentVaultExists = false;
+  bool useRecovery = false;
   bool get importing => widget.importing;
 
   @override
@@ -62,17 +63,18 @@ class _VaultBundleDialogState extends State<_VaultBundleDialog> {
         // 先读取并展示预览，再由用户选择恢复位置。
         final target = await AgentBridge.pickDirectory();
         if (target == null || !mounted) return;
-        if (restoreSettings && currentVaultExists &&
+        if (restoreSettings && preview!['settings_present'] == true && currentVaultExists &&
             !await requireTouchId(context, reason: tr('bundle.restoreSettings'), confirmed: true)) return;
         if (!mounted) return;
         final value = AgentBridge.payloadOf(await AgentBridge.request({
           'type': 'vault_import_bundle', 'input_path': input, 'target_dir': target,
-          'password': password.text, 'preview_token': preview!['preview_token'], 'restore_settings': restoreSettings,
+          'password': password.text, 'preview_token': preview!['preview_token'],
+          'restore_settings': restoreSettings && preview!['settings_present'] == true, 'use_recovery': useRecovery,
         }));
         if (!mounted) return;
         // 保险库交付成功后，即使刷新界面失败，也保留恢复目录并明确报告。
         setState(() { result = target; warning = value['settings_warning']?.toString() ?? ''; password.clear(); });
-        if (restoreSettings) {
+          if (value['settings_restored'] == true) {
           AgentBridge.notifySettingsChanged();
           try { await AppPresentation.instance.load(); }
           catch (_) { if (mounted) setState(() => warning = tr('bundle.settingsRefreshFailed')); }
@@ -118,16 +120,20 @@ class _VaultBundleDialogState extends State<_VaultBundleDialog> {
             if (input.isNotEmpty) SelectableText(input),
             if (preview != null) ...[
               const SizedBox(height: 12),
-              LText('bundle.preview', args: {'vault': preview!['vault_id'], 'count': preview!['item_count']}),
-              Text((preview!['partitions'] as List).map((p) => p['name'].toString()).join(' · ')),
-              if (preview!['browser_settings_present'] != true) const AppNotice('bundle.noBrowserSettings'),
-              CheckboxListTile(contentPadding: EdgeInsets.zero, value: restoreSettings,
-                onChanged: busy || !canRestore ? null : (v) => setState(() => restoreSettings = v == true),
-                title: const LText('bundle.restoreSettings'), subtitle: const LText('bundle.settingsHelp')),
-              if (!canRestore) const AppNotice('bundle.unlockSettings'),
+              LText('bundle.preview', args: {'vault': preview!['vault_id']}),
+              if (preview!['settings_present'] == true) ...[
+                CheckboxListTile(contentPadding: EdgeInsets.zero, value: restoreSettings,
+                  onChanged: busy || !canRestore ? null : (v) => setState(() => restoreSettings = v == true),
+                  title: const LText('bundle.restoreSettings'), subtitle: const LText('bundle.settingsHelp')),
+                if (!canRestore) const AppNotice('bundle.unlockSettings'),
+              ] else AppNotice(preview!['legacy'] == true ? 'bundle.legacy' : 'bundle.settingsDamaged'),
+              CheckboxListTile(contentPadding: EdgeInsets.zero, value: useRecovery,
+                onChanged: busy ? null : (v) => setState(() { useRecovery = v == true; password.clear(); }),
+                title: const LText('bundle.useRecovery')),
             ],
           ],
-          if (!importing || preview != null) AppFieldRow(label: tr(importing ? 'bundle.sourcePassword' : 'vault.vaultOverview.text.item19'),
+          if (!importing || preview != null) AppFieldRow(label: tr(importing
+            ? (useRecovery ? 'bundle.useRecovery' : 'bundle.sourcePassword') : 'vault.vaultOverview.text.item19'),
             child: TextField(controller: password, enabled: !busy, obscureText: true,
               autocorrect: false, enableSuggestions: false, onChanged: (_) => setState(() {}))),
         ] else ...[

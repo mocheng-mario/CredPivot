@@ -57,6 +57,30 @@ pub enum RecoveryUnlock {
     RecoverySecret([u8; 32]),
 }
 
+/// 配置和 OVB 独立保存，使用专用派生密钥绑定到本次输出的确切 OVB。
+pub fn seal_ovb_settings(vmk: &[u8; 32], ovb: &[u8], settings: &[u8]) -> Result<Vec<u8>> {
+    use crate::crypto::{aes_gcm_encrypt, hkdf_sha256, random_bytes, NONCE_LEN};
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(ovb);
+    let key = Zeroizing::new(hkdf_sha256(&digest, vmk, b"credpivot/bundle-settings/v2")?);
+    let nonce: [u8; NONCE_LEN] = random_bytes(NONCE_LEN).try_into().unwrap();
+    let mut sealed = nonce.to_vec();
+    sealed.extend_from_slice(&aes_gcm_encrypt(&key, &nonce, &digest, settings)?);
+    Ok(sealed)
+}
+
+pub fn open_ovb_settings(ovb: &[u8], unlock: &RecoveryUnlock, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    use crate::crypto::{aes_gcm_decrypt, hkdf_sha256, NONCE_LEN};
+    use sha2::{Digest, Sha256};
+    if sealed.len() < NONCE_LEN + 16 { return Err(CoreError::format("bundle settings truncated")); }
+    let header = crate::parse_ovb_header(ovb)?;
+    let vmk = unlock_vmk_from_ovb_slots(&header.slots, &header.vault_id, unlock)?;
+    let digest = Sha256::digest(ovb);
+    let key = Zeroizing::new(hkdf_sha256(&digest, &*vmk, b"credpivot/bundle-settings/v2")?);
+    let (nonce, data) = sealed.split_at(NONCE_LEN);
+    Ok(Zeroizing::new(aes_gcm_decrypt(&key, nonce.try_into().unwrap(), &digest, data)?))
+}
+
 fn unlock_vmk_from_ovb_slots(
     slots: &[KeySlot],
     vault_id: &Uuid,

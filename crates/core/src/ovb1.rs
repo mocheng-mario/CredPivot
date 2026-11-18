@@ -69,6 +69,15 @@ pub fn build_ovb_file(
 }
 
 pub fn parse_ovb_file(data: &[u8]) -> Result<(OvbHeader, Vec<u8>)> {
+    let (header, ciphertext) = parse_ovb_parts(data)?;
+    Ok((header, ciphertext.to_vec()))
+}
+
+pub fn parse_ovb_header(data: &[u8]) -> Result<OvbHeader> {
+    parse_ovb_parts(data).map(|(header, _)| header)
+}
+
+fn parse_ovb_parts(data: &[u8]) -> Result<(OvbHeader, &[u8])> {
     if data.len() as u64 > MAX_OVB_FILE_BYTES {
         return Err(CoreError::limit("ovb file"));
     }
@@ -101,7 +110,7 @@ pub fn parse_ovb_file(data: &[u8]) -> Result<(OvbHeader, Vec<u8>)> {
     if ct_len < 16 || data.len() != ct_start + ct_len as usize {
         return Err(CoreError::format("ciphertext length mismatch"));
     }
-    let ciphertext = data[ct_start..ct_start + ct_len as usize].to_vec();
+    let ciphertext = &data[ct_start..];
     Ok((
         OvbHeader {
             vault_id,

@@ -9,19 +9,22 @@ import 'webdav_sync.dart';
 
 enum WebDavBootstrapOutcome { opened, createNew }
 
-Future<WebDavBootstrapOutcome?> openWebDavBootstrap(BuildContext context) async {
+Future<WebDavBootstrapOutcome?> openWebDavBootstrap(BuildContext context, {
+  required ValueChanged<Map<String, dynamic>?> onCreateTemplate,
+}) async {
   final values = await WebDavSyncPage.configurationDraft(context, bootstrap: true);
   if (values == null) return null;
   try {
     if (!context.mounted) return null;
     return await showDialog<WebDavBootstrapOutcome>(context: context, barrierDismissible: false,
-      builder: (_) => _BootstrapDialog(draft: values));
+      builder: (_) => _BootstrapDialog(draft: values, onCreateTemplate: onCreateTemplate));
   } finally { values['password'] = ''; }
 }
 
 class _BootstrapDialog extends StatefulWidget {
-  const _BootstrapDialog({required this.draft});
+  const _BootstrapDialog({required this.draft, required this.onCreateTemplate});
   final Map<String, dynamic> draft;
+  final ValueChanged<Map<String, dynamic>?> onCreateTemplate;
   @override
   State<_BootstrapDialog> createState() => _BootstrapDialogState();
 }
@@ -32,6 +35,10 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
   Map<String, dynamic> remote = {}, preview = {};
   String error = '', warning = '', progress = '';
   bool busy = false, opening = false, opened = false, connected = false, cancelling = false;
+  Map<String, dynamic>? template;
+  Map<String, dynamic> templateChanges = {};
+  bool useTemplate = false;
+  String templateWarning = '';
   int generation = 0;
   String? restoredPath;
   Map<String, dynamic> get draft => widget.draft;
@@ -58,13 +65,101 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
   Future<void> load() async {
     if (busy || opened) return;
     final epoch = ++generation;
-    setState(() { busy = true; error = ''; preview = {}; remote = {}; progress = 'sync.bootstrap.reading'; });
+    setState(() {
+      busy = true; error = ''; preview = {}; remote = {}; progress = 'sync.bootstrap.reading';
+      template = null; templateChanges = {}; useTemplate = false; templateWarning = '';
+    });
     try {
       await agent({'type': 'sync_bootstrap_cancel'});
       final value = await native('webdavBootstrapRead', draft);
-      if (mounted && epoch == generation) setState(() => remote = value);
+      if (mounted && epoch == generation) {
+        setState(() => remote = value);
+        await loadTemplate(epoch);
+      }
     } catch (problem) { if (mounted && epoch == generation) setState(() => error = message(problem)); }
     finally { if (mounted && epoch == generation) setState(() { busy = false; progress = ''; }); }
+  }
+
+  Future<void> loadTemplate(int epoch) async {
+    try {
+      final result = await native('webdavBootstrapTemplate', draft);
+      final document = result['template'];
+      final checked = document is Map
+          ? await agent({'type': 'settings_template_preview', 'template': document})
+          : <String, dynamic>{};
+      if (!mounted || epoch != generation) return;
+      setState(() {
+        template = checked['selection'] is Map ? Map<String, dynamic>.from(checked['selection'] as Map) : null;
+        templateChanges = Map<String, dynamic>.from(checked['changes'] as Map? ?? {});
+        useTemplate = false;
+        templateWarning = '';
+      });
+    } catch (_) {
+      if (mounted && epoch == generation) setState(() => templateWarning = 'sync.template.readFailed');
+    }
+  }
+
+  Future<void> retryTemplate() async {
+    if (busy) return;
+    final epoch = generation;
+    setState(() => busy = true);
+    try { await loadTemplate(epoch); }
+    finally { if (mounted && epoch == generation) setState(() => busy = false); }
+  }
+
+  Widget templateChange(MapEntry<String, dynamic> change) {
+    const labels = {
+      'auto_unlock_on_wake': 'settings.security.autoUnlockOnWake',
+      'simplify_single_confirmation': 'sync.template.simplify',
+      'vault_idle_seconds': 'settings.build.text.item6',
+      'sensitive_auth_seconds': 'settings.build.text.item8',
+      'browser_idle_seconds': 'settings.build.text.item10',
+      'clipboard_clear_seconds': 'settings.build.text.item12',
+      'master_password_days': 'settings.build.text.item14',
+      'master_password_idle_hours': 'settings.build.text.item16',
+      'ssh_sign_policy': 'settings.build.text.item18',
+      'git_ssh_auth_seconds': 'ssh.git.authorization.reuseSetting',
+      'git_ssh_trusted_repositories': 'ssh.git.trust.setting',
+      'password_history_limit': 'settings.build.text.item23',
+      'password_reminder_days': 'settings.build.text.item25',
+      'restore_interval_hours': 'settings.build.text.item28',
+      'restore_keep_count': 'settings.build.text.item30',
+      'theme': 'settings.theme.label',
+      'accent_color': 'theme.colors.title',
+      'language': 'settings.language.label',
+      'log_level': 'settings.build.text.item32',
+      'log_max_mb': 'settings.build.text.item34',
+      'log_backup_count': 'settings.build.text.item36',
+    };
+    const units = {
+      'vault_idle_seconds': 'common.units.seconds',
+      'sensitive_auth_seconds': 'common.units.seconds',
+      'browser_idle_seconds': 'common.units.seconds',
+      'clipboard_clear_seconds': 'common.units.seconds',
+      'master_password_days': 'common.units.days',
+      'master_password_idle_hours': 'common.units.hours',
+      'git_ssh_auth_seconds': 'common.units.seconds',
+      'password_history_limit': 'common.units.items',
+      'password_reminder_days': 'common.units.days',
+      'restore_interval_hours': 'common.units.hours',
+      'restore_keep_count': 'common.units.copies',
+    };
+    final value = change.value;
+    String text;
+    if (value is bool) {
+      text = tr(value ? 'sync.template.on' : 'sync.template.off');
+    } else if (change.key == 'ssh_sign_policy') {
+      const choices = {'session': 'settings.build.text.item19', 'confirm': 'settings.build.text.item20', 'biometric': 'settings.build.text.item21'};
+      text = choices.containsKey(value) ? tr(choices[value]!) : value.toString();
+    } else if (value is List) {
+      text = value.isEmpty ? '—' : value.join('\n');
+    } else {
+      final unit = units[change.key];
+      text = unit == null ? value.toString() : '$value ${tr(unit)}';
+    }
+    return ListTile(dense: true,
+      title: Text(labels.containsKey(change.key) ? tr(labels[change.key]!) : change.key),
+      subtitle: SelectableText(text));
   }
 
   Future<void> decrypt() async {
@@ -119,8 +214,20 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
         // 验证成功的主密码授权覆盖本次初始化；传输认证始终使用独立的 WebDAV 密码。
         await native('webdavSave', {...draft, 'verify': true});
         if (!mounted || epoch != generation) return;
-        await agent({'type': 'sync_bootstrap_finish', 'head': remote['head'], 'location': remote['location']});
+        final finished = await agent({'type': 'sync_bootstrap_finish', 'head': remote['head'], 'location': remote['location'],
+          if (useTemplate && template != null) 'template': template});
         connected = true;
+        if (finished['template_failed'] == true) {
+          warning = [warning, tr('sync.template.applyFailed')].where((v) => v.isNotEmpty).join('\n');
+        } else if (useTemplate && template != null) {
+          try {
+            final local = await agent({'type': 'app_settings_get'});
+            if (local['settings'] case final Map settings) AppPresentation.instance.apply(Map<String, dynamic>.from(settings));
+          } catch (_) {
+            warning = [warning, tr('bundle.settingsRefreshFailed')].where((v) => v.isNotEmpty).join('\n');
+          }
+          AgentBridge.notifySettingsChanged();
+        }
       } catch (problem) {
         warning = [warning, tr('sync.bootstrap.offlineReason', args: {'reason': message(problem)})].where((v) => v.isNotEmpty).join('\n');
       }
@@ -174,8 +281,6 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
             const SizedBox(height: 12), SelectableText(restoredPath ?? ''),
           ] else if (remote['empty'] == true) ...[
             const LText('sync.bootstrap.empty'),
-            const SizedBox(height: 12), OutlinedButton(onPressed: busy || cancelling ? null : () => Navigator.pop(context, WebDavBootstrapOutcome.createNew),
-              child: const LText('setup.create')),
           ] else if (preview.isNotEmpty) ...[
             const LText('sync.bootstrap.previewHelp'),
             const SizedBox(height: 12), LText('sync.bootstrap.identity', args: {'id': preview['vault_id'] ?? ''}),
@@ -191,6 +296,20 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
               autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
               decoration: InputDecoration(labelText: tr('sync.initial.remotePassword')), onSubmitted: (_) => decrypt()),
           ],
+          if (!opened && templateWarning.isNotEmpty) ...[
+            AppNotice(templateWarning),
+            TextButton(onPressed: busy ? null : retryTemplate, child: const LText('sync.template.retry')),
+          ],
+          if (!opened && (preview.isNotEmpty || remote['empty'] == true) && template != null) ...[
+            CheckboxListTile(
+              value: useTemplate,
+              onChanged: busy ? null : (value) => setState(() => useTemplate = value == true),
+              title: const LText('sync.template.adopt'),
+              subtitle: const LText('sync.template.review'),
+            ),
+            if (templateChanges.isEmpty) const LText('sync.template.noChanges'),
+            for (final change in templateChanges.entries) templateChange(change),
+          ],
         ]))),
       actions: [
         if (!opened) TextButton(onPressed: opening || cancelling ? null : cancel, child: const LText('common.cancel')),
@@ -201,6 +320,11 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
           TextButton(onPressed: busy || cancelling ? null : load, child: const LText('sync.bootstrap.reload')),
           FilledButton(onPressed: busy || cancelling ? null : open, child: const LText('sync.bootstrap.open')),
         ],
+        if (!opened && remote['empty'] == true)
+          FilledButton(onPressed: busy || cancelling ? null : () {
+            widget.onCreateTemplate(useTemplate ? template : null);
+            Navigator.pop(context, WebDavBootstrapOutcome.createNew);
+          }, child: const LText('setup.create')),
         if (opened) FilledButton(onPressed: busy ? null : () => Navigator.pop(context, WebDavBootstrapOutcome.opened), child: const LText('common.close')),
       ],
     ));

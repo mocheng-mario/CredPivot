@@ -1,4 +1,4 @@
-import {readBrowserSettings, settingsError} from "./browser_settings.js";
+import {readBrowserSettings, settingsError, isUnsupportedRegex} from "./browser_settings.js";
 
 const $ = (id) => document.getElementById(id);
 const lists = {
@@ -46,14 +46,30 @@ function ruleRow(rule = {}) {
   uri.type = "text";
   uri.value = rule.uri || "";
   const placeholder = {exact_origin: "https://example.com", wildcard: "https://*.example.com", regex: String.raw`https://(login|sso)\.example\.com`};
-  const refreshPlaceholder = () => { uri.placeholder = placeholder[mode.value] || placeholder.exact_origin; };
-  mode.addEventListener("change", refreshPlaceholder);
-  refreshPlaceholder();
+  const warning = document.createElement("small");
+  warning.className = "rule-error";
+  warning.id = `rule-error-${crypto.randomUUID()}`;
+  warning.textContent = "此正则不受支持，请修改或删除。";
+  const refreshRule = () => {
+    uri.placeholder = placeholder[mode.value] || placeholder.exact_origin;
+    const pattern = uri.value.trim();
+    warning.hidden = !pattern || !isUnsupportedRegex({match_mode: mode.value, uri: pattern});
+    if (warning.hidden) {
+      uri.removeAttribute("aria-invalid");
+      uri.removeAttribute("aria-describedby");
+    } else {
+      uri.setAttribute("aria-invalid", "true");
+      uri.setAttribute("aria-describedby", warning.id);
+    }
+  };
+  mode.addEventListener("change", refreshRule);
+  uri.addEventListener("input", refreshRule);
+  refreshRule();
   const remove = document.createElement("button");
   remove.type = "button";
   remove.textContent = "删除";
   remove.addEventListener("click", () => row.remove());
-  row.append(mode, uri, remove);
+  row.append(mode, uri, remove, warning);
   return row;
 }
 
@@ -70,9 +86,9 @@ function collect(container) {
 }
 
 function syncVisibility() {
-  $("passkeyAllowBlock").hidden = $("passkeyDefault").checked;
-  $("fillAllowBlock").hidden = $("fillDefault").checked;
-  $("saveDenyBlock").hidden = !$("savePrompt").checked;
+  $("passkeyAllowBlock").hidden = $("passkeyDefault").checked && !lists.passkeyAllow.querySelector('[aria-invalid="true"]');
+  $("fillAllowBlock").hidden = $("fillDefault").checked && !lists.fillAllow.querySelector('[aria-invalid="true"]');
+  $("saveDenyBlock").hidden = !$("savePrompt").checked && !lists.saveDeny.querySelector('[aria-invalid="true"]');
 }
 
 function show(settings) {
@@ -155,4 +171,6 @@ chrome.runtime.sendMessage({type: "browser_settings_sync"}).catch(() => {})
   show(settings);
   $("save").disabled = false;
   setStatus("Chrome 和 Firefox 共用此设置；可在 Mac App 的同步范围中开启 WebDAV 备份。");
+  const error = settingsError(settings);
+  if (error) showToast(error, "error");
 }).catch((cause) => setStatus(cause?.message || "读取配置失败", "error"));

@@ -5,14 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>CredPivot</title>
     <link rel="stylesheet" href="popup.css" />
-  <link rel="stylesheet" href="password_generator.css"></head>
+    <link rel="stylesheet" href="password_generator.css" />
+  </head>
   <body>
     <header class="app-header">
       <div class="brand-mark" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.5 3.1 7.4 7.5 9.5 4.4-2.1 7.5-5 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.3 2.3 4.7-4.8"/></svg>
       </div>
       <div class="brand-copy"><h1>CredPivot</h1><p>你的本机凭据助手</p></div>
-      <div class="header-connect">
+      <div id="headerConnect" class="header-connect">
         <span id="connectionState" data-state="pending">正在连接…</span>
         <button id="connect" class="text-button" disabled>连接与验证</button>
       </div>
@@ -47,15 +48,20 @@
           </div>
         </div>
       </section>
-      <div id="passwordGenerator"></div>
   <section class="function-panel" aria-label="操作">
         <h2 class="section-label">操作</h2>
         <div class="fill-actions">
+          <button id="openGenerator" type="button" class="action-button">
+            <span class="action-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3M6 10h12v10H6zM12 14v2"/></svg></span>
+            <span class="action-copy"><strong>密码生成器</strong><small>生成、复制或填入密码</small></span>
+            <span class="chevron" aria-hidden="true">›</span>
+          </button>
           <button id="fillLogin" class="action-button" disabled>
             <span class="action-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="8" cy="9" r="4"/><path d="m11 12 9 9m-5-5 3-3m0 6 3-3"/></svg></span>
             <span class="action-copy"><strong>填充账号与密码</strong><small id="fillLoginHint">先选择登录账号</small></span>
             <span class="chevron" aria-hidden="true">›</span>
           </button>
+          <button id="fixFillRules" class="text-button" type="button" hidden>打开插件设置修正规则</button>
           <button id="fillOtp" class="action-button" disabled>
             <span class="action-icon mfa-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="3"/><path d="M9 8h6M9 12h2m2 0h2m-6 4h6"/></svg></span>
             <span class="action-copy"><strong>填充 MFA 验证码</strong><small id="fillOtpHint">先选择登录账号</small></span>
@@ -108,6 +114,16 @@
           </dl>
           <button id="saveDone" class="primary-button">完成</button>
         </div>
+      </section>
+    </main>
+    <main id="generatorPage" hidden>
+      <div class="save-page-heading">
+        <button id="generatorBack" class="text-button" type="button">‹ 返回</button>
+        <h2 id="generatorTitle" tabindex="-1">密码生成器</h2>
+      </div>
+      <section class="function-panel" aria-labelledby="generatorTitle">
+        <p id="generatorTarget" class="muted"></p>
+        <div id="generator"></div>
       </section>
     </main>
     <footer id="popupFooter"><button id="openOptions" class="text-button" type="button">插件设置</button><span>仅填充，不会自动提交表单</span><span id="ver"></span></footer>

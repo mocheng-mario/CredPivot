@@ -31,9 +31,8 @@ export function generatePassword(options) {
   return result.join('');
 }
 
-export function mountPasswordGenerator(container, onFill) {
-  const panel = document.createElement('details'); panel.className = 'password-generator';
-  const title = document.createElement('summary'); title.textContent = '密码生成器'; panel.append(title);
+export function mountPasswordGenerator(container, {onFill, onCopy}) {
+  const panel = document.createElement('section'); panel.className = 'password-generator';
   const output = document.createElement('input'); output.readOnly = true; output.autocomplete = 'off';
   output.spellcheck = false; output.className = 'generated-password'; output.setAttribute('aria-label', '生成的密码'); panel.append(output);
   const message = document.createElement('p'); message.setAttribute('role', 'status');
@@ -43,7 +42,8 @@ export function mountPasswordGenerator(container, onFill) {
   const update = () => {
     try { output.value = generatePassword(options); message.textContent = ''; }
     catch (error) { output.value = ''; message.textContent = error.message; }
-    copy.disabled = fill.disabled = working || !output.value;
+    copy.disabled = working || !output.value;
+    fill.disabled = copy.disabled || !onFill;
   };
   for (const [key, label, type] of [
     ['length','密码长度','number'], ['uppercase','大写字母 A–Z','checkbox'], ['lowercase','小写字母 a–z','checkbox'],
@@ -59,7 +59,7 @@ export function mountPasswordGenerator(container, onFill) {
   }
   const actions = document.createElement('div'); actions.className = 'generator-actions';
   const button = (label, action) => {
-    const el = document.createElement('button'); el.type = 'button'; el.textContent = label;
+    const el = document.createElement('button'); el.type = 'button'; el.textContent = label; el.className = 'secondary-button';
     el.addEventListener('click', async (event) => {
       if (!event.isTrusted || working) return;
       working = true;
@@ -69,22 +69,23 @@ export function mountPasswordGenerator(container, onFill) {
       finally {
         working = false;
         for (const control of panel.querySelectorAll('input,button')) control.disabled = false;
-        copy.disabled = fill.disabled = !output.value;
+        copy.disabled = !output.value;
+        fill.disabled = copy.disabled || !onFill;
       }
     });
     actions.append(el); return el;
   };
   button('重新生成', update);
   const copy = button('复制', async () => {
-    let copied = false;
-    try { await navigator.clipboard.writeText(output.value); copied = true; } catch (_) { /* HTTP 页面内的扩展面板可能没有 Clipboard API。 */ }
-    if (!copied) { output.focus(); output.select(); copied = document.execCommand('copy'); }
-    if (!copied) throw new Error('无法自动复制，请选中密码后手动复制');
+    await onCopy(output.value);
     message.textContent = '已复制密码';
   });
   const fill = button('填入密码', async () => { await onFill(output.value); message.textContent = '已填入密码，请在网页确认并保存账号'; });
-  copy.dataset.requiresPassword = fill.dataset.requiresPassword = 'true';
+  fill.hidden = !onFill;
+  (onFill ? fill : copy).className = 'primary-button';
   panel.append(actions, controls, message); container.append(panel); update();
-  window.addEventListener('pagehide', () => { output.value = ''; });
-  return panel;
+  return () => {
+    output.value = '';
+    panel.remove();
+  };
 }

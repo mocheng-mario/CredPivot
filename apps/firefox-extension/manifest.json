@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CredPivot",
-  "version": "0.9.27",
+  "version": "0.9.29",
   "browser_specific_settings": {
     "gecko": {
       "id": "credpivot@credpivot.app",
@@ -9,7 +9,7 @@
     }
   },
   "description": "Connects to CredPivot Mac App with fingerprint or in-app master password verification.",
-  "permissions": ["nativeMessaging", "clipboardWrite", "storage", "scripting", "tabs", "contextMenus", "alarms"],
+  "permissions": ["nativeMessaging", "storage", "scripting", "tabs", "contextMenus", "alarms"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "scripts": ["background.js"],

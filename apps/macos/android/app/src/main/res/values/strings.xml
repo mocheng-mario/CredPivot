@@ -52,6 +52,11 @@
     <string name="autofill_otp">填充 MFA 验证码</string>
     <string name="autofill_search">搜索名称、账号或网站</string>
     <string name="autofill_manual_notice">请核对目标应用及网站。网站由目标应用声明，不代表已通过身份验证；仅向你信任的应用交付凭据。</string>
+    <string name="autofill_choose_manually">手动选择其他记录</string>
+    <string name="autofill_show_recommended">只显示推荐记录</string>
+    <string name="autofill_verified_target">已验证目标应用和网站的关联。</string>
+    <string name="autofill_bind_native">在此应用下次请求时推荐这条记录</string>
+    <string name="autofill_target_changed">目标应用的签名已改变，请重新发起填充。</string>
     <string name="autofill_save_new">保存为新账号</string>
     <string name="autofill_no_results">没有找到记录，可切换分区或修改搜索。</string>
     <string name="autofill_previous">上一页</string>

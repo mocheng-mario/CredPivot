@@ -102,6 +102,10 @@ impl VaultDatabase {
         crate::repo_m2::list_logins_page(&self.conn, query, limit, offset)
     }
 
+    pub fn login_summary(&self, credential_id: &str) -> Result<LoginListRow> {
+        crate::repo_m2::get_login_row(&self.conn, credential_id)
+    }
+
     pub fn update_login(
         &self,
         credential_id: &str,

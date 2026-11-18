@@ -12,7 +12,7 @@ Map<String, dynamic> defaultSyncScopes() => {
   for (final kind in syncScopeNames.keys) kind: {'download': kind == 'vault', 'upload': kind == 'vault'},
 };
 bool scopeSupported(String kind) => kind == 'vault' ||
-    (Platform.isAndroid ? kind == 'android' : kind == 'macos' || kind == 'browser');
+    (!Platform.isAndroid && kind == 'browser');
 bool scopeEnabled(Map<String, dynamic> policy, String kind, String direction) =>
     (policy[kind] as Map?)?[direction] == true;
 bool sameSyncScopes(Map<String, dynamic> left, Map<String, dynamic> right) =>
@@ -46,10 +46,9 @@ class SyncScopeTable extends StatelessWidget {
     Table(columnWidths: const {1: FixedColumnWidth(72), 2: FixedColumnWidth(72)},
       defaultVerticalAlignment: TableCellVerticalAlignment.middle, children: [
       const TableRow(children: [SizedBox(), Center(child: LText('sync.scope.download')), Center(child: LText('sync.scope.upload'))]),
-      for (final entry in syncScopeNames.entries) TableRow(children: [
+      for (final entry in syncScopeNames.entries.where((entry) => scopeSupported(entry.key))) TableRow(children: [
         Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           LText(entry.value),
-          if (!scopeSupported(entry.key)) const LText('sync.scope.unsupported', style: TextStyle(fontSize: 12)),
         ])),
         for (final direction in ['download', 'upload']) Center(child: Checkbox(
           value: scopeEnabled(policy, entry.key, direction),

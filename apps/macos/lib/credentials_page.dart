@@ -1631,24 +1631,30 @@ class _SecurityCenterTabState extends State<SecurityCenterTab> {
           ]),
         ),
         const SizedBox(height: 16),
-        AppPanel(
-          title: tr('credentials.build.text.item34'),
-          subtitle: tr('credentials.build.description.item6'),
-          icon: Icons.history_rounded,
-          child: _restorePoints.isEmpty
-              ? AppNotice(tr('credentials.build.text.item44'))
-              : Column(
-                  children: _restorePoints
-                      .map((point) => ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            leading: const Icon(Icons.restore_rounded),
-                            title:
-                                Text(displayDateTime(point['created_at_ms'])),
-                            trailing: OutlinedButton(
-                                onPressed: () => _recoverPoint(point),
-                                child: const LText('common.restore')),
-                          ))
-                      .toList()),
+        Card(
+          child: ExpansionTile(
+            initiallyExpanded: false,
+            shape: const Border(),
+            collapsedShape: const Border(),
+            leading: Icon(Icons.history_rounded, color: AppColors.primary),
+            title: const LText('credentials.build.text.item34'),
+            subtitle: const LText('credentials.build.description.item6'),
+            childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            children: [
+              if (_restorePoints.isEmpty)
+                AppNotice(tr('credentials.build.text.item44')),
+              for (final point in _restorePoints)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.restore_rounded),
+                  title: Text(displayDateTime(point['created_at_ms'])),
+                  trailing: OutlinedButton(
+                    onPressed: () => _recoverPoint(point),
+                    child: const LText('common.restore'),
+                  ),
+                ),
+            ],
+          ),
         ),
         const SizedBox(height: 16),
         AppPanel(

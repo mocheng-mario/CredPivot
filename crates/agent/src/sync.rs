@@ -79,7 +79,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             }
             return Ok(json!({"target_dir":target.to_string_lossy()}));
         },
-        AgentRequest::SyncBootstrapFinish { location, head } => {
+        AgentRequest::SyncBootstrapFinish { location, head, template } => {
             if !vault.unlocked { return Err(AgentError::Locked); }
             let settings = credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?;
             if settings.webdav.as_ref().map(|s|s.location.as_str()) != Some(location.as_str()) {
@@ -88,7 +88,13 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
             let config = credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
             sync::bootstrap_finish(db.conn(),&config,vault.vmk.as_ref().ok_or(AgentError::Locked)?,&location,&head).map_err(vault_error)?;
-            return Ok(json!({"connected":true}));
+            // 消费首次接入标记后再应用模板，重复 finish 和普通重连无法重新应用。
+            let template_failed = template.as_ref().is_some_and(|template| template.apply().is_err());
+            if template.is_some() && !template_failed {
+                vault.apply_settings(credpivot_core::effective_app_settings());
+            }
+            return Ok(json!({"connected":true,"template_failed":template_failed,
+                "template_applied":template.is_some() && !template_failed}));
         },
         request => request,
     };

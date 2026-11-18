@@ -3,6 +3,7 @@ package com.credpivot.android
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.security.MessageDigest
 import androidx.credentials.CreatePasswordRequest
 import androidx.credentials.CreatePasswordResponse
 import androidx.credentials.GetCredentialResponse
@@ -55,6 +57,10 @@ class AutofillActivity : Activity() {
     private var submittedUsername = ""
     private var submittedPassword = ""
     private var allowedUsers = emptySet<String>()
+    private var callerFingerprint: String? = null
+    private var systemCallerFingerprint: String? = null
+    private var verifiedWebsite = false
+    private var manualSelection = false
     private val incomingUsername: String get() = if (providerCreate != null) submittedUsername else pending.form.username?.value.orEmpty()
     private val incomingPassword: String get() = if (providerCreate != null) submittedPassword else pending.form.savedPassword
 
@@ -75,8 +81,11 @@ class AutofillActivity : Activity() {
             retrieval.callingAppInfo
         }
         val origin = PasskeyCaller.browserOrigin(info)?.let(android.net.Uri::parse)
+        systemCallerFingerprint = info.signingInfo.apkContentsSigners.singleOrNull()?.let {
+            PasskeyCaller.fingerprint(MessageDigest.getInstance("SHA-256").digest(it.toByteArray()))
+        }
         return AutofillRequests.Pending(AutofillForm(info.packageName, origin?.host, origin?.scheme ?: "https",
-            null, null, null, null, port = origin?.port?.takeIf { it > 0 }), creation != null)
+            null, null, null, null, port = origin?.port?.takeIf { it > 0 }, secureWebsite = origin?.scheme == "https"), creation != null)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -91,7 +100,10 @@ class AutofillActivity : Activity() {
         val structure = intent.getParcelableExtra<android.app.assist.AssistStructure>(AutofillManager.EXTRA_ASSIST_STRUCTURE)
         if (structure != null && providerGet == null && providerCreate == null) {
             val current = AutofillForm.parse(structure)
-            if (current == null || current.packageName != pending.form.packageName || current.origin != pending.form.origin || current.ids.toSet() != pending.form.ids.toSet()) { finish(); return }
+            if (current == null || current.packageName != pending.form.packageName || current.origin != pending.form.origin ||
+                current.secureWebsite != pending.form.secureWebsite || current.ids.toSet() != pending.form.ids.toSet()) {
+                finish(); return
+            }
         }
         NativeAgent.activateUiSession(uiOwner)
         secure = SecureStore(this)
@@ -113,6 +125,41 @@ class AutofillActivity : Activity() {
         val form = pending.form
         val label = try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(form.packageName, 0)).toString() } catch (_: Exception) { form.packageName }
         return strings.get(R.string.autofill_target, label, form.packageName, form.origin ?: strings.get(R.string.autofill_native_target))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentFingerprint(): String? {
+        val packageInfo = try {
+            packageManager.getPackageInfo(pending.form.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        } catch (_: PackageManager.NameNotFoundException) {
+            // Credential Manager 可提供系统已核对的发起方签名，即使包对本 App 不可见。
+            return systemCallerFingerprint
+        }
+        return packageInfo.signingInfo?.apkContentsSigners?.singleOrNull()?.let {
+            PasskeyCaller.fingerprint(MessageDigest.getInstance("SHA-256").digest(it.toByteArray()))
+        }
+    }
+
+    private fun verifyTarget() {
+        val form = pending.form
+        val fingerprint = currentFingerprint()
+        if ((callerFingerprint != null && callerFingerprint != fingerprint) ||
+            (systemCallerFingerprint != null && systemCallerFingerprint != fingerprint))
+            throw AgentFailure("account_changed", strings.get(R.string.autofill_target_changed))
+        callerFingerprint = fingerprint
+        verifiedWebsite = false
+        if (fingerprint == null) return
+        val domain = form.domain ?: return
+        if (!form.secureWebsite) return
+        verifiedWebsite = PasskeyCaller.isTrustedBrowser(form.packageName, fingerprint) ||
+            ((form.port == null || form.port == 443) && domain.contains('.') &&
+                runCatching { PasskeyCaller.verifyAssetLinks(domain, form.packageName, fingerprint, 3000) }.isSuccess)
+    }
+
+    private fun checkTarget() {
+        val fingerprint = callerFingerprint
+        if (fingerprint != null && currentFingerprint() != fingerprint)
+            throw AgentFailure("account_changed", strings.get(R.string.autofill_target_changed))
     }
 
     private fun execute(action: () -> Unit, complete: () -> Unit = {}) {
@@ -157,24 +204,31 @@ class AutofillActivity : Activity() {
     private fun scoped(type: String, vararg args: Pair<String, Any?>): JSONObject = NativeAgent.call("partition_request",
         "partition_id" to selectedPartition, "request" to JSONObject(mapOf("type" to type, *args)))
 
-    private fun selectionKey(): String {
+    private fun autofillLogin(partition: String, id: String, revision: String? = null): JSONObject =
+        NativeAgent.call("partition_request", "partition_id" to partition, "request" to JSONObject()
+            .put("type", "app_autofill_login").put("credential_id", id).put("expected_revision", revision))
+
+    private fun selectionKey(): String? {
         val form = pending.form
+        val fingerprint = callerFingerprint ?: return null
         val vault = NativeAgent.call("status").getString("vault_id")
-        val input = "$vault\n${form.packageName}\n${form.origin.orEmpty()}".toByteArray()
+        val input = "$vault\n${form.packageName}\n$fingerprint\n${form.origin.orEmpty()}".toByteArray()
         return "autofill-" + java.security.MessageDigest.getInstance("SHA-256").digest(input).joinToString("") { "%02x".format(it) }
     }
 
     private fun selection(): JSONObject {
         return try {
-            val bytes = secure.read(selectionKey()) ?: return JSONObject()
+            val bytes = secure.read(selectionKey() ?: return JSONObject()) ?: return JSONObject()
             try { JSONObject(bytes.toString(Charsets.UTF_8)) } finally { bytes.fill(0) }
         } catch (_: Exception) { JSONObject() }
     }
 
-    private fun rememberLogin(id: String) {
+    private fun rememberLogin(id: String, partition: String, bindNative: Boolean = false) {
+        if (!verifiedWebsite && !bindNative) return
         try {
-            val bytes = JSONObject().put("partition", selectedPartition).put("login", id).toString().toByteArray()
-            try { secure.write(selectionKey(), bytes) } finally { bytes.fill(0) }
+            val key = selectionKey() ?: return
+            val bytes = JSONObject().put("partition", partition).put("login", id).toString().toByteArray()
+            try { secure.write(key, bytes) } finally { bytes.fill(0) }
         } catch (_: Exception) { /* 记忆账号失败不影响本次已授权的填充。 */ }
     }
 
@@ -182,6 +236,7 @@ class AutofillActivity : Activity() {
         busy = true
         var partitions = JSONArray()
         execute({
+            verifyTarget()
             partitions = NativeAgent.call("vault_manage", "action" to JSONObject().put("action", "partition_list")).getJSONArray("partitions")
             val previous = selection().optString("partition")
             if (previous.isNotEmpty() && !::rows.isInitialized) selectedPartition = previous
@@ -219,6 +274,15 @@ class AutofillActivity : Activity() {
                 })
             })
             rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; container.addView(rows)
+            container.addView(Button(this).apply {
+                text = strings.get(R.string.autofill_choose_manually)
+                setOnClickListener {
+                    manualSelection = !manualSelection
+                    text = strings.get(if (manualSelection) R.string.autofill_show_recommended else R.string.autofill_choose_manually)
+                    offset = 0
+                    loadRows()
+                }
+            })
             container.addView(Button(this).apply { text = strings.get(android.R.string.cancel); setOnClickListener { finish() } })
             busy = false; loadRows()
         }
@@ -226,8 +290,10 @@ class AutofillActivity : Activity() {
 
     private fun loadRows() {
         if (!::rows.isInitialized || !active) return
+        rows.removeAllViews()
         val generation = ++listGeneration
         val partition = selectedPartition; val search = query; val pageOffset = offset; val totp = otpMode
+        val manual = manualSelection
         var items = emptyList<JSONObject>()
         var fetchedCount = 0
         var groups = emptyList<JSONObject>()
@@ -241,7 +307,7 @@ class AutofillActivity : Activity() {
             items = (0 until array.length()).map { array.getJSONObject(it) }
             if (totp) items = items.filter { "${it.optString("issuer")} ${it.optString("account")}".contains(search, true) }
             val domain = pending.form.domain
-            if (domain != null && search.isBlank()) {
+            if (verifiedWebsite && domain != null) {
                 val remembered = selection().takeIf { it.optString("partition") == partition }?.optString("login").orEmpty()
                 val suggestion = try {
                     NativeAgent.call(if (totp) "browser_mfa_suggest" else "credential_suggest", "origin" to pending.form.origin,
@@ -255,7 +321,24 @@ class AutofillActivity : Activity() {
                 if (pageOffset == 0) {
                     val matching = (0 until suggested.length()).map { suggested.getJSONObject(it) }.filter { it.optString("partition_id") == partition }
                     val ids = matching.map { it.getString("id") }.toSet()
-                    items = matching + items.filter { it.getString("id") !in ids }
+                    val filtered = matching.filter {
+                        search.isBlank() || "${it.optString("title")} ${it.optString("display_name")} ${it.optString("username")} ${it.optString("issuer")} ${it.optString("account")}".contains(search, true)
+                    }
+                    items = if (manual) filtered + items.filter { it.getString("id") !in ids } else filtered
+                } else if (!manual) {
+                    items = emptyList()
+                }
+            } else if (!manual) {
+                val binding = if (domain == null && !totp) selection() else JSONObject()
+                val id = binding.takeIf { it.optString("partition") == partition }?.optString("login").orEmpty()
+                items = if (id.isEmpty()) emptyList() else {
+                    try {
+                        val item = autofillLogin(partition, id).getJSONObject("item")
+                        listOf(item).filter { search.isBlank() || "${it.optString("title")} ${it.optString("username")}".contains(search, true) }
+                    } catch (error: AgentFailure) {
+                        if (error.code != "account_changed") throw error
+                        emptyList()
+                    }
                 }
             }
             if (providerGet != null && allowedUsers.isNotEmpty()) items = items.filter { it.optString("username") in allowedUsers }
@@ -266,7 +349,8 @@ class AutofillActivity : Activity() {
             }
         }) {
             if (generation != listGeneration) return@execute
-            rows.removeAllViews(); notice.text = strings.get(R.string.autofill_manual_notice)
+            rows.removeAllViews(); notice.text = strings.get(
+                if (verifiedWebsite && !manual) R.string.autofill_verified_target else R.string.autofill_manual_notice)
             if (pending.save) rows.addView(Button(this).apply {
                 text = strings.get(R.string.autofill_save_new)
                 setOnClickListener { saveNew(groups) }
@@ -280,7 +364,7 @@ class AutofillActivity : Activity() {
                 })
             }
             if (items.isEmpty()) rows.addView(TextView(this).apply { text = strings.get(R.string.autofill_no_results) })
-            if (!totp) {
+            if (!totp && manual) {
                 if (pageOffset > 0) rows.addView(Button(this).apply { text = strings.get(R.string.autofill_previous); setOnClickListener { offset = (offset - 100).coerceAtLeast(0); loadRows() } })
                 if (fetchedCount >= 100) rows.addView(Button(this).apply { text = strings.get(R.string.autofill_next); setOnClickListener { offset += 100; loadRows() } })
             }
@@ -294,37 +378,43 @@ class AutofillActivity : Activity() {
             "${item.optString("title", item.optString("display_name", item.optString("origin")))} · ${item.optString("username")}"
         val submitted = incomingUsername.ifBlank { item.optString("username") }
         val confirmation = strings.get(R.string.autofill_confirm, title, targetDescription()) +
+            (if (!verifiedWebsite || manualSelection) "\n\n" + strings.get(R.string.autofill_manual_notice) else "") +
             if (pending.save) "\n" + strings.get(R.string.autofill_submitted_account, submitted) else ""
+        val bindNative = if (!pending.save && !totp && pending.form.domain == null && callerFingerprint != null && manualSelection) {
+            CheckBox(this).apply { text = strings.get(R.string.autofill_bind_native); setPadding(48, 16, 32, 16) }
+        } else null
         AlertDialog.Builder(this).setTitle(strings.get(if (pending.save) R.string.autofill_update_title else R.string.autofill_confirm_title))
-            .setMessage(confirmation)
+            .setMessage(confirmation).apply { if (bindNative != null) setView(bindNative) }
             .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok) { _, _ ->
                 authenticate {
                     if (partitionAtSelection != selectedPartition) { notice.text = strings.get(R.string.autofill_operation_failed); return@authenticate }
                     busy = true
                     if (pending.save) execute({
+                        checkTarget()
                         NativeAgent.call("app_credential_password_update", "credential_id" to item.getString("id"),
                             "expected_revision" to item.getString("current_revision"),
                             "username" to submitted,
                             "password" to incomingPassword)
                     }) { saved() }
-                    else fill(item, totp)
+                    else fill(item, totp, partitionAtSelection, bindNative?.isChecked == true)
                 }
             }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
     @Suppress("DEPRECATION")
-    private fun fill(item: JSONObject, totp: Boolean) {
+    private fun fill(item: JSONObject, totp: Boolean, partition: String, bindNative: Boolean) {
         var response: FillResponse? = null
         var credentialResult: Intent? = null
         execute({
+            checkTarget()
             val form = pending.form
             if (providerGet != null) {
-                val secret = NativeAgent.call("credential_get", "credential_id" to item.getString("id"))
+                val secret = autofillLogin(partition, item.getString("id"), item.getString("current_revision"))
                 val username = secret.getString("username")
                 if (allowedUsers.isNotEmpty() && username !in allowedUsers) throw AgentFailure("account_changed", strings.get(R.string.autofill_operation_failed))
                 credentialResult = Intent().also { result -> PendingIntentHandler.setGetCredentialResponse(result,
                     GetCredentialResponse(PasswordCredential(username, secret.getString("password")))) }
-                rememberLogin(item.getString("id"))
+                rememberLogin(item.getString("id"), partition, bindNative)
                 return@execute
             }
             val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
@@ -339,10 +429,10 @@ class AutofillActivity : Activity() {
                     form.otpFields.forEachIndexed { index, field -> dataset.setValue(field.id, AutofillValue.forText(code[index].toString())) }
                 } else dataset.setValue(form.otp!!.id, AutofillValue.forText(code))
             } else {
-                val secret = NativeAgent.call("credential_get", "credential_id" to item.getString("id"))
+                val secret = autofillLogin(partition, item.getString("id"), item.getString("current_revision"))
                 form.username?.let { dataset.setValue(it.id, AutofillValue.forText(secret.getString("username"))) }
                 form.password?.let { dataset.setValue(it.id, AutofillValue.forText(secret.getString("password"))) }
-                rememberLogin(item.getString("id"))
+                rememberLogin(item.getString("id"), partition, bindNative)
             }
             response = FillResponse.Builder().addDataset(dataset.build()).apply { form.saveInfo()?.let(::setSaveInfo) }.build()
         }) {
@@ -368,8 +458,10 @@ class AutofillActivity : Activity() {
                 authenticate {
                     if (partitionAtSelection != selectedPartition) { notice.text = strings.get(R.string.autofill_operation_failed); return@authenticate }
                     busy = true
-                    execute({ scoped("credential_save", "request_id" to java.util.UUID.randomUUID().toString(),
-                        "origin" to (form.origin ?: ""), "display_name" to title,
+                    execute({
+                        checkTarget()
+                        scoped("credential_save", "request_id" to java.util.UUID.randomUUID().toString(),
+                        "origin" to (form.origin?.takeIf { verifiedWebsite } ?: ""), "display_name" to title,
                         "username" to username, "password" to incomingPassword, "group_id" to groupId) }) { saved() }
                 }
             }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)

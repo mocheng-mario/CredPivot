@@ -71,12 +71,9 @@ function bareHost(host) {
   return value.startsWith("www.") ? value.slice(4) : value;
 }
 
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function wildcardRegex(pattern) {
+function wildcardPattern(pattern) {
   let value = String(pattern || "").trim();
+  if (value.length > 4096) return null;
   if (!value.includes("://")) value = `https://${value}`;
   const split = value.indexOf("://");
   const scheme = value.slice(0, split).toLowerCase();
@@ -86,17 +83,94 @@ function wildcardRegex(pattern) {
   if (![...host].every((char) => /[a-z0-9.*-]/i.test(char)) || !host.replaceAll("*", "").includes(".")) return null;
   const probe = websiteUrl(value.replaceAll("*", "wildcard"));
   if (!probe) return null;
-  const port = probe.port ? `:${escapeRegex(probe.port)}` : "";
-  const hostPattern = escapeRegex(host.toLowerCase()).replaceAll("\\*", "[^/:]*");
-  try { return new RegExp(`^(?:${scheme}://${hostPattern}${port})$`); }
-  catch { return null; }
+  return {scheme, port:knownPort(probe), host:host.toLowerCase()};
 }
 
+// 每个分支只允许一处可变重复，分组内只接受固定宽度的原子，避免组合回溯。
+const regexCache = new Map();
 function userRegex(pattern) {
   const text = String(pattern || "").trim();
-  if (!text || text.length > 4096) return null;
-  try { new RegExp(text); return new RegExp(`^(?:${text})$`); }
-  catch { return null; }
+  if (!text || text.length > 1024) return null;
+  if (regexCache.has(text)) return regexCache.get(text);
+  let compiled = null;
+  if (boundedRegex(text)) {
+    try { compiled = new RegExp(`^(?:${text})$`, "u"); } catch (_) { /* Invalid syntax. */ }
+  }
+  if (regexCache.size >= 128) regexCache.delete(regexCache.keys().next().value);
+  regexCache.set(text, compiled);
+  return compiled;
+}
+
+function boundedRegex(text) {
+  let group = false, atom = "", variable = false;
+  const safeEscape = (next) => next && "dDwWsS\\^$.*+?()[]{}|/-".includes(next);
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    switch (c) {
+    case "\\":
+      if (!safeEscape(text[++i])) return false;
+      atom = "single";
+      break;
+    case "[":
+      for (i++; i < text.length && text[i] !== "]"; i++) {
+        if (text[i] === "\\" && !safeEscape(text[++i])) return false;
+      }
+      if (i === text.length) return false;
+      atom = "single";
+      break;
+    case "(":
+      if (group) return false;
+      if (text.slice(i + 1, i + 3) === "?:") i += 2;
+      else if (text[i + 1] === "?") return false;
+      group = true;
+      atom = "";
+      break;
+    case ")":
+      if (!group) return false;
+      group = false;
+      atom = "group";
+      break;
+    case "|":
+      if (group) return false;
+      variable = false;
+      atom = "";
+      break;
+    case "^": case "$":
+      if (group) return false;
+      atom = "";
+      break;
+    case "*": case "+": case "?": case "{":
+      if (group || !atom || (atom === "group" && c !== "?")) return false;
+      if (c === "{") {
+        const match = /^\{(\d{1,2})(?:(,)(\d{0,2}))?\}/.exec(text.slice(i));
+        if (!match) return false;
+        const fixed = !match[2] || (match[3] && Number(match[1]) === Number(match[3]));
+        if (!fixed && variable) return false;
+        variable ||= !fixed;
+        i += match[0].length - 1;
+      } else {
+        if (variable) return false;
+        variable = true;
+      }
+      atom = "";
+      break;
+    default:
+      atom = "single";
+    }
+  }
+  return !group;
+}
+
+function hostMatches(pattern, host) {
+  let p = 0, h = 0, star = -1, consumed = 0;
+  while (h < host.length) {
+    if (pattern[p] === "*") { star = p++; consumed = h; }
+    else if (pattern[p] === host[h]) { p++; h++; }
+    else if (star >= 0) { p = star + 1; h = ++consumed; }
+    else return false;
+  }
+  while (pattern[p] === "*") p++;
+  return p === pattern.length;
 }
 
 function ruleMatches(rule, origin) {
@@ -108,23 +182,37 @@ function ruleMatches(rule, origin) {
     return Boolean(expected) && expected.protocol === page.protocol && knownPort(expected) === knownPort(page)
       && bareHost(expected.hostname) === bareHost(page.hostname);
   }
-  if (rule.match_mode === "wildcard") return Boolean(wildcardRegex(rule.uri)?.test(origin));
-  if (rule.match_mode === "regex") return Boolean(userRegex(rule.uri)?.test(origin));
+  if (rule.match_mode === "wildcard") {
+    const expected = wildcardPattern(rule.uri);
+    return Boolean(expected) && expected.scheme + ":" === page.protocol &&
+      expected.port === knownPort(page) && hostMatches(expected.host,page.hostname.toLowerCase());
+  }
+  if (rule.match_mode === "regex") {
+    const regex = userRegex(rule.uri);
+    return regex && origin.length <= 1024 ? regex.test(origin) : null;
+  }
   return false;
 }
 
-export function rulesMatch(rules, origin) {
-  return (rules || []).some((rule) => ruleMatches(rule, origin));
+export function rulesMatch(rules, origin, deny = false) {
+  return (rules || []).some((rule) => {
+    const result = ruleMatches(rule, origin);
+    return result === true || (deny && result === null);
+  });
+}
+
+export function isUnsupportedRegex(rule) {
+  return rule.match_mode === "regex" && !userRegex(rule.uri);
 }
 
 export function siteEnabled(policy, origin) {
-  if (rulesMatch(policy?.deny, origin)) return false;
+  if (rulesMatch(policy?.deny, origin, true)) return false;
   if (policy?.default_enabled !== false) return true;
   return rulesMatch(policy?.allow, origin);
 }
 
 export function savePromptEnabled(settings, origin) {
-  return settings?.save_prompt?.enabled === true && !rulesMatch(settings.save_prompt?.deny, origin);
+  return settings?.save_prompt?.enabled === true && !rulesMatch(settings.save_prompt?.deny, origin, true);
 }
 
 export function usesSingleConfirmation(settings) {
@@ -137,8 +225,8 @@ export function settingsError(settings) {
   for (const rules of lists) {
     for (const rule of rules) {
       if (rule.uri.length > 4096) return "有一条规则过长";
-      if (rule.match_mode === "regex" && !userRegex(rule.uri)) return "有一条正则无法使用";
-      if (rule.match_mode === "wildcard" && !wildcardRegex(rule.uri)) return "通配规则需要类似 https://*.example.com，星号只放在域名里";
+      if (isUnsupportedRegex(rule)) return `正则规则不受支持：${rule.uri.slice(0, 120)}。每个分支只允许一处可变重复，不支持嵌套分组、分组内分支或前后查找。`;
+      if (rule.match_mode === "wildcard" && !wildcardPattern(rule.uri)) return "通配规则需要类似 https://*.example.com，星号只放在域名里";
       if ((rule.match_mode === "exact_origin" || rule.match_mode === "bitwarden_default") && !websiteUrl(rule.uri)) return "域名规则需要是 http 或 https 网站";
     }
   }
