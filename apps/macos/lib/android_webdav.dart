@@ -19,6 +19,8 @@ class AndroidWebDav {
   bool _busy = false;
   bool _bootstrapRead = false;
   String? _verifiedLocation;
+  ({String identity, bool writable})? _testedDraft;
+  final _blockedWrites = <String>{};
   String? _cleanupLocation;
   DateTime _cleanupDue = DateTime.fromMillisecondsSinceEpoch(0);
   final _historyReferences = <String, _DavHistory>{};
@@ -53,10 +55,14 @@ class AndroidWebDav {
       if (home is! String || home.isEmpty) throw const FormatException();
       final file = File('$home/.credpivot/webdav-probes.json');
       final loaded = <String, Set<String>>{};
+      final blockedWrites = <String>{};
       if (await file.exists()) {
         if (await file.length() > 512 * 1024) throw const FormatException();
         final data = jsonDecode(await file.readAsString());
         if (data is! Map || data['version'] != 1 || data['pending'] is! Map) throw const FormatException();
+        final blocked = data['blocked_writes'] ?? const [];
+        if (blocked is! List || blocked.any((value) => value is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(value))) throw const FormatException();
+        blockedWrites.addAll(blocked.cast<String>());
         for (final entry in (data['pending'] as Map).entries) {
           if (entry.key is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(entry.key as String) || entry.value is! List) throw const FormatException();
           final names = <String>{};
@@ -68,16 +74,35 @@ class AndroidWebDav {
         }
       }
       _pendingTestDirectories.addAll(loaded);
+      _blockedWrites.addAll(blockedWrites);
       _probeJournal = file;
     } catch (_) { _fail('sync.errors.probeJournal'); }
+  }
+
+  Future<bool> _probeJournalReadable() async {
+    try {
+      await _loadProbeJournal();
+      return true;
+    } on PlatformException catch (error) {
+      if (error.code != 'sync.errors.probeJournal') rethrow;
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>> _writePauseStatus(String? location) async {
+    final journalUnavailable = location != null && !await _probeJournalReadable();
+    return {
+      'writes_paused': journalUnavailable || _blockedWrites.contains(location),
+      if (journalUnavailable) 'write_pause_reason': 'sync.errors.probeJournal',
+    };
   }
 
   Future<void> _saveProbeJournal() async {
     try {
       final file = _probeJournal!;
       await file.parent.create(recursive: true);
-      // 只存位置哈希与本机生成的随机目录名，不保存地址、账号或密码。
-      final data = jsonEncode({'version': 1, 'pending': {
+      // 只存位置哈希、写入暂停状态与本机生成的随机目录名。
+      final data = jsonEncode({'version': 1, 'blocked_writes': _blockedWrites.toList(), 'pending': {
         for (final entry in _pendingTestDirectories.entries)
           if (entry.value.isNotEmpty) entry.key: entry.value.toList(),
       }});
@@ -92,6 +117,7 @@ class AndroidWebDav {
     _epoch++;
     _cancellationKey = reason;
     _verifiedLocation = null;
+    _testedDraft = null;
     for (final client in _clients.toList()) { client.close(force: true); }
   }
 
@@ -169,13 +195,24 @@ class AndroidWebDav {
     return (policy[scope] as Map?)?[direction] == true;
   }
 
+  Future<String> _draftIdentity(Map<String, dynamic> draft, String password) async =>
+      _hash(utf8.encode(jsonEncode(_sorted({
+        'location': draft['location'], 'provider': draft['provider'], 'server_url': draft['server_url'],
+        'policy': await _scopePolicy(draft), 'credential': await _hash(utf8.encode(password)),
+      }))));
+
   Future<_DavReply> _request(Map<String, dynamic> config, String path, int epoch,
       {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024 * 1024,
       Map<String, dynamic>? publishing}) async {
-    if (!await _scopeAllowed(config, writing: !['GET', 'HEAD', 'PROPFIND'].contains(method))) _fail('sync.policy.disabled');
+    final writing = !['GET', 'HEAD', 'PROPFIND'].contains(method);
+    if (!await _scopeAllowed(config, writing: writing)) _fail('sync.policy.disabled');
     if (_bootstrapRead && method != 'GET') _fail('sync.errors.operation');
     await _check(epoch, publishing: publishing);
     final location = config['location'] as String;
+    if (writing) {
+      await _loadProbeJournal();
+      if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
+    }
     final retry = _retryAfter[location];
     if (retry != null && DateTime.now().isBefore(retry)) {
       throw PlatformException(code: 'sync.errors.rateLimited', message: tr('sync.errors.rateLimited'),
@@ -357,10 +394,11 @@ class AndroidWebDav {
     return [200, 204, 404].contains(deleted.status) && await listing('') == null;
   }
 
-  Future<void> _probe(Map<String, dynamic> configuration, int epoch, List<Map<String, dynamic>> checks) async {
+  Future<void> _probe(Map<String, dynamic> configuration, int epoch, List<Map<String, dynamic>> checks, {bool cache = true}) async {
     var config = configuration;
-    _verifiedLocation = null;
-    _cleanupDeleteVerified = false;
+    final location = config['location'] as String;
+    await _loadProbeJournal();
+    if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
     void passed(String key, [List<int> statuses = const []]) => checks.add({'key': key, 'passed': true, 'statuses': statuses});
     final base = {...config, 'root': config['server_url']};
     await _directory(base, '', epoch, create: false, directory: 'endpoint');
@@ -369,7 +407,6 @@ class AndroidWebDav {
       prefix += '${Uri.encodeComponent(part)}/'; await _directory(base, prefix, epoch);
     }
     passed('directory');
-    await _loadProbeJournal();
     final pending = _pendingTestDirectories.putIfAbsent(config['location'] as String, () => <String>{});
     for (final name in pending.toList().take(8)) {
       try { if (await _cleanupTestDirectory(configuration, name, epoch)) pending.remove(name); } catch (_) { break; }
@@ -391,6 +428,7 @@ class AndroidWebDav {
     const paths = ['probe', 'move-a', 'move-b', 'move-target-a', 'move-target-b'];
     final first = utf8.encode('credpivot-one-${_nonce()}'), second = utf8.encode('credpivot-two-${_nonce()}');
     var succeeded = false;
+    var unsafeWrites = false;
     try {
       await _directory(config, '', epoch, create: false, directory: 'test');
       passed('testDirectory');
@@ -399,7 +437,9 @@ class AndroidWebDav {
       if (![200, 201, 204].contains(created.status) || old.status != 200 || !_same(old.body, first)) _fail('sync.errors.probeReadback');
       passed('readWrite', [created.status, old.status]);
       final tag = _tag(old);
-      final wrong = await _request(config, paths[0], epoch, method: 'PUT', body: second, headers: {'If-Match': '"${_nonce()}"'}, limit: 1024);
+      final invalid = _nonce();
+      final wrong = await _request(config, paths[0], epoch, method: 'PUT', body: second,
+        headers: {'If-Match': tag.startsWith('"') ? '"$invalid"' : invalid}, limit: 1024);
       final unchanged = await _request(config, paths[0], epoch, limit: 1024);
       if (wrong.status != 412 || !_same(unchanged.body, first) || _tag(unchanged) != tag) _fail('sync.errors.probeMatchWrong');
       passed('matchWrong', [wrong.status]);
@@ -417,10 +457,17 @@ class AndroidWebDav {
         _request(config, paths[0], epoch, method: 'PUT', body: first, headers: {'If-Match': current}, limit: 1024),
         _request(config, paths[0], epoch, method: 'PUT', body: concurrentBody, headers: {'If-Match': current}, limit: 1024),
       ]);
+      final statuses = updates.map((r) => r.status).toList();
+      unsafeWrites = statuses.where((status) => [200, 201, 204].contains(status)).length != 1 ||
+          statuses.where((status) => status == 412).length != 1;
       final updatedVisible = await _request(config, paths[0], epoch, limit: 1024);
-      if (updates.where((r) => [200, 201, 204].contains(r.status)).length != 1 || updates.where((r) => r.status == 412).length != 1 ||
-          updatedVisible.status != 200 || !_same(updatedVisible.body, updates[0].status == 412 ? concurrentBody : first)) { _fail('sync.errors.conditionalWrite'); }
-      passed('matchConcurrent', updates.map((r) => r.status).toList());
+      unsafeWrites = unsafeWrites || updatedVisible.status != 200 ||
+          !_same(updatedVisible.body, statuses[0] == 412 ? concurrentBody : first);
+      if (unsafeWrites) {
+        checks.add({'key': 'matchConcurrent', 'passed': false, 'failed': true, 'statuses': statuses});
+        _fail('sync.errors.probeMatchConcurrent', details: {'http_statuses': statuses});
+      }
+      passed('matchConcurrent', statuses);
       await _unique(config, paths[1], first, epoch);
       await _unique(config, paths[2], second, epoch);
       final moved = await _move(config, paths[1], paths[3], epoch);
@@ -448,11 +495,17 @@ class AndroidWebDav {
       if (epoch == _epoch) {
         try { cleaned = await _cleanupTestDirectory(configuration, testDirectory, epoch); } catch (_) {}
       }
-      if (cleaned) { pending.remove(testDirectory); await _saveProbeJournal(); }
+      if (cleaned) pending.remove(testDirectory);
+      if (unsafeWrites) {
+        _blockedWrites.add(location);
+        if (_verifiedLocation == location) _verifiedLocation = null;
+        _testedDraft = null;
+      }
+      if (cleaned || unsafeWrites) await _saveProbeJournal();
       if (succeeded) {
         if (epoch != _epoch) _fail(_cancellationKey);
         if (!cleaned) _fail('sync.errors.probeCleanup', details: {'directory': 'test', 'directory_phase': 'cleanup'});
-        _verifiedLocation = config['location'] as String;
+        if (cache) { _verifiedLocation = location; _cleanupDeleteVerified = false; }
         passed('cleanup');
       }
     }
@@ -481,6 +534,8 @@ class AndroidWebDav {
   }
 
   Future<Map<String, dynamic>> _read(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
+    final readOnly = _bootstrapRead || !await _probeJournalReadable() ||
+        _blockedWrites.contains(config['location']) || !await _scopeAllowed(config, writing: true);
     for (var attempt = 0; attempt < 3; attempt++) {
       final reply = await _request(config, 'head.json', epoch, headers: attempt == 0 && args['etag'] is String ? {'If-None-Match': args['etag'] as String} : {}, limit: 64 * 1024);
       if (reply.status == 304) return {'not_modified': true, 'location': config['location']};
@@ -488,7 +543,7 @@ class AndroidWebDav {
       if (reply.status != 200) _fail('sync.errors.format');
       final head = _json(reply);
       String? tag;
-      if (_bootstrapRead || !await _scopeAllowed(config, writing: true)) { try { tag = _tag(reply); } on PlatformException { tag = null; } }
+      if (readOnly) { try { tag = _tag(reply); } on PlatformException { tag = null; } }
       else { tag = _tag(reply); }
       final snapshot = await _request(config, _snapshot(head), epoch);
       if (snapshot.status == 404 && attempt < 2) continue;
@@ -788,13 +843,19 @@ class AndroidWebDav {
       }
       final settings = await _settings();
       var config = Map<String, dynamic>.from(settings['webdav'] as Map? ?? {});
-      if (method == 'webdavSettings') return {...config, 'password_saved': config.isNotEmpty && (await _channel.invokeMethod<String>('androidSecureRead', config['location'])) != null};
+      if (method == 'webdavSettings') {
+        return {...config,
+          'password_saved': config.isNotEmpty && (await _channel.invokeMethod<String>('androidSecureRead', config['location'])) != null,
+          ...await _writePauseStatus(config['location'] as String?),
+        };
+      }
       if (method == 'webdavRemove') {
         await _agent({'type': 'sync_disconnect'});
         settings['webdav'] = null;
         await _agent({'type': 'app_settings_set', 'settings': settings});
         if (config['location'] is String) await _channel.invokeMethod('androidSecureWrite', {'location': config['location']});
         _verifiedLocation = null;
+        _testedDraft = null;
         _cleanupLocation = null; _cleanupDeleteVerified = false; _historyReferences.clear();
         return {'removed': true};
       }
@@ -805,17 +866,31 @@ class AndroidWebDav {
         final old = await _channel.invokeMethod<String>('androidSecureRead', next['location']);
         final password = supplied.isNotEmpty ? supplied : old;
         if (password == null || password.isEmpty) _fail('sync.errors.passwordMissing');
-        final shouldVerify = args['verify'] is bool ? args['verify'] as bool
-            : supplied.isNotEmpty || config['location'] != next['location'] || config['provider'] != next['provider'];
-        if (method == 'webdavTest' || shouldVerify) {
-          final draft = {...next, '_password': password, '_sync_policy': args['sync_policy'], '_sync_scope': 'connection'};
-          if (await _scopeAllowed(draft, writing: true)) { await _probe(draft, epoch, checks); }
+        final location = next['location'] as String;
+        final draft = {...next, '_password': password, '_sync_policy': args['sync_policy'], '_sync_scope': 'connection'};
+        if (method == 'webdavTest') {
+          _testedDraft = null;
+          final identity = await _draftIdentity(draft, password);
+          final writable = await _scopeAllowed(draft, writing: true);
+          if (writable) { await _probe({...draft, '_manual_probe': true}, epoch, checks, cache: false); }
           else {
             await _directory(draft, '', epoch, create: false);
             checks.add({'key': 'readOnly', 'passed': true});
           }
+          await _check(epoch);
+          _testedDraft = (identity: identity, writable: writable);
+          return {'ok': true, 'checks': checks, 'initial_creation': writable ? 'move' : ''};
         }
-        if (method == 'webdavTest') { _verifiedLocation = null; return {'ok': true, 'checks': checks, 'initial_creation': 'move'}; }
+        final testedDraft = _testedDraft;
+        final reuse = args['verify'] == false && testedDraft != null && testedDraft.identity == await _draftIdentity(draft, password);
+        final shouldVerify = !reuse && (args.containsKey('verify') || supplied.isNotEmpty ||
+          config['location'] != location || config['provider'] != next['provider']);
+        var writable = reuse && testedDraft?.writable == true;
+        if (shouldVerify) {
+          writable = await _scopeAllowed(draft, writing: true);
+          if (writable) { await _probe(draft, epoch, checks, cache: false); }
+          else { await _directory(draft, '', epoch, create: false); }
+        }
         await _check(epoch);
         final oldPolicy = (await _agent({'type': 'sync_policy_get', 'location': next['location']}))['policy'];
         await _channel.invokeMethod('androidSecureWrite', {'location': next['location'], 'password': password});
@@ -828,7 +903,16 @@ class AndroidWebDav {
           finally { await _channel.invokeMethod('androidSecureWrite', {'location': next['location'], 'password': old}); }
           rethrow;
         }
-        return {...next, 'password_saved': true};
+        if (reuse || shouldVerify) {
+          _testedDraft = null;
+          _cleanupDeleteVerified = false;
+          if (reuse && writable && _blockedWrites.remove(location)) {
+            try { await _saveProbeJournal(); }
+            catch (_) { _blockedWrites.add(location); rethrow; }
+          }
+          if (epoch == _epoch) _verifiedLocation = writable ? location : null;
+        }
+        return {...next, 'password_saved': true, ...await _writePauseStatus(location)};
       }
       if (config.isEmpty) _fail('sync.errors.configuration');
       if (method == 'webdavProbe') { await _probe(config, epoch, checks); return {'ok': true}; }

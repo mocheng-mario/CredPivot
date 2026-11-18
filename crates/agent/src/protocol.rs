@@ -18,6 +18,7 @@ pub enum AgentRequest {
     SyncCancel,
     SyncPrepare {
         location: String,
+        #[serde(default)] download_only: bool,
         #[serde(default)] head: Option<credpivot_core::sync::Head>,
         #[serde(default)] remote_ovb: Option<String>,
         #[serde(default)] strategy: Option<String>,

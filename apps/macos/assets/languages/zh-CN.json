@@ -11313,6 +11313,41 @@
         "sync.rs"
       ]
     },
+    "sync.status.writesPaused": {
+      "source": "写入已暂停。已启用的下载仍可使用；重新测试通过并保存后可恢复写入。",
+      "translation": "写入已暂停。已启用的下载仍可使用；重新测试通过并保存后可恢复写入。",
+      "description": "WebDAV 并发写入或回读检查异常后的连接状态。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.status.writeJournalUnavailable": {
+      "source": "无法读取本机 WebDAV 探测记录，写入已暂停。仍可下载或断开连接。",
+      "translation": "无法读取本机 WebDAV 探测记录，写入已暂停。仍可下载或断开连接。",
+      "description": "Android WebDAV 探测记录不可读时的连接状态。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.status.pendingWritesPaused": {
+      "source": "本地改动已保留，等待恢复写入后上传。",
+      "translation": "本地改动已保留，等待恢复写入后上传。",
+      "description": "WebDAV 写入暂停期间的待上传状态。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.status.downloadChecked": {
+      "source": "下载检查完成，未上传。",
+      "translation": "下载检查完成，未上传。",
+      "description": "WebDAV 写入暂停期间完成只读同步。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.actions.retestWrites": {
+      "source": "重新测试连接",
+      "translation": "重新测试连接",
+      "description": "打开 WebDAV 连接设置，允许复测写入保护。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.actions.now": {
       "source": "手动同步",
       "translation": "手动同步",

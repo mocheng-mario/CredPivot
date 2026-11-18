@@ -21,6 +21,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get scopesChanged => scopeDraft != null && !sameSyncScopes(scopeDraft!, policy);
   bool get vaultDownload => scopeEnabled(policy, 'vault', 'download');
   bool get vaultUpload => scopeEnabled(policy, 'vault', 'upload');
+  bool get writesPaused => settings['writes_paused'] == true;
+  bool get canUploadVault => vaultUpload && !writesPaused;
   bool get anyDownload => syncScopeNames.keys.any((kind) => scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   bool get settingsDownload => syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   Map<String, dynamic>? _remote;
@@ -166,6 +168,11 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       settingsNotice = '';
       _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
       _retryAfter = _serverRetryAfter;
+    }
+    if (writesPaused != (nextSettings['writes_paused'] == true)) {
+      preview = {};
+      _attention = false;
+      lastResult = '';
     }
     settings = nextSettings;
     policy = nextPolicy;
@@ -354,6 +361,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       'location': settings['location'],
       'head': source['head'],
       'remote_ovb': source['remote_ovb'],
+      if (writesPaused) 'download_only': true,
       if (strategy != null) 'strategy': strategy,
       'remote_password': remotePassword
     });
@@ -364,7 +372,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> prepareInitial(String strategy, String remotePassword) =>
       _run((epoch) async {
         try {
-          if (vaultUpload) await _native('webdavProbe');
+          if (canUploadVault) await _native('webdavProbe');
           if (epoch == _epoch) {
             await _prepare(epoch,
                 strategy: strategy, remotePassword: remotePassword);
@@ -525,7 +533,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (epoch == _epoch) await refresh();
     if (epoch != _epoch || !unlocked) return;
     // 仅在远端发布/确认和状态刷新完成后展示成功；清理失败另行提示。
-    lastResult = tr(result['no_upload'] == true && result['changed'] != true
+    lastResult = tr(writesPaused ? 'sync.status.downloadChecked' : result['no_upload'] == true && result['changed'] != true
         ? 'sync.result.upToDate'
         : 'sync.result.completed');
     notifyListeners();
@@ -533,7 +541,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (epoch == _epoch &&
         unlocked &&
         connected &&
-        vaultUpload &&
+        canUploadVault &&
         status['pending_upload'] == false &&
         cleanupHead is Map &&
         cleanupTag is String) {
@@ -576,7 +584,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         settingsNotice = [if (failed.isNotEmpty) tr('settings.sync.failed', args: {'files': failed}),
           if (newer.isNotEmpty) tr('sync.scope.localNewer', args: {'files': newer})].join('\n');
         AgentBridge.notifySettingsChanged();
-        if (lastResult.isEmpty && failed.isEmpty) lastResult = tr('sync.scope.settingsDone');
+        if (lastResult.isEmpty && failed.isEmpty) {
+          lastResult = tr(writesPaused ? 'sync.status.downloadChecked' : 'sync.scope.settingsDone');
+        }
       } catch (_) {
         if (epoch == _epoch && unlocked) settingsNotice = tr('settings.sync.unavailable');
       }
@@ -1158,7 +1168,10 @@ class WebDavSyncPage extends StatelessWidget {
 
   Future<void> _configure(BuildContext context) async {
     final values = await configurationDraft(context);
-    if (values == null) return;
+    if (values == null) {
+      await sync.refresh().catchError((Object _) {});
+      return;
+    }
     try {
       if (context.mounted) await sync.save(values);
     } finally { values['password'] = ''; }
@@ -1189,7 +1202,7 @@ class WebDavSyncPage extends StatelessWidget {
                                   onChanged: (value) =>
                                       setLocal(() => strategy = value),
                                   child: Column(children: [
-                                    for (final value in (sync.vaultUpload ? ['remote', 'local', 'merge'] : ['merge'])) ...[
+                                    for (final value in (sync.canUploadVault ? ['remote', 'local', 'merge'] : ['merge'])) ...[
                                       RadioListTile<String>(
                                           value: value,
                                           contentPadding: EdgeInsets.zero,
@@ -1631,6 +1644,15 @@ class WebDavSyncPage extends StatelessWidget {
                                   ? 'sync.status.automatic'
                                   : 'sync.status.paused')
                               : 'sync.status.notConnected'),
+                          if (sync.writesPaused) ...[
+                            const SizedBox(height: 12),
+                            AppNotice(tr(sync.settings['write_pause_reason'] == 'sync.errors.probeJournal'
+                                ? 'sync.status.writeJournalUnavailable' : 'sync.status.writesPaused')),
+                            Align(alignment: Alignment.centerLeft, child: OutlinedButton(
+                              onPressed: !sync.unlocked || sync.busy ? null : () => sync.interact(() => _configure(context)),
+                              child: const LText('sync.actions.retestWrites'),
+                            )),
+                          ],
                           if (sync.hasPreview) ...[
                             const SizedBox(height: 10),
                             const LText('sync.status.previewPending')
@@ -1661,7 +1683,7 @@ class WebDavSyncPage extends StatelessWidget {
                           if (sync.configured) ...[
                             const SizedBox(height: 16),
                             if (!sync.anyDownload) const LText('sync.scope.none'),
-                            if (sync.status['local_changes_retained'] == true) const LText('sync.scope.retained'),
+                            if (!sync.writesPaused && sync.status['local_changes_retained'] == true) const LText('sync.scope.retained'),
                             const SizedBox(height: 10),
                             if (!sync.connected && sync.vaultDownload) ...[
                               const SizedBox(height: 10),
@@ -1677,9 +1699,10 @@ class WebDavSyncPage extends StatelessWidget {
                                 (sync.status['remote_host_name']?.toString() ?? '').isEmpty
                                   ? tr('sync.host.unknown') : sync.status['remote_host_name']}),
                             ],
-                            if (sync.status['pending_upload'] == true) ...[
+                            if (sync.status['pending_upload'] == true ||
+                                (sync.writesPaused && sync.status['local_changes_retained'] == true)) ...[
                               const SizedBox(height: 8),
-                              const LText('sync.status.pending')
+                              LText(sync.writesPaused ? 'sync.status.pendingWritesPaused' : 'sync.status.pending')
                             ],
                           ],
                           const SizedBox(height: 20),
@@ -1732,7 +1755,7 @@ class WebDavSyncPage extends StatelessWidget {
                           const SizedBox(height: 12),
                         ],
                         OutlinedButton.icon(
-                          onPressed: sync.busy ? null : () => sync.interact(() async {
+                          onPressed: sync.busy || sync.writesPaused ? null : () => sync.interact(() async {
                             if (await requireTouchId(context, reason: 'sync.template.upload')) {
                               await sync.publishTemplate();
                             }

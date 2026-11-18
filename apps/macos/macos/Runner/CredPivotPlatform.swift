@@ -222,7 +222,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
   // 能力只缓存于当前解锁会话，切换服务器或重新启动后必须重新探测。
   private var writeCapabilities: WriteCapabilities?
   private var testedDraft: (identity: String, capabilities: WriteCapabilities?)?
-  // 记录已经观察到的双成功，重启或自动重试都不能清除它。
+  // 记录已经观察到的并发异常，重启或自动重试都不能清除它。
   private let blockedWritesKey = "credpivot.webdav.blockedWrites"
   private lazy var blockedWrites = Set(UserDefaults.standard.stringArray(forKey:blockedWritesKey) ?? [])
   private var cleanupLocation = ""
@@ -676,9 +676,9 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     if blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
       throw WebDAVFailure("sync.errors.probeMatchConcurrent", stage:"matchConcurrent")
     }
-    var bothWritesAccepted = false
+    var unsafeWrites = false
     // 先清理本次探测目录，再暂停这条连接的后续写入。
-    defer { if bothWritesAccepted { setWritesBlocked(true,location:location) } }
+    defer { if unsafeWrites { setWritesBlocked(true,location:location) } }
     var parent = config
     parent["root"] = server
     // 服务器入口必须存在；仅逐级创建用户指定的相对目录，不猜测 /dav 等服务路径。
@@ -790,7 +790,6 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         let (a,b) = await (one,two)
         let success = [200,201,204]
         let aWon = success.contains(a.status), bWon = success.contains(b.status)
-        bothWritesAccepted = (200...299).contains(a.status) && (200...299).contains(b.status)
         var readbackStatus = 0, matched = false, passed = false
         defer {
           CredPivotRustFFI.logWebDAVConcurrentProbe(a.status,b.status,a.elapsed,b.elapsed,
@@ -799,12 +798,14 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         if let failure = [a.failure,b.failure].compactMap({ $0 }).first(where: { $0.status == 429 }) ?? a.failure ?? b.failure {
           throw failure
         }
+        unsafeWrites = aWon == bWon || (aWon ? b.status : a.status) != 412
         let concurrent: WebDAVTransfer.Reply
         do { concurrent = try await request(config,path,limit:1024) }
         catch let failure as WebDAVFailure { readbackStatus = failure.status ?? 0; throw failure }
         readbackStatus = concurrent.response.statusCode
         matched = aWon != bWon && readbackStatus == 200 && concurrent.data == (aWon ? first : third)
-        passed = matched && (aWon ? b.status : a.status) == 412
+        unsafeWrites = unsafeWrites || !matched
+        passed = !unsafeWrites
         guard passed else {
           throw WebDAVFailure("sync.errors.probeMatchConcurrent", statuses:[a.status,b.status])
         }
@@ -955,7 +956,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
             let head = try JSONSerialization.jsonObject(with:reply.data) as? [String: Any] else { throw WebDAVFailure("sync.errors.format") }
       let tag: String?
       let canUpload = try scopeAllowed(config,writing:true)
-      if config["_bootstrap_read_only"] as? Bool == true || !canUpload { tag = try? etag(reply) }
+      if config["_bootstrap_read_only"] as? Bool == true || !canUpload || blockedWrites.contains(config["location"] as? String ?? "") { tag = try? etag(reply) }
       else { tag = try etag(reply) }
       let path = try validSnapshot(head)
       let snapshot = try await request(config,path,limit:maxSnapshot)
@@ -1465,6 +1466,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       guard let document else { return ["failed":[]] }
       let data = try JSONSerialization.data(withJSONObject:document,options:[.sortedKeys])
       if let remoteDocument, data == (try JSONSerialization.data(withJSONObject:remoteDocument,options:[.sortedKeys])) { return ["failed":[]] }
+      if blockedWrites.contains(config["location"] as? String ?? "") { return ["failed":[],"local_newer":["browser"]] }
       guard try scopeAllowed(config,writing:true) else { return ["failed":[],"local_newer":remoteDocument == nil ? [] : ["browser"]] }
       try await putSettings(config,path:path,data:data,remote:remote)
       return ["failed":[]]
@@ -1502,7 +1504,10 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     } else if !unlocked() { result(FlutterError(code:"locked",message:NativePresentation.tr("sync.errors.locked"),details:nil)); return }
     if call.method == "webdavSettings" {
       var value = settings() ?? [:]
-      if let location = value["location"] as? String { value["password_saved"] = (try? password(location)) != nil }
+      if let location = value["location"] as? String {
+        value["password_saved"] = (try? password(location)) != nil
+        value["writes_paused"] = blockedWrites.contains(location)
+      }
       result(value); return
     }
     guard !busy else { result(FlutterError(code:"sync_busy",message:NativePresentation.tr("sync.errors.busy"),details:nil)); return }
@@ -1611,6 +1616,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
           }
           var saved = next
           saved["password_saved"] = true
+          saved["writes_paused"] = blockedWrites.contains(location)
           result(saved); return
         }
         guard var config = settings() else { throw WebDAVFailure("sync.errors.configuration") }
