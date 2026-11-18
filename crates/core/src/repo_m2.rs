@@ -759,9 +759,9 @@ pub fn generate_ssh_key_with_options_in_partition(
     group_id: Option<&str>, comment: &str, sign_policy: &str, git_rules: &[String],
 ) -> Result<SshKeyListRow> {
     crate::partitions::require(conn, partition_id)?;
-    let label=label.trim(); let comment=comment.trim();
+    let label=label.trim();
     if label.is_empty() || label.len()>200 || label.chars().any(char::is_control) { return Err(CoreError::format("ssh.errors.name")); }
-    if comment.chars().count()>256 || comment.chars().any(char::is_control) { return Err(CoreError::format("ssh.errors.comment")); }
+    let comment = validate_ssh_public_comment(comment)?;
     if !matches!(sign_policy,""|"session"|"confirm"|"biometric") { return Err(CoreError::format("ssh.errors.policy")); }
     use ed25519_dalek::SigningKey;
     use rand::rngs::OsRng;
@@ -784,6 +784,14 @@ pub fn generate_ssh_key_with_options_in_partition(
     })
 }
 
+pub(crate) fn validate_ssh_public_comment(comment: &str) -> Result<&str> {
+    let comment = comment.trim();
+    if comment.chars().count() > 256 || comment.chars().any(char::is_control) {
+        return Err(CoreError::format("ssh.errors.comment"));
+    }
+    Ok(comment)
+}
+
 fn ssh_ed25519_wire_blob(key_bytes: &[u8; 32]) -> Vec<u8> {
     let mut blob = Vec::new();
     let type_name = b"ssh-ed25519";
@@ -799,7 +807,11 @@ pub fn format_ssh_ed25519_openssh(key_bytes: &[u8; 32], comment: &str) -> String
         &base64::engine::general_purpose::STANDARD,
         ssh_ed25519_wire_blob(key_bytes),
     );
-    format!("ssh-ed25519 {b64} {comment}")
+    if comment.is_empty() {
+        format!("ssh-ed25519 {b64}")
+    } else {
+        format!("ssh-ed25519 {b64} {comment}")
+    }
 }
 
 pub fn insert_totp(

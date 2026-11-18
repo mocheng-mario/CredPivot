@@ -90,6 +90,8 @@ pub enum VaultAction {
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
+        ssh_public_comment: Option<String>,
+        #[serde(default)]
         password_active_since_ms: Option<i64>,
         // 缺省保留原分组；空字符串表示移出分组，避免旧客户端保存资料时清空归属。
         #[serde(default)]
@@ -896,14 +898,28 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
                 if let Some(uri) = origin { details.uris.push(UriRule { id: id(), uri, match_mode: "exact_origin".into() }); }
             }
             let since: Option<i64> = tx.query_row("SELECT password_active_since_ms FROM login_credentials WHERE item_id=?1", [&item_id], |r|r.get(0)).optional()?;
-            let (group,kind,partition):(Option<String>,String,String)=tx.query_row("SELECT group_id,kind,partition_id FROM items WHERE id=?1",[&item_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            json!({"item_id":item_id,"details":details,"current_revision":rev,"password_active_since_ms":since,"group_id":group,"kind":kind,"partition_id":partition})
+            let (group, kind, partition, title): (Option<String>, String, String, String) = tx.query_row(
+                "SELECT group_id,kind,partition_id,title FROM items WHERE id=?1",
+                [&item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            let mut result = json!({"item_id":item_id,"details":details,"current_revision":rev,"password_active_since_ms":since,"group_id":group,"kind":kind,"partition_id":partition,"title":title});
+            if kind == "ssh_key" {
+                let public: String = tx.query_row(
+                    "SELECT public_openssh FROM ssh_keys WHERE item_id=?1",
+                    [&item_id],
+                    |r| r.get(0),
+                )?;
+                result["ssh_public_comment"] = json!(public.splitn(3, ' ').nth(2).unwrap_or(""));
+            }
+            result
         }
         ItemDetailsSave {
             item_id,
             expected_revision,
             mut details,
             title,
+            ssh_public_comment,
             password_active_since_ms,
             group_id,
         } => {
@@ -915,7 +931,8 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             details.uris = stored.uris;
             details.linked_mfa_ids = stored.linked_mfa_ids;
             details.related_item_ids.clear();
-            if tx.query_row("SELECT kind FROM items WHERE id=?1", [&item_id], |row| row.get::<_, String>(0))? == "login" {
+            let kind: String = tx.query_row("SELECT kind FROM items WHERE id=?1", [&item_id], |r| r.get(0))?;
+            if kind == "login" {
                 details.mfa_state = if crate::associations::mfa_enabled(&tx, &item_id)? { "enabled" } else { "disabled" }.into();
                 details.linked_mfa_ids.clear();
             }
@@ -951,17 +968,48 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             details.tags.sort();
             details.tags.dedup();
             if let Some(title) = title {
-                let kind: String =
-                    tx.query_row("SELECT kind FROM items WHERE id=?1", [&item_id], |r| {
-                        r.get(0)
-                    })?;
-                if kind != "secure_note" || title.trim().is_empty() || title.len() > 500 {
+                if kind == "ssh_key" {
+                    let label = title.trim();
+                    if label.is_empty() || label.len() > 200 || label.chars().any(char::is_control) {
+                        return Err(CoreError::format("ssh.errors.name"));
+                    }
+                    if tx.execute("UPDATE ssh_keys SET label=?1 WHERE item_id=?2", params![label, item_id])? != 1 {
+                        return Err(CoreError::format("SSH 密钥不存在"));
+                    }
+                } else if kind != "secure_note" || title.trim().is_empty() || title.len() > 500 {
                     return Err(CoreError::format("笔记标题无效"));
                 }
                 tx.execute(
                     "UPDATE items SET title=?1 WHERE id=?2",
                     params![title.trim(), item_id],
                 )?;
+            }
+            let mut result = json!({"updated":true});
+            if let Some(comment) = ssh_public_comment {
+                if kind != "ssh_key" {
+                    return Err(CoreError::format("ssh.errors.comment"));
+                }
+                let comment = crate::repo_m2::validate_ssh_public_comment(&comment)?;
+                let (key_id, public): (String, String) = tx.query_row(
+                    "SELECT id,public_openssh FROM ssh_keys WHERE item_id=?1",
+                    [&item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let mut parts = public.splitn(3, ' ');
+                if parts.next() != Some("ssh-ed25519") {
+                    return Err(CoreError::format("SSH 公钥格式无效"));
+                }
+                let blob = parts.next()
+                    .filter(|blob| !blob.is_empty() && !blob.contains(char::is_whitespace))
+                    .ok_or_else(|| CoreError::format("SSH 公钥格式无效"))?;
+                let mut public = format!("ssh-ed25519 {blob}");
+                if !comment.is_empty() {
+                    public.push(' ');
+                    public.push_str(comment);
+                }
+                tx.execute("UPDATE ssh_keys SET public_openssh=?1 WHERE id=?2", params![public, key_id])?;
+                result["ssh_key_id"] = json!(key_id);
+                result["ssh_public_comment"] = json!(comment);
             }
             if let Some(since) = password_active_since_ms {
                 validate_password_active_since(since)?;
@@ -982,7 +1030,7 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             for table in ["login_credentials", "totp_credentials", "ssh_keys", "recovery_code_items", "server_login_profiles"] {
                 tx.execute(&format!("UPDATE {table} SET current_revision=?1,updated_at_ms=?2 WHERE item_id=?3"), params![revision,now_ms(),item_id])?;
             }
-            json!({"updated":true})
+            result
         }
         NoteCreate { title, text } => {
             if title.trim().is_empty() || title.len() > 500 || text.len() > 1_000_000 {

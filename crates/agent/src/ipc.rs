@@ -1609,6 +1609,13 @@ async fn handle_request_inner(
             match result {
                 Ok(payload) => {
                     if revoke_ssh { v.ssh_authorization.clear(); }
+                    if let (Some(key_id), Some(comment)) = (
+                        payload["ssh_key_id"].as_str(), payload["ssh_public_comment"].as_str(),
+                    ) {
+                        if v.ssh_signing_key_id.as_deref() == Some(key_id) {
+                            v.ssh_signing_key_comment = comment.to_string();
+                        }
+                    }
                     AgentResponse::ok(payload)
                 }
                 Err(credpivot_core::CoreError::Conflict) => AgentResponse::err("conflict", "记录已改变，请刷新重试"),

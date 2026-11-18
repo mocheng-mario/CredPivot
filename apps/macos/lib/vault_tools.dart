@@ -297,8 +297,12 @@ class _ItemDetailsDialog extends StatefulWidget {
 class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
   late final Map<String, dynamic> details = Map<String, dynamic>.from(
       widget.data['details'] is Map ? widget.data['details'] as Map : const {});
-  late final title =
-      TextEditingController(text: widget.row['title']?.toString() ?? '');
+  bool get isSshKey => widget.row['kind'] == 'ssh_key';
+  late final String initialTitle =
+      (isSshKey ? widget.data['title'] : widget.row['title'])?.toString() ?? '';
+  late final title = TextEditingController(text: initialTitle);
+  late final String initialSshComment = widget.data['ssh_public_comment']?.toString() ?? '';
+  late final sshComment = TextEditingController(text: initialSshComment);
   late final notes =
       TextEditingController(text: details['notes']?.toString() ?? '');
   late final gitRules = TextEditingController(text: (details['ssh_git_rules'] as List? ?? []).join('\n'));
@@ -321,7 +325,7 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
   String message = '';
   bool closing = false, confirmingDiscard = false;
   late final String initialSnapshot;
-  String snapshot() => jsonEncode([title.text,notes.text,tags.text,category.text,history.text,reminder.text,fields,activeSince,details['favorite'],details['mfa_state'],details['ssh_sign_policy'],groupId,gitRules.text]);
+  String snapshot() => jsonEncode([title.text,sshComment.text,notes.text,tags.text,category.text,history.text,reminder.text,fields,activeSince,details['favorite'],details['mfa_state'],details['ssh_sign_policy'],groupId,gitRules.text]);
   @override
   void initState() { super.initState(); initialSnapshot = snapshot(); }
   Future<void> cancel() async {
@@ -334,7 +338,7 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
   }
   @override
   void dispose() {
-    for (final c in [title, notes, tags, category, history, reminder, gitRules]) {
+    for (final c in [title, sshComment, notes, tags, category, history, reminder, gitRules]) {
       c.dispose();
     }
     super.dispose();
@@ -359,7 +363,10 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
             'action': 'item_details_save',
             'item_id': widget.row['item_id'] ?? widget.row['id'],
             'expected_revision': widget.data['current_revision'],
-            if (widget.row['kind'] == 'secure_note') 'title': title.text,
+            if (widget.row['kind'] == 'secure_note' ||
+                (isSshKey && title.text != initialTitle)) 'title': title.text,
+            if (isSshKey && sshComment.text != initialSshComment)
+              'ssh_public_comment': sshComment.text,
             if (isLogin) 'password_active_since_ms': activeSince,
             'group_id': groupId ?? '',
             'details': {
@@ -382,8 +389,11 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
       AgentBridge.notifyVaultChanged();
       if (mounted) { closing = true; Navigator.pop(context); }
     } catch (e) {
-      if (mounted)
-        setState(() => message = e is AgentException ? e.message : tr('vaultTools.save.message.item2'));
+      if (mounted) {
+        setState(() => message = e is AgentException
+            ? (isSshKey ? tr(e.message.replaceFirst(RegExp(r'^invalid format: '), '')) : e.message)
+            : tr('vaultTools.save.message.item2'));
+      }
     } finally {
       if (mounted && !closing) setState(() => busy = false);
     }
@@ -392,7 +402,7 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
   @override
   Widget build(BuildContext context) => PopScope(canPop: false, onPopInvokedWithResult: (didPop, _) { if (!didPop) cancel(); }, child: AppEditDialog(
           title: LText(
-              'credentials.details.title', args: {'title': widget.row['title'] ?? widget.row['display_name'] ?? ''}),
+              'credentials.details.title', args: {'title': isSshKey ? initialTitle : widget.row['title'] ?? widget.row['display_name'] ?? ''}),
           content: SizedBox(
               width: appEditDialogWidth(context),
               height: Theme.of(context).platform == TargetPlatform.android ? null : MediaQuery.sizeOf(context).height * .6,
@@ -406,9 +416,13 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
                         for (final group in widget.groups) DropdownMenuItem(value: group['id'] as String,
                           child: Text(credentialGroupLabel(group), overflow: TextOverflow.ellipsis))],
                       onChanged: busy ? null : (value) => setState(() => groupId = value))),
-                    if (widget.row['kind'] == 'secure_note')
-                      AppFieldRow(label: tr('common.title'), child: TextField(
+                    if (isSshKey || widget.row['kind'] == 'secure_note')
+                      AppFieldRow(label: tr(isSshKey ? 'common.name' : 'common.title'), child: TextField(
                           controller: title,
+                          decoration: InputDecoration())),
+                    if (isSshKey)
+                      AppFieldRow(label: tr('ssh.create.comment'), help: tr('ssh.create.commentHelp'), child: TextField(
+                          controller: sshComment, maxLength: 256,
                           decoration: InputDecoration())),
                     AppFieldRow(label: tr('vaultTools.build.text.item10'),
                       child: Align(alignment: Alignment.centerLeft, child: Switch(
