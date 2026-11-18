@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'agent_bridge.dart';
@@ -957,6 +958,10 @@ Future<void> importBitwardenWithPreview(BuildContext context) async {
 Future<void> _importBitwardenWithPreview(BuildContext context) async {
   final path = await AgentBridge.pickOpenFile();
   if (path == null || !context.mounted) return;
+  final partitions = (await AgentBridge.manage({'action': 'partition_list'}))['partitions'] as List;
+  if (!context.mounted) return;
+  var partition = partitions.any((p) => p['id'] == AgentBridge.activePartitionId)
+      ? AgentBridge.activePartitionId : AgentBridge.personalPartitionId;
   final password = TextEditingController(), namespace = TextEditingController(text: 'personal');
   var busy = false;
   var error = '';
@@ -967,6 +972,10 @@ Future<void> _importBitwardenWithPreview(BuildContext context) async {
         title: const LText('vaultTools.importBitwardenWithPreview.text'),
         content: SizedBox(width: appEditDialogWidth(ctx), child: Column(mainAxisSize: MainAxisSize.min, children: appFormFields([
           const LText('vaultTools.importBitwardenWithPreview.text.item2'),
+          AppFieldRow(label: tr('import.google.partition'), child: DropdownButtonFormField<String>(
+            value: partition, isExpanded: true,
+            items: [for (final p in partitions) DropdownMenuItem(value: p['id'].toString(), child: Text(p['name'].toString()))],
+            onChanged: busy ? null : (value) => update(() => partition = value ?? partition))),
           AppFieldRow(label: tr('vaultTools.importBitwardenWithPreview.text.item3'), child: TextField(controller: namespace, enabled: !busy, decoration: InputDecoration())),
           AppFieldRow(label: tr('vaultTools.importBitwardenWithPreview.text.item4'), child: TextField(controller: password, enabled: !busy, obscureText: true, decoration: InputDecoration())),
           if (error.isNotEmpty) LText(error),
@@ -976,7 +985,7 @@ Future<void> _importBitwardenWithPreview(BuildContext context) async {
           FilledButton(onPressed: busy ? null : () async {
             update(() { busy = true; error = ''; });
             try {
-              final value = await vaultAction(ctx, {'action':'bitwarden_preview','path':path,'password':password.text,'namespace':namespace.text});
+              final value = await vaultAction(ctx, {'action':'bitwarden_preview','path':path,'password':password.text,'namespace':namespace.text,'partition_id':partition});
               if (ctx.mounted) Navigator.pop(ctx,value);
             } catch (e) { if (ctx.mounted) update(() { error = e is AgentException ? e.message : tr('vaultTools.importBitwardenWithPreview.message'); busy = false; }); }
           }, child: LText(busy ? tr('vaultTools.importBitwardenWithPreview.text.item5') : tr('vaultTools.importBitwardenWithPreview.text.item6'))),
@@ -993,6 +1002,7 @@ Future<void> _importBitwardenWithPreview(BuildContext context) async {
       builder: (ctx) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
         title: const LText('vaultTools.importBitwardenWithPreview.text.item7'),
         content: SizedBox(width: appEditDialogWidth(ctx), height: 440, child: Column(children: [
+          Text('${tr('import.google.partition')}：${partitions.firstWhere((p) => p['id'] == partition)['name']}'),
           const LText('vaultTools.importBitwardenWithPreview.text.item8'),
           if (error.isNotEmpty) LText(error),
           if (busy) const LinearProgressIndicator(),
@@ -1012,7 +1022,7 @@ Future<void> _importBitwardenWithPreview(BuildContext context) async {
             update(() { busy = true; error = ''; });
             try {
               final value = await vaultAction(ctx, {'action':'bitwarden_import','path':path,'password':password.text,
-                'namespace':namespace.text,'choices':choices,'preview_token':preview['preview_token']}, confirmed:true);
+                'namespace':namespace.text,'partition_id':partition,'choices':choices,'preview_token':preview['preview_token']}, confirmed:true);
               AgentBridge.notifyVaultChanged();
               if (ctx.mounted) Navigator.pop(ctx,value);
             } catch (e) { if (ctx.mounted) update(() { error = e is AgentException ? e.message : tr('vaultTools.importBitwardenWithPreview.message.item2'); busy = false; }); }
@@ -1288,106 +1298,91 @@ Future<void> copyTotpCode(BuildContext context, String id) async {
   }
 }
 
-Future<String?> generatePasswordDialog(BuildContext context) async {
-  return showDialog<String>(
-      context: context, builder: (_) => const _PasswordGeneratorDialog());
+Future<String?> generatePasswordDialog(BuildContext context, {bool selectPassword = true}) async {
+  return showDialog<String>(context: context,
+      builder: (_) => _PasswordGeneratorDialog(selectPassword: selectPassword));
 }
 
 class _PasswordGeneratorDialog extends StatefulWidget {
-  const _PasswordGeneratorDialog();
+  const _PasswordGeneratorDialog({required this.selectPassword});
+  final bool selectPassword;
   @override
-  State<_PasswordGeneratorDialog> createState() =>
-      _PasswordGeneratorDialogState();
+  State<_PasswordGeneratorDialog> createState() => _PasswordGeneratorDialogState();
 }
 
 class _PasswordGeneratorDialogState extends State<_PasswordGeneratorDialog> {
-  int length = 24;
-  bool symbols = true, excludeAmbiguous = true, busy = false;
-  String password = '';
-  Future<void> generate() async {
-    setState(() => busy = true);
-    try {
-      final result = await vaultAction(context, {
-        'action': 'generate_password',
-        'length': length,
-        'symbols': symbols,
-        'exclude_ambiguous': excludeAmbiguous
-      });
-      if (mounted) setState(() => password = result['password'].toString());
-    } catch (e) {
-      vaultMessage(context, e);
-    } finally {
-      if (mounted) setState(() => busy = false);
+  final _random = Random.secure();
+  int length = 24, minNumbers = 1, minSymbols = 1;
+  bool uppercase = true, lowercase = true, numbers = true, symbols = true, excludeAmbiguous = true;
+  String password = '', error = '';
+
+  @override
+  void initState() { super.initState(); generate(); }
+
+  void generate() {
+    final groups = [
+      (enabled: lowercase, pool: excludeAmbiguous ? 'abcdefghijkmnpqrstuvwxyz' : 'abcdefghijklmnopqrstuvwxyz', minimum: 1),
+      (enabled: uppercase, pool: excludeAmbiguous ? 'ABCDEFGHJKLMNPQRSTUVWXYZ' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', minimum: 1),
+      (enabled: numbers, pool: excludeAmbiguous ? '23456789' : '0123456789', minimum: minNumbers),
+      (enabled: symbols, pool: '!@#\$%^&*_-+=?', minimum: minSymbols),
+    ].where((group) => group.enabled).toList();
+    error = ''; password = '';
+    if (groups.isEmpty) { error = tr('passwordGenerator.categoryRequired'); return; }
+    if (groups.fold(0, (count, group) => count + group.minimum) > length) {
+      error = tr('passwordGenerator.minimumTooLarge'); return;
     }
+    final result = <String>[];
+    for (final group in groups) {
+      for (var i = 0; i < group.minimum; i++) { result.add(group.pool[_random.nextInt(group.pool.length)]); }
+    }
+    final pool = groups.map((group) => group.pool).join();
+    while (result.length < length) { result.add(pool[_random.nextInt(pool.length)]); }
+    result.shuffle(_random);
+    password = result.join();
   }
+
+  Widget toggle(String key, bool value, ValueChanged<bool> change) => SwitchListTile(
+    contentPadding: EdgeInsets.zero, title: LText(key), value: value,
+    onChanged: (v) => setState(() { change(v); generate(); }));
+
+  Widget minimum(String key, int value, bool enabled, ValueChanged<int> change) => AppFieldRow(
+    label: tr(key), child: DropdownButtonFormField<int>(value: value,
+      items: [for (var n = 0; n <= 9; n++) DropdownMenuItem(value: n, child: Text('$n'))],
+      onChanged: !enabled ? null : (v) => setState(() { change(v!); generate(); })));
 
   @override
   Widget build(BuildContext context) => AppEditDialog(
-          title: const LText('vaultTools.build.text.item60'),
-          content: SizedBox(
-              width: appEditDialogWidth(context),
-              child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-                LText('passwordGenerator.length', args: {'length': length}),
-                Slider(
-                    value: length.toDouble(),
-                    min: 12,
-                    max: 128,
-                    divisions: 116,
-                    label: length.toString(),
-                    onChanged: busy
-                        ? null
-                        : (v) => setState(() {
-                              length = v.round();
-                              password = '';
-                            })),
-                AppFieldRow(label: tr('vaultTools.build.text.item62'),
-                  child: Align(alignment: Alignment.centerLeft, child: Switch(
-                    value: symbols,
-                    onChanged: busy
-                        ? null
-                        : (v) => setState(() {
-                              symbols = v;
-                              password = '';
-                            })))),
-                AppFieldRow(label: tr('vaultTools.build.text.item63'),
-                  child: Align(alignment: Alignment.centerLeft, child: Switch(
-                    value: excludeAmbiguous,
-                    onChanged: busy
-                        ? null
-                        : (v) => setState(() {
-                              excludeAmbiguous = v;
-                              password = '';
-                            })))),
-                if (password.isNotEmpty)
-                  SelectableText(password,
-                      style: const TextStyle(fontFamily: 'monospace')),
-                const SizedBox(height: 12),
-                FilledButton(
-                    onPressed: busy ? null : generate,
-                    child: const LText('credentials.cancel.text.item6'))
-              ]))),
-          actions: [
-            TextButton(
-                onPressed: busy ? null : () => Navigator.pop(context),
-                child: const LText('common.cancel')),
-            TextButton(
-                onPressed: password.isEmpty || busy
-                    ? null
-                    : () async {
-                        try {
-                          final session = await AgentBridge.clipboardSession();
-                          if (!mounted) return;
-                          if (await requireTouchId(context, reason: tr('vaultTools.build.reason.item4')))
-                            await AgentBridge.copyConcealed(password, session: session);
-                        } catch (error) { vaultMessage(context, error); }
-                      },
-                child: const LText('common.copy')),
-            FilledButton(
-                onPressed: password.isEmpty || busy
-                    ? null
-                    : () => Navigator.pop(context, password),
-                child: const LText('vaultTools.build.text.item64'))
-          ]);
+    title: const LText('vaultTools.build.text.item60'),
+    content: SizedBox(width: appEditDialogWidth(context), child: SingleChildScrollView(
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (password.isNotEmpty) SelectableText(password, style: const TextStyle(fontFamily: 'monospace', fontSize: 20)),
+        if (error.isNotEmpty) AppNotice(error),
+        LText('passwordGenerator.length', args: {'length': length}),
+        Slider(value: length.toDouble(), min: 5, max: 128, divisions: 123,
+          label: length.toString(), onChanged: (v) => setState(() { length = v.round(); generate(); })),
+        toggle('passwordGenerator.uppercase', uppercase, (v) => uppercase = v),
+        toggle('passwordGenerator.lowercase', lowercase, (v) => lowercase = v),
+        toggle('passwordGenerator.numbers', numbers, (v) => numbers = v),
+        toggle('vaultTools.build.text.item62', symbols, (v) => symbols = v),
+        toggle('vaultTools.build.text.item63', excludeAmbiguous, (v) => excludeAmbiguous = v),
+        minimum('passwordGenerator.minNumbers', minNumbers, numbers, (v) => minNumbers = v),
+        minimum('passwordGenerator.minSymbols', minSymbols, symbols, (v) => minSymbols = v),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(onPressed: () => setState(generate), icon: const Icon(Icons.refresh),
+          label: const LText('passwordGenerator.regenerate')),
+      ]))),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.close')),
+      TextButton(onPressed: password.isEmpty ? null : () async {
+        try {
+          final session = await AgentBridge.clipboardSession();
+          if (!mounted) return;
+          await AgentBridge.copyConcealed(password, session: session);
+        } catch (e) { vaultMessage(context, e); }
+      }, child: const LText('common.copy')),
+      if (widget.selectPassword) FilledButton(onPressed: password.isEmpty ? null : () => Navigator.pop(context, password),
+        child: const LText('vaultTools.build.text.item64')),
+    ]);
 }
 
 Future<void> copySelectedCredential(BuildContext context, Map<String, dynamic> row) async {
@@ -1716,7 +1711,7 @@ class _CredentialSecurityReportState extends State<CredentialSecurityReport> {
       ConstrainedBox(constraints: const BoxConstraints(maxHeight: 360), child: ListView(shrinkWrap: true, children: [
         for (final row in rows.where((row) => filter == 'all' || (row['reasons'] as List).contains(filter))) ListTile(
           contentPadding: EdgeInsets.zero, title: Text(row['title']?.toString() ?? ''),
-          subtitle: LText((row['reasons'] as List).map((value) => tr(labels[value] ?? value.toString())).join(' · ')),
+          subtitle: Text([row['partition_name'], (row['reasons'] as List).map((value) => tr(labels[value] ?? value.toString())).join(' · ')].where((v) => v != null && v != '').join(' · ')),
           onTap: () => openCredentialActions(context,row),
           trailing: PopupMenuButton<String>(tooltip: tr('vaultTools.build.text.item47'), onSelected: (action) => openCredentialActions(context,row,action:action),
             itemBuilder: (_) => const [

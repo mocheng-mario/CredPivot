@@ -19,6 +19,7 @@ pub mod git_ssh;
 mod ssh_session;
 mod terminal_connect;
 mod vault_session;
+mod vault_bundle;
 mod sync;
 
 pub use client::{call_agent, call_in_process};

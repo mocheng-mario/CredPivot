@@ -20,6 +20,7 @@ import 'settings_page.dart';
 import 'shortcuts_page.dart';
 import 'vault_tools.dart';
 import 'vault_transfer_tools.dart';
+import 'vault_bundle_tools.dart';
 import 'webdav_sync.dart';
 import 'sync_scopes.dart';
 import 'webdav_bootstrap.dart';
@@ -803,6 +804,9 @@ class _VaultHomePageState extends State<VaultHomePage> {
     if (_operationMessage.isNotEmpty) Padding(padding: const EdgeInsets.all(16), child: AppNotice(_operationMessage)),
     Wrap(spacing: 10, children: [
       TextButton(onPressed: _busy ? null : _openVaultDir, child: const LText('vaultTools.maintenance.switch')),
+      if (Platform.isMacOS) TextButton(onPressed: _busy ? null : () => _run(tr('bundle.import'), () async {
+        await showVaultBundleTool(context, importing: true); await _refreshStatus();
+      }), child: const LText('bundle.import')),
       TextButton(onPressed: _busy || _pendingRecoveryKey.isNotEmpty ? null : () => _run(tr('vaultTools.maintenance.importJson'), () async {
         await showVaultTransferTool(context, VaultTransferTool.importJson, onRecoveryKey: _retainRecoveryKey);
       }), child: const LText('vaultTools.maintenance.importJson')),
@@ -1264,6 +1268,16 @@ class _VaultHomePageState extends State<VaultHomePage> {
             child: Wrap(spacing: 10, runSpacing: 10, children: [
               OutlinedButton(onPressed: _busy ? null : _openVaultDir,
                 child: const LText('vaultTools.maintenance.switch')),
+              if (_unlocked) OutlinedButton.icon(onPressed: () => generatePasswordDialog(context, selectPassword: false),
+                icon: const Icon(Icons.auto_awesome), label: const LText('vaultTools.build.text.item60')),
+              if (Platform.isMacOS) ...[
+                if (_unlocked) OutlinedButton(onPressed: _busy ? null : () => _run(tr('bundle.export'), () async {
+                  await showVaultBundleTool(context, importing: false);
+                }), child: const LText('bundle.export')),
+                OutlinedButton(onPressed: _busy ? null : () => _run(tr('bundle.import'), () async {
+                  await showVaultBundleTool(context, importing: true); await _refreshStatus();
+                }), child: const LText('bundle.import')),
+              ],
               for (final tool in VaultTransferTool.values)
                 if (_unlocked || tool == VaultTransferTool.importJson)
                   OutlinedButton(onPressed: _busy || (_pendingRecoveryKey.isNotEmpty &&

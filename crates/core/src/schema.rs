@@ -105,6 +105,7 @@ CREATE TABLE import_mappings (
   source_digest TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (source_namespace, source_item_id)
 );
+CREATE INDEX idx_import_mappings_source_item ON import_mappings(source_item_id);
 
 CREATE TABLE server_login_profiles (
   id TEXT PRIMARY KEY NOT NULL,
@@ -266,7 +267,8 @@ pub fn ensure_runtime_extras(conn: &Connection) -> Result<()> {
         conn.execute_batch("ALTER TABLE recovery_code_items ADD COLUMN mfa_item_id TEXT")?;
     }
     conn.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_one_mfa ON recovery_code_items(mfa_item_id) WHERE mfa_item_id IS NOT NULL",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_one_mfa ON recovery_code_items(mfa_item_id) WHERE mfa_item_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_import_mappings_source_item ON import_mappings(source_item_id)",
     )?;
     Ok(())
 }

@@ -579,6 +579,25 @@ async function setInlineHidden(origin, hidden) {
   settings.fill.deny = settings.fill.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
   await writeBrowserSettings(settings);
 }
+async function fillGeneratedPassword(tabId, expected, password) {
+  if (typeof password !== 'string' || password.length < 5 || password.length > 128 || !expected || expected.targetKind === 'otp') {
+    return {ok:false,message:'生成的密码参数无效'};
+  }
+  const tab = await chrome.tabs.get(tabId);
+  const page = await requestPageContext(tabId, expected.targetId);
+  if (!tab.active || !(await chrome.windows.get(tab.windowId)).focused || tab.url !== expected.url ||
+      page.documentId !== expected.documentId || page.url !== expected.url || page.origin !== expected.origin ||
+      (expected.targetId && (!page.targetValid || page.targetId !== expected.targetId))) {
+    return {ok:false,message:'页面或目标输入框已改变，请重新打开生成器'};
+  }
+  if (!siteEnabled((await readBrowserSettings()).fill, page.origin)) return {ok:false,message:'此网站已关闭密码填充'};
+  try {
+    const result = await chrome.tabs.sendMessage(tabId, {type:'deliver_secret',mode:'generated_password',
+      document_id:page.documentId,origin:page.origin,url:page.url,target_id:['password','username'].includes(page.targetKind) ? page.targetId : undefined,password}, {frameId:0});
+    return result?.password_filled ? {ok:true} : {ok:false,message:'未找到可填写的密码框，或密码超过输入框长度限制'};
+  } finally { password = ''; }
+}
+
 async function handleInlineMessage(message, sender) {
   if (sender.id !== chrome.runtime.id) throw inlineError('来源未授权');
   const fromPopup = !sender.tab && sender.url?.split('#')[0] === chrome.runtime.getURL('popup.html');
@@ -609,6 +628,7 @@ async function handleInlineMessage(message, sender) {
     if (inlineSessions.size >= 8) throw inlineError('已有填充操作正在处理，请先关闭其他面板');
     const record = {token,tabId,windowId:tab.windowId,url:tab.url,origin:page.origin,
       chromeDocumentId:top?.documentId,documentId:page.documentId,targetId:page.targetId,panelDocumentId,
+      targetKind:page.targetKind,newPassword:page.newPassword === true,
       mode:page.targetKind === 'otp' ? 'otp' : 'login',expires:Date.now()+INLINE_TTL_MS,
       busy:false,cancelled:false,completed:false,autoUsed:true,panelReady:true,accountId:'',accounts:[],candidates:[]};
     inlineSessions.set(token,record);
@@ -636,6 +656,7 @@ async function handleInlineMessage(message, sender) {
     if (inlineSessions.size >= 8) throw inlineError('已有填充操作正在处理，请先关闭其他面板');
     const record = {token:uuid(),tabId:tab.id,windowId:tab.windowId,url:tab.url,origin:page.origin,
       chromeDocumentId:sender.documentId,documentId:page.documentId,targetId:page.targetId,
+      targetKind:page.targetKind,newPassword:page.newPassword === true,
       mode:page.targetKind === 'otp' ? 'otp' : 'login',expires:Date.now()+INLINE_TTL_MS,
       busy:false,cancelled:false,completed:false,autoUsed:false,accountId:'',accounts:[],candidates:[]};
     inlineSessions.set(record.token,record);
@@ -667,12 +688,22 @@ async function handleInlineMessage(message, sender) {
       await chrome.tabs.sendMessage(record.tabId,{type:'inline_ready',token:record.token},
         {frameId:0,...(record.chromeDocumentId ? {documentId:record.chromeDocumentId} : {})});
     }
-    return {ok:true,origin:record.origin};
+    return {ok:true,origin:record.origin,new_password:record.newPassword,target_kind:record.targetKind};
   }
   if (record.completed) throw inlineError('本次填充已完成，请继续操作网页');
   if (record.busy) throw inlineError('正在处理，请稍候');
   record.busy = true;
   try {
+    if (message.type === 'inline_generate_fill') {
+      await checkInline(record);
+      if (record.mode !== 'login') throw inlineError('请从密码输入框打开生成器');
+      let result;
+      try { result = await fillGeneratedPassword(record.tabId, record, message.password); }
+      finally { message.password = ''; }
+      if (!result.ok) throw inlineError(result.message);
+      record.completed = true;
+      return {ok:true,filled:true,message:'新密码已填入，请在网页确认并保存账号。'};
+    }
     if (message.type === 'inline_hide_site') {
       await checkInline(record); await setInlineHidden(record.origin,true);
       cancelInline(record); return {ok:true};
@@ -692,9 +723,9 @@ async function handleInlineMessage(message, sender) {
     }
     const firstLoad = ['inline_load','inline_connect'].includes(message.type) && !record.autoUsed;
     record.autoUsed = true;
-    // 只有一个无歧义候选才一次点击填充；关闭「唯一项直接使用」后始终由用户选择。
+    // 密码框保留生成器入口；其他位置只有一个无歧义候选时仍可直接填充。
     const single = usesSingleConfirmation(await readBrowserSettings());
-    if (single && firstLoad && record.candidates.length === 1 && !record.more &&
+    if (single && firstLoad && record.targetKind !== 'password' && record.candidates.length === 1 && !record.more &&
         (record.mode === 'login' || record.accounts.length === 0 || record.accountChoiceKnown)) {
       return await fillInline(record,record.candidates[0].id);
     }
@@ -887,6 +918,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       if (fromOptions && !["agent_status", "browser_settings_sync", "browser_settings_save"].includes(msg.type)) {
         sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
+      }
+      if (msg.type === 'generated_password_fill' && fromPopup) {
+        try { sendResponse(await fillGeneratedPassword(msg.tab_id, msg.context, msg.password)); }
+        finally { msg.password = ''; }
+        return;
       }
       if (msg.type === "browser_settings_save" && fromOptions) {
         if (!msg.expected_settings || typeof msg.expected_settings !== "object") {

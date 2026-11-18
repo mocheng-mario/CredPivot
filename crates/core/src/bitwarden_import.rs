@@ -160,13 +160,38 @@ fn mapping(
     conn: &Connection,
     namespace: &str,
     source: &str,
+    partition: &str,
 ) -> Result<Option<(String, String, String)>> {
-    Ok(conn.query_row("SELECT m.local_item_id,m.source_digest,i.current_revision FROM import_mappings m JOIN items i ON i.id=m.local_item_id WHERE m.source_namespace=?1 AND m.source_item_id=?2",params![namespace,source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+    let scoped = format!("{namespace}:partition:{partition}");
+    let partition_prefix = format!("{namespace}:partition:");
+    let item_prefix = format!("{namespace}:item:");
+    // 分区会迁移，归属以条目当前分区为准；历史命名空间仍用于识别同一来源。
+    let mut statement = conn.prepare("SELECT m.source_namespace,m.local_item_id,m.source_digest,i.current_revision FROM import_mappings m JOIN items i ON i.id=m.local_item_id WHERE m.source_item_id=?3 AND i.partition_id=?4 ORDER BY (m.source_namespace=(?2 || ':item:' || m.local_item_id)) DESC,(m.source_namespace=?1) DESC,(m.source_namespace=?2) DESC,m.source_namespace")?;
+    let mut rows = statement.query(params![scoped,namespace,source,partition])?;
+    let mut found: Option<(String, String, String)> = None;
+    while let Some(row) = rows.next()? {
+        let origin: String = row.get(0)?;
+        if origin != namespace && ![&partition_prefix, &item_prefix].iter()
+            .any(|prefix| origin.strip_prefix(prefix.as_str()).is_some_and(|suffix| Uuid::parse_str(suffix).is_ok())) {
+            continue;
+        }
+        let item: String = row.get(1)?;
+        if let Some(previous) = &found {
+            if previous.0 != item {
+                return Err(CoreError::format("目标分区存在同一来源的多条导入记录，请先处理重复记录"));
+            }
+        } else {
+            found = Some((item, row.get(2)?, row.get(3)?));
+        }
+    }
+    Ok(found)
 }
-fn preview_root(conn: &Connection, root: &Value, namespace: &str) -> Result<Value> {
+fn preview_root(conn: &Connection, root: &Value, namespace: &str, partition: &str) -> Result<Value> {
+    crate::partitions::require(conn, partition)?;
     let mut list = Vec::new();
     let mut token = Sha256::new();
     token.update(namespace.as_bytes());
+    token.update(partition.as_bytes());
     token.update(digest(root));
     let mut seen = std::collections::HashSet::new();
     for v in items(root)? {
@@ -174,7 +199,7 @@ fn preview_root(conn: &Connection, root: &Value, namespace: &str) -> Result<Valu
         if !seen.insert(source.clone()) {
             return Err(CoreError::format("源文件含重复条目 ID"));
         }
-        let old = mapping(conn, namespace, &source)?;
+        let old = mapping(conn, namespace, &source, partition)?;
         let kind = v["type"]
             .as_i64()
             .unwrap_or(if v["login"].is_object() { 1 } else { 0 });
@@ -267,8 +292,8 @@ fn warnings(v: &Value) -> Vec<String> {
     }
     out
 }
-pub fn preview(conn: &Connection, input: &str, password: &str, namespace: &str) -> Result<Value> {
-    preview_root(conn, &decode_export(input, password)?, &ns(namespace)?)
+pub fn preview_in_partition(conn: &Connection, input: &str, password: &str, namespace: &str, partition: &str) -> Result<Value> {
+    preview_root(conn, &decode_export(input, password)?, &ns(namespace)?, partition)
 }
 fn details(v: &Value) -> ItemDetails {
     let mut d = ItemDetails {
@@ -318,18 +343,14 @@ fn details(v: &Value) -> ItemDetails {
     }
     d
 }
-pub fn import_with_choices(
-    conn: &Connection,
-    input: &str,
-    password: &str,
-    namespace: &str,
-    choices: &HashMap<String, String>,
-    token: &str,
+pub fn import_with_choices_in_partition(
+    conn: &Connection, input: &str, password: &str, namespace: &str,
+    choices: &HashMap<String, String>, token: &str, partition: &str,
 ) -> Result<Value> {
     let root = decode_export(input, password)?;
     let namespace = ns(namespace)?;
     let tx = conn.unchecked_transaction()?;
-    let current = preview_root(&tx, &root, &namespace)?;
+    let current = preview_root(&tx, &root, &namespace, partition)?;
     if current["preview_token"].as_str() != Some(token) {
         return Err(CoreError::Conflict);
     }
@@ -345,7 +366,7 @@ pub fn import_with_choices(
     let mut results = Vec::new();
     for v in items(&root)? {
         let source = source_id(v);
-        let old = mapping(&tx, &namespace, &source)?;
+        let old = mapping(&tx, &namespace, &source, partition)?;
         let kind = v["type"]
             .as_i64()
             .unwrap_or(if v["login"].is_object() { 1 } else { 0 });
@@ -378,12 +399,6 @@ pub fn import_with_choices(
             old.as_ref().ok_or(CoreError::Conflict)?.0.clone()
         } else {
             uid()
-        };
-        // 重新导入保留条目的现有分区；新条目进入个人分区，不复用其他分区的分组或 MFA。
-        let partition = if updating {
-            crate::partitions::item_partition(&tx, &item)?
-        } else {
-            crate::partitions::PERSONAL.to_string()
         };
         let rev = new_revision();
         let ts = now_ms();
@@ -424,7 +439,7 @@ pub fn import_with_choices(
             }
             tx.execute("UPDATE items SET title=?1,details_json=?2,group_id=?3,trashed=0,trashed_at_ms=NULL,current_revision=?4,updated_at_ms=?5 WHERE id=?6",params![text(v,"name"),d_to_json(&d)?,group,rev,ts,item])?;
         } else {
-            tx.execute("INSERT INTO items(id,kind,title,current_revision,created_at_ms,updated_at_ms,details_json,group_id) VALUES (?1,?2,?3,?4,?5,?5,?6,?7)",params![item,kind_name,text(v,"name"),rev,ts,d_to_json(&d)?,group])?;
+            tx.execute("INSERT INTO items(id,kind,title,current_revision,created_at_ms,updated_at_ms,details_json,group_id,partition_id) VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8)",params![item,kind_name,text(v,"name"),rev,ts,d_to_json(&d)?,group,partition])?;
         }
         if kind == 1 {
             let login = &v["login"];
@@ -523,7 +538,8 @@ pub fn import_with_choices(
             crate::credential_management::trim_history(&tx, &credential)?;
         }
         if choice != "copy" {
-            tx.execute("INSERT INTO import_mappings(source_namespace,source_item_id,local_item_id,source_digest) VALUES (?1,?2,?3,?4) ON CONFLICT(source_namespace,source_item_id) DO UPDATE SET local_item_id=excluded.local_item_id,source_digest=excluded.source_digest",params![namespace,source,item,digest(v)])?;
+            // 用稳定条目 ID 区分来源副本，迁移后向原分区重新导入也不会抢走旧条目的映射。
+            tx.execute("INSERT INTO import_mappings(source_namespace,source_item_id,local_item_id,source_digest) VALUES (?1,?2,?3,?4) ON CONFLICT(source_namespace,source_item_id) DO UPDATE SET local_item_id=excluded.local_item_id,source_digest=excluded.source_digest",params![format!("{namespace}:item:{item}"),source,item,digest(v)])?;
         }
         let key = if updating {
             "updated"
@@ -550,14 +566,18 @@ fn d_to_json(d: &ItemDetails) -> Result<String> {
     serde_json::to_string(d).map_err(|_| CoreError::format("详情序列化失败"))
 }
 pub fn import_bitwarden_json(conn: &Connection, input: &str) -> Result<ImportReport> {
-    let preview = preview(conn, input, "", "personal")?;
-    let report = import_with_choices(
+    import_bitwarden_json_in_partition(conn, input, crate::partitions::PERSONAL)
+}
+pub(crate) fn import_bitwarden_json_in_partition(conn: &Connection, input: &str, partition: &str) -> Result<ImportReport> {
+    let preview = preview_in_partition(conn, input, "", "personal", partition)?;
+    let report = import_with_choices_in_partition(
         conn,
         input,
         "",
         "personal",
         &HashMap::new(),
         preview["preview_token"].as_str().unwrap_or_default(),
+        partition,
     )?;
     Ok(ImportReport {
         imported: report["imported"].as_u64().unwrap_or(0) as u32,

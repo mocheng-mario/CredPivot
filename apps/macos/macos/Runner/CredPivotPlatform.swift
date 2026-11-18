@@ -1882,6 +1882,7 @@ final class CredPivotPlatform: NSObject {
       ? website + "\n" + NativePresentation.tr("passkey.authorization.createBody", arguments: ["account": account])
       : website + "\n\n" + NativePresentation.tr("native.consumePasskeyAuthorization.text.item3")
     let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 28), pullsDown: false)
+    let partitionPicker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 28), pullsDown: false)
     var accountButtons: [NSButton] = []
     var accountIds = [""]
     if create {
@@ -1925,11 +1926,24 @@ final class CredPivotPlatform: NSObject {
       scroll.drawsBackground = false
       scroll.contentView.scroll(to: NSPoint(x: 0, y: contentHeight - listHeight))
       scroll.reflectScrolledClipView(scroll.contentView)
-      let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: listHeight + 30))
+      let partitions = LocalVaultUnlock.request(["type": "vault_manage", "action": ["action": "partition_list"]])?["partitions"] as? [[String: Any]] ?? []
+      for partition in partitions {
+        partitionPicker.addItem(withTitle: partition["name"] as? String ?? "")
+        partitionPicker.lastItem?.representedObject = partition["id"] as? String
+      }
+      if let personal = partitions.firstIndex(where: { $0["id"] as? String == "00000000-0000-4000-8000-000000000001" }) {
+        partitionPicker.selectItem(at: personal)
+      }
+      let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: listHeight + 96))
       let label = NSTextField(labelWithString: NativePresentation.tr("passkey.links.label"))
-      label.frame = NSRect(x: 0, y: listHeight + 8, width: 380, height: 20)
+      label.frame = NSRect(x: 0, y: listHeight + 74, width: 380, height: 20)
+      let partitionLabel = NSTextField(labelWithString: NativePresentation.tr("partitions.unlinkedDestination"))
+      partitionLabel.frame = NSRect(x: 0, y: 32, width: 380, height: 20)
+      scroll.frame.origin.y = 66
       accessory.addSubview(label)
       accessory.addSubview(scroll)
+      accessory.addSubview(partitionLabel)
+      accessory.addSubview(partitionPicker)
       alert.accessoryView = accessory
     } else {
       for (index, candidate) in candidates.enumerated() {
@@ -1961,8 +1975,9 @@ final class CredPivotPlatform: NSObject {
     expiry.invalidate()
     let selected = create ? accountIds[accountButtons.first(where: { $0.state == .on })?.tag ?? 0]
       : (picker.selectedItem?.representedObject as? String ?? "")
+    let destination = partitionPicker.selectedItem?.representedObject as? String ?? "00000000-0000-4000-8000-000000000001"
     let complete: (Bool) -> Void = { [weak self] approved in
-      let result = LocalVaultUnlock.request(["type": "passkey_resolve", "request_id": id,
+      let result = LocalVaultUnlock.request(["type": "passkey_resolve", "request_id": id, "partition_id": destination,
         "approved": approved, "credential_id": create ? "" : selected,
         "linked_login_id": create ? selected : "", "use_browser": decision == .alertSecondButtonReturn])
       if approved && result?["resolved"] as? Bool == true { self?.channel.invokeMethod("onVaultChanged", arguments: nil) }
@@ -2137,6 +2152,24 @@ final class CredPivotPlatform: NSObject {
         }
         return
       }
+      if ["vault_export_bundle", "vault_inspect_bundle", "vault_import_bundle"].contains(requestType) {
+        DispatchQueue.global(qos: .userInitiated).async {
+          let response = credpivotAgentRequestJsonString(json)
+          DispatchQueue.main.async {
+            if let data = response.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               object["type"] as? String == "ok" {
+              if requestType == "vault_export_bundle" { _ = LocalVaultUnlock.persist(enroll: false) }
+              if requestType == "vault_import_bundle" {
+                NativePresentation.reload()
+                self.shortcutController?.apply(AppPreferences.settings())
+              }
+            }
+            result(response)
+          }
+        }
+        return
+      }
       let previousSettings = requestObject?["type"] as? String == "app_settings_set" ? AppPreferences.settings() : nil
       var response = credpivotAgentRequestJsonString(json)
       if let data = json.data(using: .utf8),
@@ -2273,6 +2306,14 @@ final class CredPivotPlatform: NSObject {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = NativePresentation.tr("native.result.text.item2")
+        result(panel.runModal() == .OK ? panel.url?.path : nil)
+      }
+    case "pickOpenFileOrDirectory":
+      DispatchQueue.main.async {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
         result(panel.runModal() == .OK ? panel.url?.path : nil)
       }
     case "pickOpenFile":

@@ -119,7 +119,7 @@ class AgentBridge {
 
   static Future<Map<String, dynamic>> request(Map<String, dynamic> body,
       {String? partitionId, bool allPartitions = false}) async {
-    const scopedTypes = {'credential_list', 'credential_save', 'totp_list', 'totp_create',
+    const scopedTypes = {'credential_list', 'credential_save', 'import_bitwarden', 'totp_list', 'totp_create',
       'ssh_key_list', 'ssh_key_generate', 'server_profile_list', 'server_profile_create',
       'recovery_codes_list', 'recovery_codes_create', 'credential_group_list', 'credential_group_create', 'passkey_list'};
     final action = body['action'];
@@ -431,6 +431,8 @@ class AgentBridge {
       (await _channel.invokeListMethod<String>('scanQrImage', image == null ? null : {'image': image})) ?? [];
 
   static Future<void> showMainWindow() => _channel.invokeMethod('showMainWindow');
+
+  static Future<String?> pickOpenFileOrDirectory() => _channel.invokeMethod<String>('pickOpenFileOrDirectory');
 
   static Future<void> writeTextFile(String path, String text) =>
       _channel.invokeMethod('writeTextFile', {'path': path, 'text': text});

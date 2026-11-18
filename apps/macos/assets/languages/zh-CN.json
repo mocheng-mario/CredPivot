@@ -18529,6 +18529,223 @@
       "description": "还没有读到浏览器里的开关",
       "placeholders": {},
       "locations": ["agent_bridge.dart"]
+    },
+    "passwordGenerator.uppercase": {
+      "source": "大写字母 A–Z",
+      "translation": "大写字母 A–Z",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "passwordGenerator.lowercase": {
+      "source": "小写字母 a–z",
+      "translation": "小写字母 a–z",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "passwordGenerator.numbers": {
+      "source": "数字 0–9",
+      "translation": "数字 0–9",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "passwordGenerator.minNumbers": {
+      "source": "最少数字个数",
+      "translation": "最少数字个数",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "passwordGenerator.minSymbols": {
+      "source": "最少符号个数",
+      "translation": "最少符号个数",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "passwordGenerator.categoryRequired": {
+      "source": "请至少选择一种字符类型",
+      "translation": "请至少选择一种字符类型",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "passwordGenerator.minimumTooLarge": {
+      "source": "最少字符总数超过密码长度，请增加长度或减少最少个数",
+      "translation": "最少字符总数超过密码长度，请增加长度或减少最少个数",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "passwordGenerator.regenerate": {
+      "source": "重新生成",
+      "translation": "重新生成",
+      "description": "密码生成器",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "bundle.import": {
+      "source": "导入完整备份",
+      "translation": "导入完整备份",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.export": {
+      "source": "导出完整备份（ZIP）",
+      "translation": "导出完整备份（ZIP）",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.read": {
+      "source": "读取 ZIP 或已解压目录",
+      "translation": "读取 ZIP 或已解压目录",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.importHelp": {
+      "source": "先读取备份并核对内容，再自行选择空目录恢复。恢复保留原保险库的主密码与恢复码。",
+      "translation": "先读取备份并核对内容，再自行选择空目录恢复。恢复保留原保险库的主密码与恢复码。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.exportHelp": {
+      "source": "导出当前保险库全部分区的资料（含密码、历史和回收站）、OVB 快照、App 设置、自定义语言包，以及最近同步到 App 的浏览器设置。ZIP 不加密，内含明文凭据，请妥善保管。不包含系统钥匙串和生物识别材料。",
+      "translation": "导出当前保险库全部分区的资料（含密码、历史和回收站）、OVB 快照、App 设置、自定义语言包，以及最近同步到 App 的浏览器设置。ZIP 不加密，内含明文凭据，请妥善保管。不包含系统钥匙串和生物识别材料。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.preview": {
+      "source": "保险库：{vault}\n记录总数（含回收站）：{count}\n分区：",
+      "translation": "保险库：{vault}\n记录总数（含回收站）：{count}\n分区：",
+      "description": "完整备份导入导出",
+      "placeholders": {
+        "vault": "值",
+        "count": "值"
+      },
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.restoreSettings": {
+      "source": "同时恢复 App、语言包和浏览器设置",
+      "translation": "同时恢复 App、语言包和浏览器设置",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.settingsHelp": {
+      "source": "保留本机目录、浏览器连接、终端、开机启动及 WebDAV 连接配置。浏览器设置在下次连接时同步。",
+      "translation": "保留本机目录、浏览器连接、终端、开机启动及 WebDAV 连接配置。浏览器设置在下次连接时同步。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.noBrowserSettings": {
+      "source": "此备份没有浏览器设置；请先在浏览器中连接并同步设置后重新导出。",
+      "translation": "此备份没有浏览器设置；请先在浏览器中连接并同步设置后重新导出。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.unlockSettings": {
+      "source": "如需恢复设置，请先解锁当前保险库；仍可单独恢复备份数据。",
+      "translation": "如需恢复设置，请先解锁当前保险库；仍可单独恢复备份数据。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.sourcePassword": {
+      "source": "原保险库主密码",
+      "translation": "原保险库主密码",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.chooseTarget": {
+      "source": "选择恢复目录并导入",
+      "translation": "选择恢复目录并导入",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.openRestored": {
+      "source": "打开恢复的保险库",
+      "translation": "打开恢复的保险库",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.restoredHelp": {
+      "source": "已恢复到所选目录。可继续使用当前保险库，也可打开恢复的保险库后解锁。",
+      "translation": "已恢复到所选目录。可继续使用当前保险库，也可打开恢复的保险库后解锁。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "bundle.settingsRefreshFailed": {
+      "source": "保险库已恢复，设置界面刷新失败，请重新打开 App。",
+      "translation": "保险库已恢复，设置界面刷新失败，请重新打开 App。",
+      "description": "完整备份导入导出",
+      "placeholders": {},
+      "locations": [
+        "vault_bundle_tools.dart"
+      ]
+    },
+    "partitions.unlinkedDestination": {
+      "source": "保存分区（不关联账号时使用）",
+      "translation": "保存分区（不关联账号时使用）",
+      "description": "独立通行密钥的目标分区",
+      "placeholders": {},
+      "locations": ["macos/Runner/CredPivotPlatform.swift"]
     }
   }
 }

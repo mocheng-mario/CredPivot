@@ -597,6 +597,9 @@ class _LoginPasswordPanelState extends State<_LoginPasswordPanel> {
           title: tr('credentials.login.title'),
           subtitle: tr('credentials.login.count', args: {'count': visibleItems.length}),
           action: Wrap(spacing: 8, runSpacing: 8, children: [
+            if (defaultTargetPlatform == TargetPlatform.macOS) OutlinedButton.icon(
+              onPressed: _busy ? null : () => generatePasswordDialog(context, selectPassword: false),
+              icon: const Icon(Icons.auto_awesome), label: const LText('vaultTools.build.text.item60')),
             if (defaultTargetPlatform == TargetPlatform.android)
               IconButton(tooltip:tr('duplicates.title'),onPressed:_busy ? null : () => showDuplicateLogins(context),icon:const Icon(Icons.compare_arrows))
             else OutlinedButton.icon(onPressed:_busy ? null : () => showDuplicateLogins(context),icon:const Icon(Icons.compare_arrows),label:const LText('duplicates.title')),

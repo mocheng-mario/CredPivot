@@ -1,3 +1,4 @@
+import {mountPasswordGenerator} from "./password_generator.js";
 import { requestPageContext } from "./fill_flow.js";
 
 const $ = (id) => document.getElementById(id);
@@ -727,3 +728,16 @@ async function offerPendingSave() {
   setStatus(offer.kind === "update" ? "网页刚提交了已有账号的密码。确认后更新，密码不会在这里显示。" : "网页刚提交了登录表单。确认后保存，密码不会在这里显示。");
 }
 init().catch((e) => showError({ error: e.message }));
+
+// 绑定打开面板时的网页，生成期间的跳转不能把密码投递到另一页面。
+const generatorPage = chrome.tabs.query({active:true,currentWindow:true}).then(async ([tab]) => {
+  if (!tab?.id || !/^https?:\/\//.test(tab.url || '')) return null;
+  return {tab, context:await requestPageContext(tab.id)};
+}).catch(() => null);
+mountPasswordGenerator($('passwordGenerator'), async (password) => {
+  const page = await generatorPage;
+  if (!page) throw new Error('请在普通网页的密码输入框中使用填入功能');
+  const result = await chrome.runtime.sendMessage({type:'generated_password_fill', tab_id:page.tab.id,
+    context:page.context, password});
+  if (!result?.ok) throw new Error(result?.message || '填入失败，请重新打开插件面板');
+});

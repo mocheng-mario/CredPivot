@@ -1,4 +1,4 @@
-use crate::bitwarden_import::{import_bitwarden_json, ImportReport};
+use crate::bitwarden_import::{import_bitwarden_json_in_partition, ImportReport};
 use crate::error::Result;
 use crate::local_db::open_database;
 use crate::repo::{
@@ -168,8 +168,13 @@ impl VaultDatabase {
         vmk: &[u8; 32],
         json: &str,
     ) -> Result<ImportReport> {
+        self.import_bitwarden_in_partition(vault_dir, vmk, json, crate::partitions::PERSONAL)
+    }
+
+    pub fn import_bitwarden_in_partition(&self, vault_dir: &Path, vmk: &[u8; 32], json: &str, partition: &str) -> Result<ImportReport> {
+        crate::partitions::require(&self.conn, partition)?;
         create_restore_point_for_risky_op(vault_dir, vmk, &self.conn)?;
-        let report = import_bitwarden_json(&self.conn, json)?;
+        let report = import_bitwarden_json_in_partition(&self.conn, json, partition)?;
         if report.imported > 0 {
             mark_restore_dirty(&self.conn)?;
         }

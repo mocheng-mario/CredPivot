@@ -150,11 +150,15 @@ pub enum VaultAction {
         path: String,
         password: String,
         namespace: String,
+        #[serde(default = "default_import_partition")]
+        partition_id: String,
     },
     BitwardenImport {
         path: String,
         password: String,
         namespace: String,
+        #[serde(default = "default_import_partition")]
+        partition_id: String,
         choices: HashMap<String, String>,
         preview_token: String,
     },
@@ -173,6 +177,8 @@ pub enum VaultAction {
         preview_token: String,
     },
 }
+
+fn default_import_partition() -> String { crate::partitions::PERSONAL.into() }
 
 impl VaultAction {
     pub fn requires_sensitive_auth(&self) -> bool {
@@ -701,25 +707,28 @@ pub fn manage_credentials(conn: &Connection, action: VaultAction) -> Result<Valu
             path,
             password,
             namespace,
+            partition_id,
         } => {
             let json = read_import_file(&path, "JSON")?;
-            return crate::bitwarden_import::preview(conn, &json, &password, &namespace);
+            return crate::bitwarden_import::preview_in_partition(conn, &json, &password, &namespace, &partition_id);
         }
         BitwardenImport {
             path,
             password,
             namespace,
+            partition_id,
             choices,
             preview_token,
         } => {
             let json = read_import_file(&path, "JSON")?;
-            return crate::bitwarden_import::import_with_choices(
+            return crate::bitwarden_import::import_with_choices_in_partition(
                 conn,
                 &json,
                 &password,
                 &namespace,
                 &choices,
                 &preview_token,
+                &partition_id,
             );
         }
         GooglePreview { path, partition_id, group_id, new_group_name } => {

@@ -16,10 +16,16 @@ Future<bool> showTotpEditor(BuildContext context, {Map<String, dynamic>? existin
       if (!await requireTouchId(context, reason: tr('mfa.showTotpEditor.reason'))) return false;
       reveal = await AgentBridge.totpReveal(existing['id'].toString());
     }
-    if (browserRequest == null) groups = await loadCredentialGroups('totp', partitionId: partition);
+    List<Map<String, dynamic>> partitions = [];
+    if (browserRequest == null) {
+      groups = await loadCredentialGroups('totp', partitionId: partition);
+    } else {
+      final result = await AgentBridge.manage({'action': 'partition_list'});
+      partitions = (result['partitions'] as List).map((p) => Map<String, dynamic>.from(p as Map)).toList();
+    }
     if (!context.mounted) return false;
     return await showDialog<bool>(context: context, barrierDismissible: false,
-      builder: (_) => _TotpEditor(existing: existing, reveal: reveal, groups: groups, partitionId: partition, browserRequest: browserRequest)) == true;
+      builder: (_) => _TotpEditor(existing: existing, reveal: reveal, groups: groups, partitionId: partition, partitions: partitions, browserRequest: browserRequest)) == true;
   } catch (e) {
     if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e is AgentException ? e.message : tr('mfa.showTotpEditor.message'))));
     return false;
@@ -27,10 +33,11 @@ Future<bool> showTotpEditor(BuildContext context, {Map<String, dynamic>? existin
 }
 
 class _TotpEditor extends StatefulWidget {
-  const _TotpEditor({this.existing, this.reveal, required this.groups, required this.partitionId, this.browserRequest});
+  const _TotpEditor({this.existing, this.reveal, required this.groups, required this.partitionId, this.partitions = const [], this.browserRequest});
   final Map<String, dynamic>? existing, reveal, browserRequest;
   final List<Map<String, dynamic>> groups;
   final String partitionId;
+  final List<Map<String, dynamic>> partitions;
   @override
   State<_TotpEditor> createState() => _TotpEditorState();
 }
@@ -44,12 +51,14 @@ class _TotpEditorState extends State<_TotpEditor> {
   late final pendingRules = (widget.reveal?['pending_website_rules'] as List? ?? []).map((r) => Map<String, dynamic>.from(r as Map)).toList();
   String? groupId;
   String linkedLoginId = '';
+  late String partitionId = widget.partitions.isEmpty || widget.partitions.any((p) => p['id'] == widget.partitionId)
+      ? widget.partitionId : AgentBridge.personalPartitionId;
   Map<String, dynamic>? parsed;
   String error = '';
   bool busy = false, parsing = false, concealed = true, scanning = false;
   bool closing = false, confirmingDiscard = false;
   late final String initialSnapshot;
-  String snapshot() => jsonEncode([input.text,issuer.text,account.text,groupId,rules,linkedLoginId]);
+  String snapshot() => jsonEncode([input.text,issuer.text,account.text,groupId,rules,linkedLoginId,partitionId]);
   Timer? debounce;
   Timer? requestWatch;
   bool checkingRequest = false;
@@ -180,7 +189,7 @@ class _TotpEditorState extends State<_TotpEditor> {
         if (!await requireTouchId(context, reason: tr('mfa.browser.title')) || !mounted) return;
         await AgentBridge.request({'type': 'browser_mfa_resolve', 'request_id': widget.browserRequest!['id'],
           'approved': true, 'linked_login_id': linkedLoginId, 'issuer': issuer.text.trim(),
-          'account': account.text.trim(), 'input': input.text.trim(), 'website_rules': rules}, partitionId: widget.partitionId);
+          'account': account.text.trim(), 'input': input.text.trim(), 'website_rules': rules}, partitionId: partitionId);
       } else {
         await AgentBridge.createTotp(partitionId: widget.partitionId, issuer: issuer.text.trim(), account: account.text.trim(),
           secretBase32: input.text.trim(), groupId: groupId, websiteRules: rules);
@@ -198,6 +207,10 @@ class _TotpEditorState extends State<_TotpEditor> {
         if (widget.browserRequest != null) ...[
           Text('${tr('mfa.browser.website')}: ${widget.browserRequest!['origin']}'),
           const LText('mfa.browser.linkHelp'),
+          if (linkedLoginId.isEmpty) AppFieldRow(label: tr('import.google.partition'), child: DropdownButtonFormField<String>(
+            value: partitionId, isExpanded: true,
+            items: [for (final p in widget.partitions) DropdownMenuItem(value: p['id'].toString(), child: Text(p['name'].toString()))],
+            onChanged: busy ? null : (value) => setState(() => partitionId = value ?? partitionId))),
           if (widget.browserRequest!['login_candidates_unavailable'] == true) AppNotice(tr('mfa.browser.linksUnavailable')),
           ConstrainedBox(constraints: const BoxConstraints(maxHeight: 220), child: SingleChildScrollView(child: Column(children: [
             RadioListTile<String>(value: '', groupValue: linkedLoginId, contentPadding: EdgeInsets.zero,

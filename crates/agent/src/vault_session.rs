@@ -495,6 +495,16 @@ impl VaultSession {
         Ok(())
     }
 
+    pub fn export_bundle(&mut self, path: &str, password: &str) -> Result<serde_json::Value> {
+        self.verify_master_password(password)?;
+        let db = self.db.as_ref().ok_or(AgentError::Locked)?;
+        let logical = credpivot_core::export_logical_json(db.conn()).map_err(|e| AgentError::Vault(e.to_string()))?;
+        let ovb = export_ovb_from_dir(&self.vault_dir, password).map_err(|e| AgentError::Vault(e.to_string()))?;
+        let result = crate::vault_bundle::export(path, ovb, logical)?;
+        let _ = mark_ovb_export_verified(db.conn());
+        Ok(result)
+    }
+
     pub fn export_json(&mut self, path: &str, password: &str) -> Result<()> {
         use std::io::Write;
         self.verify_master_password(password)?;
@@ -702,7 +712,7 @@ impl VaultSession {
         db.security_summary().map_err(|e| AgentError::Vault(e.to_string()))
     }
 
-    pub fn import_bitwarden(&self, json: &str) -> Result<credpivot_core::ImportReport> {
+    pub fn import_bitwarden(&self, json: &str, partition: &str) -> Result<credpivot_core::ImportReport> {
         let vmk = self
             .vmk
             .as_ref()
@@ -711,7 +721,7 @@ impl VaultSession {
             .db
             .as_ref()
             .ok_or_else(|| AgentError::Vault("database not attached".into()))?;
-        db.import_bitwarden(&self.vault_dir, &**vmk, json)
+        db.import_bitwarden_in_partition(&self.vault_dir, &**vmk, json, partition)
             .map_err(|e| AgentError::Vault(e.to_string()))
     }
 

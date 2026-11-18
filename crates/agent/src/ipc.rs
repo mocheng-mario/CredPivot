@@ -429,6 +429,7 @@ async fn handle_request_inner(
         | AgentRequest::PasskeyRequestsPending { .. } | AgentRequest::PasskeyResolve { .. } | AgentRequest::PasskeyList
         | AgentRequest::BrowserMfaPending { .. } | AgentRequest::BrowserMfaResolve { .. }
         | AgentRequest::VaultResetRecoveryKey { .. } | AgentRequest::VaultExportJson { .. }
+        | AgentRequest::VaultExportBundle { .. } | AgentRequest::VaultInspectBundle { .. } | AgentRequest::VaultImportBundle { .. }
         | AgentRequest::VaultImportJson { .. } | AgentRequest::VaultVerifyRecoveryKey { .. } | AgentRequest::VaultOpenDir { .. }
         | AgentRequest::UnlockPassword { .. } | AgentRequest::VaultCreate { .. }
         | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesGet) && !peer.from_app {
@@ -769,7 +770,7 @@ async fn handle_request_inner(
             }).collect();
             AgentResponse::ok(json!({"requests":requests}))
         }
-        AgentRequest::PasskeyResolve { request_id, approved, credential_id, use_browser, linked_login_id } => {
+        AgentRequest::PasskeyResolve { request_id, approved, credential_id, use_browser, linked_login_id, partition_id } => {
             let mut v = st.vault.lock().await;
             v.passkey_requests.expire();
             let Some(pending) = v.passkey_requests.0.get(&request_id).filter(|p|p.outcome.is_none() && extension_gate_active(st, Some(p.session))) else {
@@ -784,7 +785,13 @@ async fn handle_request_inner(
                 if request.excluded(db.conn()).unwrap_or(true) {
                     crate::passkey::rejected("InvalidStateError","此网站已经注册过该通行密钥")
                 } else {
-                    match request.complete(db.conn(),&credential_id,&linked_login_id) {
+                    let completed = if request.create && linked_login_id.is_empty() {
+                        request.complete_in_partition(db.conn(), &credential_id,
+                            partition_id.as_deref().unwrap_or(credpivot_core::partitions::PERSONAL), &linked_login_id)
+                    } else {
+                        request.complete(db.conn(), &credential_id, &linked_login_id)
+                    };
+                    match completed {
                         Ok(credential) => json!({"state":"done","credential":credential}),
                         Err(_) => crate::passkey::rejected("UnknownError","通行密钥操作失败，请重试"),
                     }
@@ -1560,7 +1567,7 @@ async fn handle_request_inner(
                 return AgentResponse::err("locked", "vault locked");
             }
             v.touch_activity();
-            match v.import_bitwarden(&json) {
+            match v.import_bitwarden(&json, partition.unwrap_or(credpivot_core::partitions::PERSONAL)) {
                 Ok(report) => AgentResponse::ok(json!({ "report": report })),
                 Err(e) => AgentResponse::err("vault", e.to_string()),
             }
@@ -1924,6 +1931,33 @@ async fn handle_request_inner(
             }
             match v.verify_ovb_file(&ovb_path, &password) {
                 Ok(()) => AgentResponse::ok(json!({ "verified": true })),
+                Err(e) => AgentResponse::err("vault", e.to_string()),
+            }
+        }
+        AgentRequest::VaultExportBundle { output_path, password } => {
+            let mut v = st.vault.lock().await;
+            match v.export_bundle(&output_path, &password) {
+                Ok(result) => AgentResponse::ok(result),
+                Err(e) => AgentResponse::err("vault", e.to_string()),
+            }
+        }
+        AgentRequest::VaultInspectBundle { input_path } => match crate::vault_bundle::inspect(&input_path) {
+            Ok(result) => AgentResponse::ok(result),
+            Err(e) => AgentResponse::err("vault", e.to_string()),
+        },
+        AgentRequest::VaultImportBundle { input_path, target_dir, password, preview_token, restore_settings } => {
+            let mut v = st.vault.lock().await;
+            if restore_settings && v.vault_exists() && !v.authorize_sensitive_operation() {
+                return AgentResponse::err("auth_required", "identity verification required");
+            }
+            match crate::vault_bundle::import(&input_path, &target_dir, &password, &preview_token, restore_settings) {
+                Ok(result) => {
+                    v.apply_settings(credpivot_core::effective_app_settings());
+                    if v.idle_expired() { v.lock(); }
+                    drop(v);
+                    if restore_settings { revoke_extension_gate(st); st.pending_fills.clear(); st.pending_ssh_sessions.clear(); }
+                    AgentResponse::ok(result)
+                },
                 Err(e) => AgentResponse::err("vault", e.to_string()),
             }
         }

@@ -59,7 +59,7 @@
         if (otpHint(`${root.id} ${root.className} ${root.getAttribute('aria-label') || ''}`)) return 'otp';
       }
     }
-    if (el.type === 'password' && el.autocomplete !== 'new-password') return 'password';
+    if (el.type === 'password') return 'password';
     if (!['text', 'email', 'tel'].includes(el.type)) return null;
     if (manual === 'login' || el.autocomplete === 'username' || /username|j_username|identifier|user.?id|login/i.test(hint(el))) return 'username';
     const nearby = inputs(scopeFor(el));
@@ -298,7 +298,7 @@
       clearInlineError();
       token = response.token;
       panel = document.createElement('iframe');
-      panel.title = 'CredPivot 填充'; panel.referrerPolicy = 'no-referrer';
+      panel.title = 'CredPivot 填充'; panel.referrerPolicy = 'no-referrer'; panel.allow = 'clipboard-write';
       // 账号候选属于扩展源，网页不能读取面板 DOM；地址中只有短期、绑定文档的操作标识。
       panel.src = `${chrome.runtime.getURL('inline.html')}#${token}`;
       shadow.append(panel);
@@ -325,6 +325,7 @@
       inline_status:{hidden, error:inlineFailure, target_kind:valid(target) ? target.kind : null},
       panelToken:panel?.isConnected ? token : null,
       targetId:valid(target) ? target.id : null, targetKind:valid(target) ? target.kind : null,
+      newPassword:valid(target) && target.el.autocomplete === 'new-password',
       targetValid:message.target_id ? Boolean(valid(target)) : true};
   }
   function selectMfaRegion() {
@@ -475,6 +476,12 @@
     if (msg.target_id && !valid(target)) { respond({filled:false,reason:'target_changed'}); return; }
     delivering = true;
     try {
+    if (msg.mode === 'generated_password') {
+      const pass = valid(target) && target.el.type === 'password' && target.kind === 'password'
+        ? target.el : loginFields(true, target).pass;
+      const ok = pass?.type === 'password' && (pass.maxLength <= 0 || pass.maxLength >= msg.password?.length) && setValue(pass, msg.password);
+      respond({filled:Boolean(ok),password_filled:Boolean(ok),reason:ok ? undefined : 'no_password_field'}); return;
+    }
     if (msg.mode === 'otp') { const ok = fillOtp(msg.totp_code,target); respond({filled:ok,otp_filled:ok,reason:ok ? undefined : 'no_otp_field'}); return; }
     const {user,pass} = loginFields(false,target);
     const usernameFilled = Boolean(msg.username && setValue(user,msg.username));
