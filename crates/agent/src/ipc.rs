@@ -1388,13 +1388,22 @@ async fn handle_request_inner(
                 Ok(c) => c,
                 Err(e) => return AgentResponse::err("vault", e.to_string()),
             };
-            let items: Vec<_> = items.into_iter().map(|item| {
-                let revision = v.db.as_ref().and_then(|db| db.get_login(&item.id).ok()).map(|r| r.current_revision);
-                let mut value = json!(item);
-                value["current_revision"] = json!(revision);
-                value.as_object_mut().unwrap().remove("password");
-                value
-            }).collect();
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|item| {
+                    let mut candidate = json!({
+                        "id": item.id,
+                        "origin": item.origin,
+                        "username": item.username,
+                        "display_name": item.display_name,
+                        "current_revision": item.current_revision,
+                    });
+                    if let Some(totp_id) = item.linked_totp_id {
+                        candidate["linked_totp_id"] = json!(totp_id);
+                    }
+                    candidate
+                })
+                .collect();
             AgentResponse::ok(json!({ "candidates": items }))
         }
         AgentRequest::CredentialFillPrepare {

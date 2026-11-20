@@ -28,12 +28,29 @@ function renderList() {
   for (const row of rows) {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'candidate';
     if (row.id === metadata.selected_id) button.classList.add('selected');
+    const login = metadata.mode === 'login';
+    const username = row.username?.trim() || '';
+    const displayName = row.display_name?.trim() || '';
     const title = document.createElement('strong');
-    title.textContent = metadata.mode === 'login' ? row.username || row.display_name || '无用户名账号' : `${row.issuer || 'MFA'} · ${row.account || '无账号标签'}`;
+    title.textContent = login ? username || displayName || '无用户名账号' : `${row.issuer || 'MFA'} · ${row.account || '无账号标签'}`;
+    if (login && username && displayName && displayName !== username) {
+      const heading = document.createElement('span');
+      heading.className = 'candidate-heading';
+      title.title = username;
+      const name = document.createElement('span');
+      name.className = 'candidate-name';
+      name.textContent = displayName;
+      name.title = displayName;
+      heading.append(title, name);
+      button.append(heading);
+    } else {
+      button.append(title);
+    }
     const detail = document.createElement('small');
-    detail.textContent = [row.id === metadata.selected_id ? '已选记录' : '',row.partition_name,metadata.mode === 'login' ? row.display_name :
-      `${row.linked ? '账号关联' : '独立匹配'} · ${['精确网站','通配规则','正则规则'][row.match_rank] || '网站匹配'}`].filter(Boolean).join(' · ');
-    button.append(title,detail);
+    detail.textContent = [row.id === metadata.selected_id ? '已选记录' : '', row.partition_name,
+      login ? '' : `${row.linked ? '账号关联' : '独立匹配'} · ${['精确网站','通配规则','正则规则'][row.match_rank] || '网站匹配'}`,
+    ].filter(Boolean).join(' · ');
+    button.append(detail);
     button.addEventListener('click',(event) => { if (event.isTrusted) void perform('inline_fill',{candidate_id:row.id}); });
     $('list').append(button);
   }

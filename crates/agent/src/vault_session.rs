@@ -613,22 +613,16 @@ impl VaultSession {
         .map_err(|e| AgentError::Vault(e.to_string()))
     }
 
-    pub fn suggest_for_origin(&self, origin: &str) -> Result<Vec<FakeCredential>> {
+    pub fn suggest_for_origin(&self, origin: &str) -> Result<Vec<credpivot_core::LoginListRow>> {
         let db = self
             .db
             .as_ref()
             .ok_or_else(|| AgentError::Vault("database not attached".into()))?;
-        let list = credpivot_core::browser_login_candidates(db.conn()).map_err(|e| AgentError::Vault(e.to_string()))?
-            .into_iter().filter(|row| self.credential_matches_page(&row.id, origin)).collect::<Vec<_>>();
+        let list = credpivot_core::browser_login_candidates(db.conn())
+            .map_err(|e| AgentError::Vault(e.to_string()))?;
         Ok(list
             .into_iter()
-            .map(|c| FakeCredential {
-                id: c.id,
-                origin: c.origin,
-                username: c.username,
-                password: String::new(),
-                linked_totp_id: c.linked_totp_id,
-            })
+            .filter(|row| self.credential_matches_page(&row.id, origin))
             .collect())
     }
 
