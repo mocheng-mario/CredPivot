@@ -72,7 +72,7 @@ class CredPivotApp extends StatelessWidget {
         SingleActivator(LogicalKeyboardKey.end, control: true): ExtendSelectionToDocumentBoundaryIntent(forward: true, collapseSelection: true),
         SingleActivator(LogicalKeyboardKey.home, control: true, shift: true): ExtendSelectionToDocumentBoundaryIntent(forward: false, collapseSelection: false),
         SingleActivator(LogicalKeyboardKey.end, control: true, shift: true): ExtendSelectionToDocumentBoundaryIntent(forward: true, collapseSelection: false),
-      }, child: child ?? const SizedBox.shrink()),
+      }, child: AppDialogShortcuts(child: child ?? const SizedBox.shrink())),
       home: const VaultHomePage(),
     ));
   }

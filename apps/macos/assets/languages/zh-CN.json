@@ -7179,8 +7179,8 @@
       ]
     },
     "settings.build.description": {
-      "source": "每次敏感操作仍需确认；重启、锁屏与睡眠后的验证始终保留。",
-      "translation": "每次敏感操作仍需确认；重启、锁屏与睡眠后的验证始终保留。",
+      "source": "查看或复制敏感内容时可直接验证身份。修改数据的敏感操作仍需确认。重启、锁屏或睡眠后需重新验证。",
+      "translation": "查看或复制敏感内容时可直接验证身份。修改数据的敏感操作仍需确认。重启、锁屏或睡眠后需重新验证。",
       "description": "settings: build; description.",
       "placeholders": {},
       "locations": [

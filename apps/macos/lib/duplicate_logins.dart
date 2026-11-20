@@ -44,7 +44,7 @@ class _DuplicateLoginsState extends State<_DuplicateLogins> {
     try {
       final keeper = keepers[index]!;
       final sources = (groups[index]['items'] as List).map((r) => r['id'].toString()).where((id) => id != keeper).toList();
-      if (!await requireTouchId(context,reason:'duplicates.compare')) return;
+      if (!await requireTouchId(context, reason: 'duplicates.compare', confirmAction: false)) return;
       if (!mounted) return;
       final plan = await AgentBridge.manage({'action':'login_merge_preview','keeper':keeper,'sources':sources});
       if (!mounted) return;

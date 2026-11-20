@@ -28,9 +28,18 @@ Future<Map<String, dynamic>> vaultAction(
     'trash_list',
     'note_create'
   }.contains(action['action']);
-  if (sensitive &&
-      !await requireTouchId(context, reason: tr('vaultTools.vaultAction.reason'), confirmed: confirmed))
-    throw AgentException('cancelled', tr('common.cancelled'));
+  if (sensitive) {
+    const readOnlyActions = {
+      'password_versions', 'item_details', 'recovery_entries',
+      'bitwarden_preview', 'google_preview',
+    };
+    if (!await requireTouchId(context,
+        reason: tr('vaultTools.vaultAction.reason'),
+        confirmed: confirmed,
+        confirmAction: !readOnlyActions.contains(action['action']))) {
+      throw AgentException('cancelled', tr('common.cancelled'));
+    }
+  }
   return AgentBridge.manage(action);
 }
 
@@ -123,7 +132,7 @@ class _PasswordVersionsState extends State<_PasswordVersions> {
       return;
     }
     try {
-      if (await requireTouchId(context, reason: tr('vaultTools.toggleVisible.reason')) && mounted) {
+      if (await requireTouchId(context, reason: tr('vaultTools.toggleVisible.reason'), confirmAction: false) && mounted) {
         setState(() => visible.add(id));
       }
     } catch (e) {
@@ -214,7 +223,7 @@ class _PasswordVersionsState extends State<_PasswordVersions> {
                                       final session = await AgentBridge.clipboardSession();
                                       if (!mounted) return;
                                       if (await requireTouchId(context,
-                                          reason: tr('server.build.text.item11')))
+                                          reason: tr('server.build.text.item11'), confirmAction: false))
                                         await AgentBridge.copyConcealed(
                                             v['secret'].toString(), session: session);
                                     } catch (e) {
@@ -860,7 +869,7 @@ class _RecoveryEntriesDialogState extends State<_RecoveryEntriesDialog> {
       return;
     }
     try {
-      if (await requireTouchId(context, reason: tr('vaultTools.toggleVisible.reason.item2')) && mounted) {
+      if (await requireTouchId(context, reason: tr('vaultTools.toggleVisible.reason.item2'), confirmAction: false) && mounted) {
         setState(() => visible.add(id));
       }
     } catch (e) {
@@ -872,6 +881,7 @@ class _RecoveryEntriesDialogState extends State<_RecoveryEntriesDialog> {
     if (!await confirmVaultAction(
         context, used ? tr('vaultTools.use.text') : tr('vaultTools.use.text.item2'), tr('vaultTools.use.text.item3')))
       return;
+    if (!mounted || busy) return;
     setState(() => busy = true);
     try {
       await vaultAction(
@@ -898,7 +908,7 @@ class _RecoveryEntriesDialogState extends State<_RecoveryEntriesDialog> {
   @override
   Widget build(BuildContext context) {
     final list = (data['items'] as List).cast<Map>();
-    return AlertDialog(
+    return PopScope(canPop: !busy, child: AlertDialog(
         title: LText(
             'recovery.item.remaining', args: {'service': widget.row['service_name'], 'remaining': list.where((v) => v['used_at_ms'] == null).length, 'total': list.length}),
         content: SizedBox(
@@ -933,7 +943,7 @@ class _RecoveryEntriesDialogState extends State<_RecoveryEntriesDialog> {
                                               final session = await AgentBridge.clipboardSession();
                                               if (!mounted) return;
                                               if (await requireTouchId(context,
-                                                  reason: tr('vaultTools.build.reason.item3'))) {
+                                                  reason: tr('vaultTools.build.reason.item3'), confirmAction: false)) {
                                                 await AgentBridge.copyConcealed(
                                                     row['code'].toString(), session: session);
                                               }
@@ -957,7 +967,7 @@ class _RecoveryEntriesDialogState extends State<_RecoveryEntriesDialog> {
           TextButton(
               onPressed: busy ? null : () => Navigator.pop(context),
               child: const LText('common.close'))
-        ]);
+        ]));
   }
 }
 
@@ -1407,7 +1417,7 @@ Future<void> copySelectedCredential(BuildContext context, Map<String, dynamic> r
     final session = await AgentBridge.clipboardSession();
     if (!context.mounted) return;
     if (kind == 'ssh_key') { await AgentBridge.copyConcealed(row['public_openssh']?.toString() ?? '', session: session); return; }
-    if (!await requireTouchId(context, reason: tr('vaultTools.copySelectedCredential.reason'))) return;
+    if (!await requireTouchId(context, reason: tr('vaultTools.copySelectedCredential.reason'), confirmAction: false)) return;
     final detail = await AgentBridge.getCredential(row['id'].toString());
     await AgentBridge.copyConcealed(detail['password']?.toString() ?? '', session: session);
     if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: LText('vaultTools.copySelectedCredential.text')));

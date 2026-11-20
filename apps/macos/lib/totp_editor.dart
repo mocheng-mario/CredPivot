@@ -13,7 +13,7 @@ Future<bool> showTotpEditor(BuildContext context, {Map<String, dynamic>? existin
   Map<String, dynamic>? reveal;
   try {
     if (existing != null) {
-      if (!await requireTouchId(context, reason: tr('mfa.showTotpEditor.reason'))) return false;
+      if (!await requireTouchId(context, reason: tr('mfa.showTotpEditor.reason'), confirmAction: false)) return false;
       reveal = await AgentBridge.totpReveal(existing['id'].toString());
     }
     List<Map<String, dynamic>> partitions = [];
@@ -178,15 +178,16 @@ class _TotpEditorState extends State<_TotpEditor> {
       final validation = await websiteRulesError(rules, allowEmpty: true);
       if (!mounted) return;
       if (validation != null) { setState(() => error = validation); return; }
+      final reason = widget.existing != null ? 'mfa.save.reason'
+          : widget.browserRequest != null ? 'mfa.browser.title' : 'mfa.build.text';
+      if (!await requireTouchId(context, reason: reason) || !mounted) return;
       if (widget.existing != null) {
-        if (!await requireTouchId(context, reason: tr('mfa.save.reason'))) return;
         await AgentBridge.manage({'action': 'totp_update', 'id': widget.existing!['id'],
           'expected_revision': widget.reveal!['current_revision'], 'issuer': issuer.text.trim(),
           'account': account.text.trim(), 'secret': input.text.trim(), 'website_rules': rules,
           'resolve_pending_rules': pendingRules.isNotEmpty,
           if (widget.groups.isNotEmpty) 'group_id': groupId ?? ''});
       } else if (widget.browserRequest != null) {
-        if (!await requireTouchId(context, reason: tr('mfa.browser.title')) || !mounted) return;
         await AgentBridge.request({'type': 'browser_mfa_resolve', 'request_id': widget.browserRequest!['id'],
           'approved': true, 'linked_login_id': linkedLoginId, 'issuer': issuer.text.trim(),
           'account': account.text.trim(), 'input': input.text.trim(), 'website_rules': rules}, partitionId: partitionId);

@@ -44,7 +44,7 @@ class AppSidebar extends StatefulWidget {
 }
 
 class _AppSidebarState extends State<AppSidebar> {
-  bool _credentialsExpanded = true;
+  bool _credentialsExpanded = false;
   int get selectedIndex => widget.selectedIndex;
   bool get compact => widget.compact;
   bool get agentReady => widget.agentReady;
@@ -181,7 +181,12 @@ class _AppSidebarState extends State<AppSidebar> {
               color: Colors.transparent,
               child: InkWell(
                 borderRadius: BorderRadius.circular(11),
-                onTap: onTap ?? () => widget.onSelected(index),
+                onTap: onTap ?? () {
+                  if (expandable && !_credentialsExpanded) {
+                    setState(() => _credentialsExpanded = true);
+                  }
+                  widget.onSelected(index);
+                },
                 child: Padding(
                   padding:
                       EdgeInsets.symmetric(horizontal: compact && expandable ? 0 : 12, vertical: expandable ? 5 : 13),

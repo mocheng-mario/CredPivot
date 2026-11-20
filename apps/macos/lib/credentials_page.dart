@@ -45,7 +45,7 @@ Future<void> _showTextRevealDialog(
             onPressed: () async {
               try {
                 if (touchIdToCopy) {
-                  if (!await requireTouchId(ctx, reason: touchIdCopyReason)) return;
+                  if (!await requireTouchId(ctx, reason: touchIdCopyReason, confirmAction: false)) return;
                 }
                 await AgentBridge.copyConcealed(body, session: session);
               } catch (error) { vaultMessage(ctx, error); return; }
@@ -501,7 +501,7 @@ class _LoginPasswordPanelState extends State<_LoginPasswordPanel> {
   Future<void> _copyPassword(String id) async {
     try {
       final session = await AgentBridge.clipboardSession();
-      if (!mounted || !await requireTouchId(context, reason: tr('server.copyPassword.reason'))) return;
+      if (!mounted || !await requireTouchId(context, reason: tr('server.copyPassword.reason'), confirmAction: false)) return;
       final detail = await AgentBridge.getCredential(id);
       await AgentBridge.copyConcealed(detail['password'] as String? ?? '', session: session);
       if (mounted) {
@@ -860,7 +860,7 @@ class _TotpPanelState extends State<_TotpPanel> {
     if (id == null) return null;
     try {
       final session = await AgentBridge.clipboardSession();
-      if (!mounted || !await requireTouchId(context, reason: reason)) return null;
+      if (!mounted || !await requireTouchId(context, reason: reason, confirmAction: false)) return null;
       final reveal = await AgentBridge.totpReveal(id);
       return {...reveal, 'clipboard_session': session};
     } on AgentException catch (e) {
@@ -929,34 +929,42 @@ class _TotpPanelState extends State<_TotpPanel> {
       final status = await AgentBridge.manage({'action': 'mfa_recovery_status', 'item_id': itemId});
       if (!mounted) return;
       if (status['attached'] == true) {
-        await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
-          title: const Text('恢复码'),
-          content: Text('剩余 ${status['remaining'] ?? 0} / 共 ${status['total'] ?? 0}'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.close')),
-            FilledButton(onPressed: () async {
-              Navigator.pop(ctx);
-              await manageRecoveryEntries(context, {'id': status['id'], 'item_id': status['item_id']});
-            }, child: const Text('查看并标记')),
-          ],
-        ));
+        await manageRecoveryEntries(context, {'id': status['id'], 'item_id': status['item_id']});
         return;
       }
       final codes = TextEditingController();
-      final save = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-        title: const Text('录入恢复码'),
-        content: TextField(controller: codes, minLines: 3, maxLines: 8, decoration: const InputDecoration(hintText: '每行一条')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const LText('common.save')),
-        ],
-      ));
-      final text = codes.text;
-      codes.dispose();
-      if (save != true || !mounted) return;
-      if (!await requireTouchId(context, reason: '录入恢复码', confirmed: true)) return;
-      await AgentBridge.manage({'action': 'mfa_recovery_save', 'item_id': itemId, 'codes': text.split(RegExp(r'[\s,;]+')).where((code) => code.trim().isNotEmpty).toList()});
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('恢复码已录入')));
+      var saving = false;
+      try {
+        await showDraftDialog<void>(
+          context: context,
+          hasChanges: () => codes.text.isNotEmpty,
+          isBusy: () => saving,
+          builder: (_) => StatefulBuilder(builder: (ctx, update) => AlertDialog(
+            title: const Text('录入恢复码'),
+            content: TextField(controller: codes, enabled: !saving, minLines: 3, maxLines: 8,
+                decoration: const InputDecoration(hintText: '每行一条')),
+            actions: [
+              TextButton(onPressed: saving ? null : () => Navigator.maybePop(ctx), child: const LText('common.cancel')),
+              FilledButton(onPressed: saving ? null : () async {
+                update(() => saving = true);
+                try {
+                  if (!await requireTouchId(ctx, reason: '录入恢复码')) return;
+                  final entries = codes.text.split(RegExp(r'[\s,;]+')).where((code) => code.trim().isNotEmpty).toList();
+                  await AgentBridge.manage({'action': 'mfa_recovery_save', 'item_id': itemId, 'codes': entries});
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('恢复码已录入')));
+                } catch (error) {
+                  vaultMessage(ctx, error);
+                } finally {
+                  if (ctx.mounted) update(() => saving = false);
+                }
+              }, child: const LText('common.save')),
+            ],
+          )),
+        );
+      } finally {
+        codes.dispose();
+      }
     } catch (error) { vaultMessage(context, error); }
   }
 

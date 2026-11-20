@@ -37,6 +37,7 @@ class CredPivotAndroidApp extends StatelessWidget {
       theme: buildAppTheme(brightness: Brightness.light),
       darkTheme: buildAppTheme(brightness: Brightness.dark),
       themeMode: AppPresentation.instance.mode,
+      builder: (_, child) => AppDialogShortcuts(child: child ?? const SizedBox.shrink()),
       home: const _AndroidHome(),
     ),
   );

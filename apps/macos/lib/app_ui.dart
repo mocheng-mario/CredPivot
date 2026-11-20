@@ -1,6 +1,58 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'app_presentation.dart';
 export 'app_presentation.dart';
+
+class AppDialogShortcuts extends StatefulWidget {
+  const AppDialogShortcuts({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<AppDialogShortcuts> createState() => _AppDialogShortcutsState();
+}
+
+class _AppDialogShortcutsState extends State<AppDialogShortcuts> {
+  @override
+  void initState() {
+    super.initState();
+    // macOS 文本编辑快捷键会拦截 Esc，先检查当前焦点是否在弹窗。
+    FocusManager.instance.addEarlyKeyEventHandler(_handleEscape);
+  }
+
+  @override
+  void dispose() {
+    FocusManager.instance.removeEarlyKeyEventHandler(_handleEscape);
+    super.dispose();
+  }
+
+  KeyEventResult _handleEscape(KeyEvent event) {
+    if (event.logicalKey != LogicalKeyboardKey.escape || event is KeyUpEvent) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isAltPressed || keyboard.isControlPressed ||
+        keyboard.isMetaPressed || keyboard.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    final focused = FocusManager.instance.primaryFocus?.context;
+    if (focused == null || !focused.mounted) return KeyEventResult.ignored;
+    final route = ModalRoute.of(focused);
+    if (route is! PopupRoute || !route.isCurrent) return KeyEventResult.ignored;
+    final editing = focused.findAncestorStateOfType<EditableTextState>()?.widget.controller.value;
+    if (editing != null && editing.isComposingRangeValid && !editing.composing.isCollapsed) {
+      return KeyEventResult.ignored;
+    }
+    // maybePop 会遵守 PopScope，并在有草稿时触发原来的取消处理。
+    if (event is KeyDownEvent) unawaited(route.navigator?.maybePop());
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
 
 // 表单内容约占窗口一半；小窗口保证可读，大窗口避免单行过长。
 double appEditDialogWidth(BuildContext context) {

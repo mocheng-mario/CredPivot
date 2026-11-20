@@ -272,7 +272,7 @@ class _ServerLoginPanelState extends State<ServerLoginPanel> {
     }
     try {
       final session = await AgentBridge.clipboardSession();
-      if (!mounted || !await requireTouchId(context, reason: tr('server.copyPassword.reason'))) return;
+      if (!mounted || !await requireTouchId(context, reason: tr('server.copyPassword.reason'), confirmAction: false)) return;
       final detail = await AgentBridge.manage({'action': 'server_profile_password', 'id': row['id']});
       await AgentBridge.copyConcealed(detail['password'] as String? ?? '', session: session);
       if (mounted) {

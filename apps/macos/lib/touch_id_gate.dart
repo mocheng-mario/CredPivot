@@ -11,18 +11,19 @@ void clearSensitiveAuthGrace() {
   _sensitiveAuthGeneration++;
 }
 
-/// 身份验证由 Agent 限时复用；每个敏感动作仍单独确认用户意图。
+/// 身份验证由 Agent 限时复用；只读操作可直接进入验证。
 Future<bool> requireTouchId(
   BuildContext context, {
   required String reason,
   bool confirmed = false,
+  bool confirmAction = true,
 }) async {
   if (!context.mounted || _confirmingSensitiveOperation) return false;
   final localizedReason = tr(reason);
   final generation = _sensitiveAuthGeneration;
   _confirmingSensitiveOperation = true;
   try {
-    if (!confirmed) {
+    if (confirmAction && !confirmed) {
       ModalRoute<bool>? confirmationRoute;
       final accepted = await showDialog<bool>(
         context: context,
