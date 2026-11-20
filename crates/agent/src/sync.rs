@@ -82,7 +82,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
         AgentRequest::SyncBootstrapFinish { location, head, template } => {
             if !vault.unlocked { return Err(AgentError::Locked); }
             let settings = credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?;
-            if settings.webdav.as_ref().map(|s|s.location.as_str()) != Some(location.as_str()) {
+            if settings.sync_location() != Some(location.as_str()) {
                 return Err(AgentError::Vault("sync.errors.configuration".into()));
             }
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
@@ -130,6 +130,38 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 .map_err(vault_error)?;
             vault.sync_plan = None;
             Ok(json!({"disconnected":true}))
+        }
+        AgentRequest::SyncGoogleDriveConfigure { settings } => {
+            if !vault.authorize_sensitive_operation() {
+                return Err(AgentError::Protocol("auth_required".into()));
+            }
+            let mut app = credpivot_core::read_app_settings()
+                .map_err(|_| AgentError::Vault("sync.errors.settingsRead".into()))?;
+            if app.webdav.is_some() || settings.as_ref().is_some_and(|config| !config.valid())
+                || matches!((&app.google_drive, &settings), (Some(old), Some(new)) if old.location != new.location)
+            {
+                return Err(AgentError::Vault("sync.errors.configuration".into()));
+            }
+            let previous = std::mem::replace(&mut app.google_drive, settings);
+            let disconnect = if app.google_drive.is_none() && previous.is_some() {
+                let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
+                let tx = db.conn().unchecked_transaction().map_err(|error| vault_error(error.into()))?;
+                sync::disconnect(&tx).map_err(vault_error)?;
+                Some(tx)
+            } else {
+                None
+            };
+            credpivot_core::write_app_settings(&app)
+                .map_err(|_| AgentError::Vault("sync.googleDrive.settingsWrite".into()))?;
+            if let Some(tx) = disconnect {
+                if let Err(error) = tx.commit() {
+                    app.google_drive = previous;
+                    let _ = credpivot_core::write_app_settings(&app);
+                    return Err(vault_error(error.into()));
+                }
+                vault.sync_plan = None;
+            }
+            Ok(json!({"saved": true}))
         }
         AgentRequest::SyncPrepare {
             location,

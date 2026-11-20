@@ -15,6 +15,36 @@ use zeroize::Zeroizing;
 
 const FORMAT: &str = "credpivot-sync";
 pub const MAX_SYNC_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoogleDriveSettings {
+    pub folder_id: String,
+    pub root_id: String,
+    pub account_id: String,
+    pub account_email: String,
+    pub label: String,
+    pub location: String,
+    pub automatic: bool,
+    pub interval_seconds: u64,
+}
+
+impl GoogleDriveSettings {
+    pub fn valid(&self) -> bool {
+        let valid_id = |id: &str| !id.is_empty() && id.len() <= 128
+            && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+        valid_id(&self.folder_id) && valid_id(&self.root_id) && valid_id(&self.account_id)
+            && self.folder_id != self.root_id
+            && !self.account_email.is_empty() && self.account_email.len() <= 320
+            && !self.account_email.chars().any(char::is_control)
+            && !self.label.is_empty() && self.label.len() <= 512 && !self.label.chars().any(char::is_control)
+            && self.location == hex::encode(Sha256::digest(format!(
+                "google-drive:{}:{}:{}", self.account_id, self.folder_id, self.root_id
+            )))
+            && (60..=3600).contains(&self.interval_seconds)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebDavSettings {

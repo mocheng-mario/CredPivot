@@ -108,14 +108,17 @@ List<Widget> appFormFields(List<Widget> fields) => [
 
 // 全应用统一名称列和控件列；窄窗口改为上下排列，避免压缩输入区域。
 class AppFieldRow extends StatelessWidget {
-  const AppFieldRow({super.key, required this.label, required this.child, this.help});
+  const AppFieldRow({super.key, required this.label, required this.child, this.help, this.onHelpPressed});
   final String label;
   final String? help;
   final Widget child;
+  final VoidCallback? onHelpPressed;
 
   @override
   Widget build(BuildContext context) {
     final help = this.help;
+    final helpIcon = Icon(Icons.info_outline_rounded, size: 17,
+        color: Theme.of(context).colorScheme.onSurfaceVariant);
     return Padding(
       padding: EdgeInsets.symmetric(vertical: Theme.of(context).platform == TargetPlatform.android ? 12 : 16),
       child: LayoutBuilder(builder: (context, constraints) {
@@ -124,15 +127,19 @@ class AppFieldRow extends StatelessWidget {
               style: Theme.of(context).textTheme.titleSmall)),
           if (help != null && help.isNotEmpty) ...[
             const SizedBox(width: 8),
-            Tooltip(
-              message: help,
-              triggerMode: TooltipTriggerMode.tap,
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(Icons.info_outline_rounded, size: 17,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant),
+            if (onHelpPressed != null)
+              IconButton(
+                tooltip: help,
+                onPressed: onHelpPressed,
+                visualDensity: VisualDensity.compact,
+                icon: helpIcon,
+              )
+            else
+              Tooltip(
+                message: help,
+                triggerMode: TooltipTriggerMode.tap,
+                child: Padding(padding: const EdgeInsets.all(4), child: helpIcon),
               ),
-            ),
           ],
         ]);
         final input = Semantics(label: label, child: child);

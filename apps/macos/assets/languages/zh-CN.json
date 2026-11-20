@@ -10958,8 +10958,8 @@
       ]
     },
     "navigation.sync.description": {
-      "source": "通过 WebDAV 同步加密保险库，查看同步状态与冲突。",
-      "translation": "通过 WebDAV 同步加密保险库，查看同步状态与冲突。",
+      "source": "通过 WebDAV 或 Google Drive 同步加密保险库，查看同步状态与冲突。",
+      "translation": "通过 WebDAV 或 Google Drive 同步加密保险库，查看同步状态与冲突。",
       "description": "WebDAV 同步配置或状态提示",
       "placeholders": {},
       "locations": [
@@ -10969,8 +10969,8 @@
       ]
     },
     "sync.title": {
-      "source": "WebDAV 同步",
-      "translation": "WebDAV 同步",
+      "source": "云端同步",
+      "translation": "云端同步",
       "description": "WebDAV 同步配置或状态提示",
       "placeholders": {},
       "locations": [
@@ -10999,6 +10999,15 @@
         "webdav_sync.dart",
         "CredPivotPlatform.swift",
         "sync.rs"
+      ]
+    },
+    "sync.configure.disconnectToSwitch": {
+      "source": "请先在同步页面解除当前绑定，再配置新的同步服务。",
+      "translation": "请先在同步页面解除当前绑定，再配置新的同步服务。",
+      "description": "切换同步服务时的操作提示",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
       ]
     },
     "sync.configure.help": {
@@ -11125,9 +11134,9 @@
       ]
     },
     "sync.auth.disconnect": {
-      "source": "解除本机同步绑定并删除已保存的应用密码；本地数据和远端文件保留",
-      "translation": "解除本机同步绑定并删除已保存的应用密码；本地数据和远端文件保留",
-      "description": "WebDAV 同步：解除本机同步绑定并删除已保存的应用密码；本地数据和远端文件保留",
+      "source": "解除本机同步绑定并清理已保存的连接凭据；本地数据和远端文件保留",
+      "translation": "解除本机同步绑定并清理已保存的连接凭据；本地数据和远端文件保留",
+      "description": "WebDAV 同步：解除本机同步绑定并清理已保存的连接凭据；本地数据和远端文件保留",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
@@ -12243,9 +12252,18 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "sync.configure.service": {
+      "source": "同步服务",
+      "translation": "同步服务",
+      "description": "选择 WebDAV 或 Google Drive",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
     "sync.configure.provider": {
-      "source": "服务提供方",
-      "translation": "服务提供方",
+      "source": "WebDAV 提供方",
+      "translation": "WebDAV 提供方",
       "description": "WebDAV 同步配置或状态提示",
       "placeholders": {},
       "locations": [
@@ -12253,9 +12271,83 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "sync.docs.title": {
+      "source": "{provider} 的 WebDAV 文档",
+      "translation": "{provider} 的 WebDAV 文档",
+      "description": "WebDAV 提供方文档提示标题",
+      "placeholders": {
+        "provider": "Text"
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.docs.custom": {
+      "source": "填写服务器提供的 HTTPS WebDAV 地址、用户名和密码。可查阅 WebDAV 协议规范。",
+      "translation": "填写服务器提供的 HTTPS WebDAV 地址、用户名和密码。可查阅 WebDAV 协议规范。",
+      "description": "通用 WebDAV 文档提示",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.docs.nutstore": {
+      "source": "在坚果云的安全选项中找到「第三方应用管理」，为 CredPivot 生成应用密码。",
+      "translation": "在坚果云的安全选项中找到「第三方应用管理」，为 CredPivot 生成应用密码。",
+      "description": "坚果云 WebDAV 文档提示",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.docs.nextcloud": {
+      "source": "在 Nextcloud 的文件设置中复制 WebDAV 地址。可在个人设置的「安全」中生成应用密码。",
+      "translation": "在 Nextcloud 的文件设置中复制 WebDAV 地址。可在个人设置的「安全」中生成应用密码。",
+      "description": "Nextcloud WebDAV 文档提示",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.docs.owncloud": {
+      "source": "参照 ownCloud 文档确认 WebDAV 地址，填写对应的用户名和密码。",
+      "translation": "参照 ownCloud 文档确认 WebDAV 地址，填写对应的用户名和密码。",
+      "description": "ownCloud WebDAV 文档提示",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.docs.open": {
+      "source": "查看文档",
+      "translation": "查看文档",
+      "description": "在浏览器中打开 WebDAV 文档",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.docs.openFailed": {
+      "source": "无法打开浏览器。可复制文档地址后手动打开。",
+      "translation": "无法打开浏览器。可复制文档地址后手动打开。",
+      "description": "打开 WebDAV 文档失败的提示",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.providers.webdav": {
+      "source": "WebDAV",
+      "translation": "WebDAV",
+      "description": "WebDAV 同步服务",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
     "sync.providers.custom": {
-      "source": "通用 WebDAV / 自建服务",
-      "translation": "通用 WebDAV / 自建服务",
+      "source": "通用 / 自建服务",
+      "translation": "通用 / 自建服务",
       "description": "WebDAV 同步配置或状态提示",
       "placeholders": {},
       "locations": [
@@ -12311,6 +12403,24 @@
       "locations": [
         "webdav_sync.dart",
         "CredPivotPlatform.swift"
+      ]
+    },
+    "sync.configure.serverTemplateHelp": {
+      "source": "可直接填写完整 WebDAV 地址。也可以填写站点地址和用户名，再补全 WebDAV 地址。站点安装在子目录时，请一并填写子目录。",
+      "translation": "可直接填写完整 WebDAV 地址。也可以填写站点地址和用户名，再补全 WebDAV 地址。站点安装在子目录时，请一并填写子目录。",
+      "description": "Nextcloud 和 ownCloud 的 WebDAV 地址填写说明",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.configure.fillWebDavAddress": {
+      "source": "补全 WebDAV 地址",
+      "translation": "补全 WebDAV 地址",
+      "description": "从站点地址和用户名生成 WebDAV 地址",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
       ]
     },
     "sync.configure.port": {
@@ -12471,6 +12581,156 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "sync.providers.googleDrive": {
+      "source": "Google Drive",
+      "translation": "Google Drive",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.authorize": {
+      "source": "连接 Google 账号",
+      "translation": "连接 Google 账号",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.permission": {
+      "source": "使用 Google 账号授权，将保险库加密快照保存到 CredPivot 创建的 Drive 文件夹。",
+      "translation": "使用 Google 账号授权，将保险库加密快照保存到 CredPivot 创建的 Drive 文件夹。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.folder": {
+      "source": "Drive 同步文件夹",
+      "translation": "Drive 同步文件夹",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.create": {
+      "source": "新建 Drive 同步文件夹",
+      "translation": "新建 Drive 同步文件夹",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.noFolders": {
+      "source": "此账号下还没有 CredPivot 同步文件夹。",
+      "translation": "此账号下还没有 CredPivot 同步文件夹。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.folderMissing": {
+      "source": "找不到此同步文件夹，请检查 Google 账号和 Drive 文件夹。",
+      "translation": "找不到此同步文件夹，请检查 Google 账号和 Drive 文件夹。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.accountMismatch": {
+      "source": "请选择原来连接同步文件夹的 Google 账号。",
+      "translation": "请选择原来连接同步文件夹的 Google 账号。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.authorization": {
+      "source": "Google 授权失败或已过期，请重新连接 Google 账号。",
+      "translation": "Google 授权失败或已过期，请重新连接 Google 账号。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.access": {
+      "source": "Google Drive 拒绝访问，请检查授权和文件夹权限。",
+      "translation": "Google Drive 拒绝访问，请检查授权和文件夹权限。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.quota": {
+      "source": "Google Drive 存储空间不足。",
+      "translation": "Google Drive 存储空间不足。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.buildConfig": {
+      "source": "此安装包尚未配置 Google Drive 授权。",
+      "translation": "此安装包尚未配置 Google Drive 授权。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.cancelled": {
+      "source": "已取消 Google 授权。",
+      "translation": "已取消 Google 授权。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.returnToApp": {
+      "source": "已完成授权操作，可关闭此标签页并返回 CredPivot。",
+      "translation": "已完成授权操作，可关闭此标签页并返回 CredPivot。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
+    "sync.googleDrive.settingsWrite": {
+      "source": "Google Drive 连接配置保存失败，请重试。",
+      "translation": "Google Drive 连接配置保存失败，请重试。",
+      "description": "Google Drive 保险库同步",
+      "placeholders": {},
+      "locations": [
+        "google_drive_setup.dart",
+        "google_drive_sync.dart"
+      ]
+    },
     "sync.providers.s3": {
       "source": "S3 / S3 兼容存储（未实现）",
       "translation": "S3 / S3 兼容存储（未实现）",
@@ -12481,8 +12741,8 @@
       ]
     },
     "sync.providers.s3Unavailable": {
-      "source": "尚未实现。S3 / S3 兼容存储已列为下一项同步能力，目前暂不支持配置或保存。",
-      "translation": "尚未实现。S3 / S3 兼容存储已列为下一项同步能力，目前暂不支持配置或保存。",
+      "source": "S3 / S3 兼容存储尚未实现，目前暂不支持配置或保存。",
+      "translation": "S3 / S3 兼容存储尚未实现，目前暂不支持配置或保存。",
       "description": "S3 同步计划入口及未实现提示",
       "placeholders": {},
       "locations": [
@@ -16529,8 +16789,8 @@
       ]
     },
     "setup.webdav": {
-      "source": "从 WebDAV 打开保险库",
-      "translation": "从 WebDAV 打开保险库",
+      "source": "从云端打开保险库",
+      "translation": "从云端打开保险库",
       "description": "Vault setup and WebDAV bootstrap.",
       "placeholders": {},
       "locations": [
@@ -16601,8 +16861,8 @@
       ]
     },
     "setup.unconfiguredHelp": {
-      "source": "可以先调整外观或查看日志。保存凭据前，需要新建、恢复或从 WebDAV 打开保险库。",
-      "translation": "可以先调整外观或查看日志。保存凭据前，需要新建、恢复或从 WebDAV 打开保险库。",
+      "source": "可以先调整外观或查看日志。保存凭据前，需要新建、恢复或从云端打开保险库。",
+      "translation": "可以先调整外观或查看日志。保存凭据前，需要新建、恢复或从云端打开保险库。",
       "description": "Vault setup and WebDAV bootstrap.",
       "placeholders": {},
       "locations": [
@@ -16697,8 +16957,8 @@
       ]
     },
     "sync.bootstrap.title": {
-      "source": "从 WebDAV 打开保险库",
-      "translation": "从 WebDAV 打开保险库",
+      "source": "从云端打开保险库",
+      "translation": "从云端打开保险库",
       "description": "Vault setup and WebDAV bootstrap.",
       "placeholders": {},
       "locations": [
@@ -16810,8 +17070,8 @@
       ]
     },
     "sync.bootstrap.connected": {
-      "source": "已接入 WebDAV。后续变更将按照同步设置进行同步，本次打开没有上传新版本。",
-      "translation": "已接入 WebDAV。后续变更将按照同步设置进行同步，本次打开没有上传新版本。",
+      "source": "已接入云端。后续变更将按照同步设置进行同步，本次打开没有上传新版本。",
+      "translation": "已接入云端。后续变更将按照同步设置进行同步，本次打开没有上传新版本。",
       "description": "Vault setup and WebDAV bootstrap.",
       "placeholders": {},
       "locations": [

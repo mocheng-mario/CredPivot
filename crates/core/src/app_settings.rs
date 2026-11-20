@@ -44,6 +44,8 @@ pub struct AppSettings {
     pub chrome_extension_id: Option<String>,
     pub vault_directory: Option<String>,
     pub webdav: Option<crate::sync::WebDavSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub google_drive: Option<crate::sync::GoogleDriveSettings>,
     // 每台设备独立保存各保险库的同步来源名，不通过业务快照覆盖其他设备的名称。
     pub sync_host_names: std::collections::BTreeMap<String, String>,
 }
@@ -85,12 +87,18 @@ impl Default for AppSettings {
             chrome_extension_id: None,
             vault_directory: None,
             webdav: None,
+            google_drive: None,
             sync_host_names: std::collections::BTreeMap::new(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn sync_location(&self) -> Option<&str> {
+        self.webdav.as_ref().map(|config| config.location.as_str())
+            .or_else(|| self.google_drive.as_ref().map(|config| config.location.as_str()))
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if crate::ssh_git::normalize_trusted_repositories(&self.git_ssh_trusted_repositories).is_err() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
@@ -118,6 +126,8 @@ impl AppSettings {
             && !self.language.is_empty() && self.language.len() <= 64
             && self.language.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
             && self.webdav.as_ref().is_none_or(|s| s.valid())
+            && self.google_drive.as_ref().is_none_or(|s| s.valid())
+            && (self.webdav.is_none() || self.google_drive.is_none())
             && self.sync_host_names.len() <= 128
             && self.sync_host_names.iter().all(|(id, name)| {
                 uuid::Uuid::parse_str(id).is_ok() && crate::sync::valid_host_name(name)

@@ -8,6 +8,8 @@ import 'app_ui.dart';
 import 'credential_confirm.dart';
 import 'touch_id_gate.dart';
 import 'android_webdav.dart';
+import 'google_drive_setup.dart';
+import 'google_drive_sync.dart';
 import 'sync_scopes.dart';
 
 /// 生命周期属于 App，而非侧边栏页面；离开同步页后仍可同步，锁定则取消网络操作。
@@ -22,9 +24,10 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get vaultDownload => scopeEnabled(policy, 'vault', 'download');
   bool get vaultUpload => scopeEnabled(policy, 'vault', 'upload');
   bool get writesPaused => settings['writes_paused'] == true;
+  bool get usesGoogleDrive => settings['provider'] == googleDriveProvider;
   bool get canUploadVault => vaultUpload && !writesPaused;
   bool get anyDownload => syncScopeNames.keys.any((kind) => scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
-  bool get settingsDownload => syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
+  bool get settingsDownload => !usesGoogleDrive && syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   Map<String, dynamic>? _remote;
   bool unlocked = false, busy = false, _started = false, _attention = false;
   bool _interacting = false;
@@ -143,6 +146,15 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<Map<String, dynamic>> _invoke(String method, [Map<String, dynamic>? args]) async {
+    final drive = GoogleDriveSync.instance;
+    if (method == 'webdavSettings') {
+      final active = await drive.activeSettings();
+      if (active.isNotEmpty) return active;
+    } else if (method == 'webdavCancel') {
+      drive.cancel();
+    } else if (usesGoogleDrive || args?['provider'] == googleDriveProvider) {
+      return drive.invoke(method, settings, args);
+    }
     if (Platform.isAndroid) return AndroidWebDav.instance.invoke(method, args);
     return Map<String, dynamic>.from(await _channel.invokeMethod<Map>(method, args) ?? {});
   }
@@ -538,7 +550,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         : 'sync.result.completed');
     notifyListeners();
     // 只有已验证并完成确认的远端版本才能作为清理依据；失败上传留到后续成功同步再处理。
-    if (epoch == _epoch &&
+    if (!usesGoogleDrive && epoch == _epoch &&
         unlocked &&
         connected &&
         canUploadVault &&
@@ -647,13 +659,17 @@ class WebDavSyncPage extends StatelessWidget {
 
   static Future<Map<String, dynamic>?> configurationDraft(BuildContext context, {bool bootstrap = false, Map<String, dynamic>? initialSettings}) async {
     final sync = WebDavSync.instance;
-    final stored = initialSettings ?? (bootstrap ? <String, dynamic>{} : sync.settings);
-    final chosenPolicy = !bootstrap && sync.configured
+    final current = initialSettings ?? (bootstrap ? <String, dynamic>{} : sync.settings);
+    final stored = current['provider'] == googleDriveProvider ? <String, dynamic>{} : current;
+    var chosenPolicy = !bootstrap && sync.configured && !sync.usesGoogleDrive
       ? Map<String, dynamic>.from(sync.policy)
-      : stored['sync_policy'] is Map
-      ? await chooseSyncScopes(context, Map<String, dynamic>.from(stored['sync_policy'] as Map), requireVaultDownload: bootstrap)
-      : await chooseSavedSyncScopes(context, location: stored['location']?.toString() ?? '', requireVaultDownload: bootstrap);
-    if (chosenPolicy == null || !context.mounted) return null;
+      : null;
+    Future<bool> chooseWebDavPolicy(BuildContext context) async {
+      chosenPolicy ??= stored['sync_policy'] is Map
+          ? await chooseSyncScopes(context, Map<String, dynamic>.from(stored['sync_policy'] as Map), requireVaultDownload: bootstrap)
+          : await chooseSavedSyncScopes(context, location: stored['location']?.toString() ?? '', requireVaultDownload: bootstrap);
+      return chosenPolicy != null;
+    }
     final server = TextEditingController(
         text: stored['server_url']?.toString() ?? '');
     final existing = Uri.tryParse(server.text);
@@ -666,10 +682,60 @@ class WebDavSyncPage extends StatelessWidget {
     final password = TextEditingController(text: bootstrap ? stored['password']?.toString() ?? '' : '');
     final dailyHistoryCount = TextEditingController(
         text: ((stored['daily_history_count'] as num?)?.toInt() ?? 5).toString());
-    // 下一项实现 S3 / S3 兼容存储；目前仅展示入口，不提交为 WebDAV 配置。
-    const providers = ['custom', 'nutstore', 'nextcloud', 'owncloud', 's3'];
-    var provider = stored['provider']?.toString() ?? 'custom';
-    if (!providers.contains(provider)) provider = 'custom';
+    const services = ['webdav', googleDriveProvider];
+    const webDavDocs = {
+      'custom': 'https://datatracker.ietf.org/doc/html/rfc4918',
+      'nutstore': 'https://help.jianguoyun.com/?p=2064',
+      'nextcloud': 'https://docs.nextcloud.com/server/latest/user_manual/en/files/access_webdav.html',
+      'owncloud': 'https://doc.owncloud.com/server/11.1/classic_ui/files/access_webdav.html',
+    };
+    const nutstoreAddress = 'https://dav.jianguoyun.com/dav/';
+    var service = current['provider'] == googleDriveProvider ? googleDriveProvider : 'webdav';
+    var provider = current['provider']?.toString() ?? 'custom';
+    if (!webDavDocs.containsKey(provider)) provider = 'custom';
+    var filledNutstoreAddress = false;
+    bool selectedGoogleDrive() => service == googleDriveProvider;
+    bool supportsAddressTemplate() => provider == 'nextcloud' || provider == 'owncloud';
+    bool switchBlocked() =>
+        !bootstrap && sync.configured && (selectedGoogleDrive() != sync.usesGoogleDrive);
+    Future<void> showWebDavDocs(BuildContext context, String selected) async {
+      final url = webDavDocs[selected]!;
+      var openFailed = false;
+      await showDialog<void>(context: context, builder: (_) => StatefulBuilder(
+        builder: (dialog, update) => AlertDialog(
+          title: LText('sync.docs.title', args: {'provider': tr('sync.providers.$selected')}),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              LText('sync.docs.$selected'),
+              if (openFailed) ...[
+                const SizedBox(height: 12),
+                const LText('sync.docs.openFailed'),
+                SelectableText(url),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialog), child: const LText('common.close')),
+            TextButton(
+              onPressed: () async {
+                var opened = false;
+                try {
+                  opened = await WebDavSync._channel.invokeMethod<bool>('openHttpsUrl', url) == true;
+                } on PlatformException {
+                  // 保留提示，方便手动打开链接。
+                } on MissingPluginException {
+                  // 旧版宿主不支持打开链接时，仍可复制地址。
+                }
+                if (dialog.mounted) update(() => openFailed = !opened);
+              },
+              child: const LText('sync.docs.open'),
+            ),
+          ],
+        ),
+      ));
+    }
     var interval = (stored['interval_seconds'] as num?)?.toInt() ?? 300;
     final intervals = {60, 300, 900, 1800, 3600, interval}.toList()..sort();
     var automatic = stored['automatic'] != false;
@@ -678,6 +744,7 @@ class WebDavSyncPage extends StatelessWidget {
       port.text,
       directory.text,
       username.text,
+      service,
       provider,
       interval,
       automatic,
@@ -754,6 +821,31 @@ class WebDavSyncPage extends StatelessWidget {
       return null;
     }
 
+    String? usernameError(String? value) {
+      final raw = value ?? '';
+      final name = raw.trim();
+      return name.isEmpty || utf8.encode(name).length > 1024 ||
+          raw.contains(':') || RegExp(r'[\x00-\x1f\x7f]').hasMatch(raw)
+          ? tr('sync.errors.username')
+          : null;
+    }
+
+    String? suggestedWebDavAddress() {
+      if (!supportsAddressTemplate() || addressError(server.text) != null ||
+          usernameError(username.text) != null) return null;
+      final name = username.text.trim();
+      if (name == '.' || name == '..' || name.contains('/') || name.contains('\\')) return null;
+      final uri = Uri.parse(server.text.trim());
+      final segments = uri.pathSegments.toList();
+      if (segments.any((part) => ['remote.php', 'public.php', 'dav', 'webdav'].contains(part.toLowerCase()))) {
+        return null;
+      }
+      while (segments.isNotEmpty && segments.last.isEmpty) {
+        segments.removeLast();
+      }
+      return uri.replace(pathSegments: [...segments, 'remote.php', 'dav', 'files', name, '']).toString();
+    }
+
     String previewUrl() {
       if (addressError(server.text) != null ||
           portError(port.text) != null ||
@@ -788,7 +880,8 @@ class WebDavSyncPage extends StatelessWidget {
                 port.text,
                 directory.text,
                 username.text,
-                provider == 's3' ? initial[4] : provider,
+                service,
+                provider,
                 interval,
                 automatic,
                 dailyHistoryCount.text
@@ -811,55 +904,77 @@ class WebDavSyncPage extends StatelessWidget {
                                         crossAxisAlignment:
                                             CrossAxisAlignment.stretch,
                                         children: [
-                                          if (provider != 's3') ...[
-                                            const LText('sync.configure.help'),
-                                            const SizedBox(height: 20),
-                                          ],
-                                          AppFieldRow(label: tr(
-                                                      'sync.configure.provider'), child: DropdownButtonFormField<String>(
-                                              initialValue: provider,
+                                          AppFieldRow(label: tr('sync.configure.service'),
+                                            child: DropdownButtonFormField<String>(
+                                              initialValue: service,
                                               isExpanded: true,
                                               decoration: InputDecoration(),
-                                              items: providers
+                                              items: services
                                                   .map((v) => DropdownMenuItem(
                                                       value: v,
-                                                      child: LText(
-                                                          'sync.providers.$v')))
+                                                      child: LText(v == googleDriveProvider
+                                                          ? 'sync.providers.googleDrive'
+                                                          : 'sync.providers.webdav')))
                                                   .toList(),
                                               onChanged: (value) {
-                                                if (value != null) {
-                                                  setLocal(() {
-                                                    clearTest();
-                                                    provider = value;
-                                                    // 模板只补全空地址，切换提供方不覆盖用户已经输入的自定义连接。
-                                                    if (server.text
-                                                            .trim()
-                                                            .isEmpty &&
-                                                        value == 'nutstore') {
-                                                      server.text =
-                                                          'https://dav.jianguoyun.com/dav/';
-                                                    }
-                                                  });
-                                                }
+                                                if (value == null || value == service) return;
+                                                setLocal(() {
+                                                  service = value;
+                                                  clearTest();
+                                                });
                                               })),
                                           const SizedBox(height: 18),
-                                          if (provider == 's3')
-                                            AppNotice(tr(
-                                                'sync.providers.s3Unavailable'))
+                                          if (switchBlocked())
+                                            AppNotice(tr('sync.configure.disconnectToSwitch'))
+                                          else if (selectedGoogleDrive())
+                                            const LText('sync.googleDrive.permission')
                                           else ...[
+                                            AppFieldRow(label: tr('sync.configure.provider'),
+                                              help: tr('sync.docs.title', args: {'provider': tr('sync.providers.$provider')}),
+                                              onHelpPressed: () => showWebDavDocs(ctx, provider),
+                                              child: DropdownButtonFormField<String>(
+                                                initialValue: provider,
+                                                isExpanded: true,
+                                                decoration: InputDecoration(),
+                                                items: webDavDocs.keys.map((value) => DropdownMenuItem(
+                                                  value: value,
+                                                  child: LText('sync.providers.$value'),
+                                                )).toList(),
+                                                onChanged: (value) {
+                                                  if (value == null || value == provider) return;
+                                                  setLocal(() {
+                                                    provider = value;
+                                                    clearTest();
+                                                    if (filledNutstoreAddress && provider != 'nutstore') {
+                                                      server.clear();
+                                                      filledNutstoreAddress = false;
+                                                    }
+                                                    if (provider == 'nutstore' && server.text.trim().isEmpty) {
+                                                      server.text = nutstoreAddress;
+                                                      filledNutstoreAddress = true;
+                                                    }
+                                                  });
+                                                },
+                                              )),
+                                            const SizedBox(height: 18),
+                                            const LText('sync.configure.help'),
+                                            const SizedBox(height: 12),
                                             LText(provider == 'nutstore'
                                                 ? 'sync.configure.policyNutstore'
                                                 : 'sync.configure.policyStandard'),
                                             const SizedBox(height: 18),
                                             AppFieldRow(label: tr(
-                                                        'sync.configure.server'), help: tr(
-                                                        'sync.configure.serverHelp'), child: TextFormField(
+                                                        'sync.configure.server'), help: tr(supportsAddressTemplate()
+                                                        ? 'sync.configure.serverTemplateHelp'
+                                                        : 'sync.configure.serverHelp'), child: TextFormField(
                                                 controller: server,
                                                 autocorrect: false,
                                                 enableSuggestions: false,
                                                 validator: addressError,
-                                                onChanged: (_) =>
-                                                    setLocal(clearTest),
+                                                onChanged: (_) => setLocal(() {
+                                                  filledNutstoreAddress = false;
+                                                  clearTest();
+                                                }),
                                                 decoration: InputDecoration(errorMaxLines: 3))),
                                             const SizedBox(height: 18),
                                             AppFieldRow(label: tr(
@@ -898,19 +1013,20 @@ class WebDavSyncPage extends StatelessWidget {
                                                     setLocal(clearTest),
                                                 autocorrect: false,
                                                 enableSuggestions: false,
-                                                validator: (v) => v == null ||
-                                                        v.trim().isEmpty ||
-                                                        utf8
-                                                                .encode(
-                                                                    v.trim())
-                                                                .length >
-                                                            1024 ||
-                                                        v.contains(':') ||
-                                                        RegExp(r'[\x00-\x1f\x7f]')
-                                                            .hasMatch(v)
-                                                    ? tr('sync.errors.username')
-                                                    : null,
+                                                validator: usernameError,
                                                 decoration: InputDecoration(errorMaxLines: 3))),
+                                            if (suggestedWebDavAddress() case final String address)
+                                              Align(
+                                                alignment: Alignment.centerRight,
+                                                child: TextButton(
+                                                  onPressed: () => setLocal(() {
+                                                    server.text = address;
+                                                    filledNutstoreAddress = false;
+                                                    clearTest();
+                                                  }),
+                                                  child: const LText('sync.configure.fillWebDavAddress'),
+                                                ),
+                                              ),
                                             const SizedBox(height: 18),
                                             AppFieldRow(label: tr(
                                                         'sync.configure.password'), help: tr(
@@ -1091,20 +1207,22 @@ class WebDavSyncPage extends StatelessWidget {
                                 },
                           child: LText(
                               testing ? 'sync.test.stop' : 'common.cancel')),
-                      if (!bootstrap) OutlinedButton.icon(
-                          onPressed: testing || confirmingSave || provider == 's3'
+                      if (!bootstrap && !selectedGoogleDrive() && !switchBlocked()) OutlinedButton.icon(
+                          onPressed: testing || confirmingSave
                               ? null
                               : () async {
                                   if (form.currentState?.validate() != true) {
                                     return;
                                   }
-                                  final draft = draftValues();
                                   setLocal(() {
                                     testing = true;
                                     cancelRequested = false;
                                     testReport = null;
                                   });
+                                  Map<String, dynamic>? draft;
                                   try {
+                                    if (!await chooseWebDavPolicy(ctx) || !ctx.mounted || cancelRequested) return;
+                                    draft = draftValues();
                                     if (!await requireTouchId(ctx,
                                         reason: 'sync.auth.test')) {
                                       return;
@@ -1125,7 +1243,7 @@ class WebDavSyncPage extends StatelessWidget {
                                       setLocal(() => testReport = report);
                                     }
                                   } finally {
-                                    draft['password'] = '';
+                                    if (draft != null) draft['password'] = '';
                                     testStarted = false;
                                     if (ctx.mounted) {
                                       setLocal(() {
@@ -1137,13 +1255,29 @@ class WebDavSyncPage extends StatelessWidget {
                                 },
                           icon: const Icon(Icons.network_check, size: 18),
                           label: const LText('sync.test.action')),
-                      FilledButton(
-                          onPressed: provider == 's3' || testing || confirmingSave
+                      if (selectedGoogleDrive() && !switchBlocked())
+                        FilledButton(
+                          onPressed: confirmingSave ? null : () async {
+                            setLocal(() => confirmingSave = true);
+                            try {
+                              final drive = await googleDriveConfiguration(ctx, current, bootstrap: bootstrap);
+                              if (drive != null && ctx.mounted && (bootstrap || sync.unlocked)) {
+                                Navigator.pop(ctx, drive);
+                              }
+                            } finally {
+                              if (ctx.mounted) setLocal(() => confirmingSave = false);
+                            }
+                          },
+                          child: const LText('common.continue'),
+                        )
+                      else if (!switchBlocked()) FilledButton(
+                          onPressed: testing || confirmingSave
                               ? null
                               : () async {
                                   if (confirmingSave || form.currentState?.validate() != true) return;
                                   setLocal(() => confirmingSave = true);
                                   try {
+                                    if (!await chooseWebDavPolicy(ctx) || !ctx.mounted) return;
                                     // 确认和身份验证完成前保留表单；取消时继续编辑当前草稿。
                                     if (!bootstrap && !await requireTouchId(ctx, reason: 'sync.auth.configure')) return;
                                     if (!ctx.mounted || (!bootstrap && !sync.unlocked)) return;
@@ -1174,7 +1308,7 @@ class WebDavSyncPage extends StatelessWidget {
     }
     try {
       if (context.mounted) await sync.save(values);
-    } finally { values['password'] = ''; }
+    } finally { values['password'] = ''; values.remove('drive_connection'); }
   }
 
   Future<void> _initial(BuildContext context) async {
@@ -1588,7 +1722,7 @@ class WebDavSyncPage extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
               children: [
                 AppPanel(
-                    title: tr('sync.title'),
+                    title: tr(sync.usesGoogleDrive ? 'sync.providers.googleDrive' : 'sync.title'),
                     subtitle: tr('sync.description'),
                     icon: Icons.cloud_sync_outlined,
                     trailing: FilledButton.icon(
@@ -1741,7 +1875,7 @@ class WebDavSyncPage extends StatelessWidget {
                                       const LText('sync.actions.disconnect')),
                           ]),
                         ])),
-                if (sync.unlocked && sync.configured) ...[
+                if (sync.unlocked && sync.configured && !sync.usesGoogleDrive) ...[
                   const SizedBox(height: 20),
                   AppPanel(
                     title: tr('sync.template.title'),
@@ -1789,7 +1923,9 @@ class WebDavSyncPage extends StatelessWidget {
                     children: [Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                       AppFieldRow(label: tr('sync.configuration.address'),
                         child: SelectableText(sync.settings['root'].toString())),
-                      SyncScopeTable(policy: sync.scopeDraft ?? sync.policy,
+                      if (sync.usesGoogleDrive)
+                        AppFieldRow(label: tr('sync.googleDrive.folder'), child: Text(sync.settings['label'].toString()))
+                      else SyncScopeTable(policy: sync.scopeDraft ?? sync.policy,
                         onChanged: sync.busy || !sync.unlocked ? null : sync.updateScopes),
                       if (sync.scopesChanged) ...[
                         const SizedBox(height: 12),
@@ -1808,7 +1944,7 @@ class WebDavSyncPage extends StatelessWidget {
                           }, icon: const Icon(Icons.save_outlined), label: const LText('common.save')),
                         ])),
                       ],
-                      if (sync.vaultUpload) ...[
+                      if (sync.vaultUpload && !sync.usesGoogleDrive) ...[
                         const SizedBox(height: 12),
                         LText('sync.cleanup.policy', args: {
                           'dailyCount': (sync.settings['daily_history_count'] as num?)?.toInt() ?? 5}),

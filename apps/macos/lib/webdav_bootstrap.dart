@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'agent_bridge.dart';
 import 'app_ui.dart';
 import 'android_webdav.dart';
+import 'google_drive_sync.dart';
 import 'webdav_sync.dart';
 
 enum WebDavBootstrapOutcome { opened, createNew }
@@ -18,7 +19,7 @@ Future<WebDavBootstrapOutcome?> openWebDavBootstrap(BuildContext context, {
     if (!context.mounted) return null;
     return await showDialog<WebDavBootstrapOutcome>(context: context, barrierDismissible: false,
       builder: (_) => _BootstrapDialog(draft: values, onCreateTemplate: onCreateTemplate));
-  } finally { values['password'] = ''; }
+  } finally { values['password'] = ''; values.remove('drive_connection'); }
 }
 
 class _BootstrapDialog extends StatefulWidget {
@@ -44,6 +45,14 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
   Map<String, dynamic> get draft => widget.draft;
 
   Future<Map<String, dynamic>> native(String method, [Map<String, dynamic>? args]) async {
+    if (draft['provider'] == googleDriveProvider) {
+      final drive = GoogleDriveSync.instance;
+      if (method == 'webdavCancel') {
+        drive.cancel();
+        return {};
+      }
+      return drive.invoke(method, {}, args);
+    }
     if (Platform.isAndroid) return AndroidWebDav.instance.invoke(method, args);
     return Map<String, dynamic>.from(await channel.invokeMethod<Map>(method, args) ?? {});
   }

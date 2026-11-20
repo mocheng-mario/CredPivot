@@ -81,4 +81,5 @@ dependencies {
     // 离线识别 MFA 二维码，不把包含种子的图片交给网络服务。
     implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.credentials:credentials:1.5.0")
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
 }

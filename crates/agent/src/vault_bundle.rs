@@ -171,7 +171,7 @@ pub(crate) fn export(output: &str, ovb: Vec<u8>, vmk: &[u8; 32]) -> Result<Value
     let app = credpivot_core::read_app_settings().map_err(io_error)?;
     let browser = credpivot_core::settings_sync::read_settings_document("browser").map_err(io_error)?;
     let browser_present = browser.is_some();
-    let sync_policy = credpivot_core::sync_policy::get(app.webdav.as_ref().map_or("", |v| v.location.as_str())).map_err(io_error)?;
+    let sync_policy = credpivot_core::sync_policy::get(app.sync_location().unwrap_or("")).map_err(io_error)?;
     let settings = BackupSettings { app, browser, languages: read_language_packs()?, sync_policy };
     let plain = Zeroizing::new(serde_json::to_vec(&settings).map_err(invalid)?);
     let sealed = credpivot_core::seal_ovb_settings(vmk, &ovb, &plain).map_err(invalid)?;
@@ -314,7 +314,7 @@ pub(crate) fn import(input: &str, target: &str, password: &str, use_recovery: bo
 
 fn restore_preferences(settings: BackupSettings) -> Result<()> {
     let BackupSettings { mut app, browser, languages, sync_policy } = settings;
-    let original_location = app.webdav.as_ref().map(|v| v.location.clone());
+    let original_location = app.sync_location().map(str::to_owned);
     let current = credpivot_core::read_app_settings().map_err(io_error)?;
     // 备份保留完整配置供查看；迁移时本机路径、集成与连接仍由本机管理。
     app.updated_at_ms = current.updated_at_ms;
@@ -323,13 +323,14 @@ fn restore_preferences(settings: BackupSettings) -> Result<()> {
     app.terminal_app_path = current.terminal_app_path;
     app.chrome_extension_id = current.chrome_extension_id;
     app.webdav = current.webdav;
+    app.google_drive = current.google_drive;
     app.sync_host_names = current.sync_host_names;
     app.launch_at_login = current.launch_at_login;
     app.validate().map_err(invalid)?;
     restore_language_packs(&languages)?;
     credpivot_core::write_app_settings(&app).map_err(io_error)?;
     if let Some(location) = original_location.filter(|location|
-        app.webdav.as_ref().is_some_and(|config| &config.location == location))
+        app.sync_location() == Some(location.as_str()))
     {
         credpivot_core::sync_policy::set(&location, sync_policy).map_err(io_error)?;
     }

@@ -1,5 +1,6 @@
 package com.credpivot.android
 
+import android.accounts.Account
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ActivityNotFoundException
@@ -15,6 +16,12 @@ import android.os.Looper
 import android.os.PersistableBundle
 import android.view.WindowManager
 import androidx.credentials.CredentialManager
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.ClearTokenRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Scope
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -41,6 +48,7 @@ class MainActivity : FlutterActivity() {
     private var clipboardExpiresAt = 0L
     private var bridgeDestroyed = false
     private var lockAfterPrompt = false
+    private var driveAuthorization: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -236,6 +244,30 @@ class MainActivity : FlutterActivity() {
                 java.security.MessageDigest.getInstance("SHA-256").digest(call.arguments as ByteArray)
                     .joinToString("") { "%02x".format(it) }
             }
+            call.method == "openHttpsUrl" -> {
+                val uri = (call.arguments as? String)?.let { Uri.parse(it) }
+                if (uri == null || uri.scheme != "https" || uri.host.isNullOrEmpty() || uri.userInfo != null) {
+                    result.success(false)
+                    return
+                }
+                result.success(runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                }.isSuccess)
+            }
+            call.method == "googleDriveAndroidAuthorize" -> {
+                if (driveAuthorization != null) {
+                    result.error("sync.errors.busy", null, null)
+                    return
+                }
+                driveAuthorization = result
+                val email = call.argument<String>("email")
+                val interactive = call.argument<Boolean>("interactive") == true
+                if (interactive || email != null) {
+                    authorizeDriveAccount(result, email, interactive, call.argument<String>("expired_token"))
+                } else {
+                    finishDriveAuthorization(result, null, "sync.googleDrive.authorization")
+                }
+            }
             call.method == "scanQrImage" -> scanQrImage(result)
             call.method == "androidAutofillStatus" -> result.success(runCatching {
                 getSystemService(AutofillManager::class.java)?.hasEnabledAutofillServices()
@@ -339,6 +371,20 @@ class MainActivity : FlutterActivity() {
     @Deprecated("FlutterActivity uses the activity result callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 102) {
+            val result = driveAuthorization ?: return
+            if (resultCode != RESULT_OK || data == null) {
+                finishDriveAuthorization(result, null, "sync.googleDrive.cancelled")
+            } else {
+                try {
+                    val authorization = Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data)
+                    finishDriveAuthorization(result, authorization.accessToken)
+                } catch (_: Exception) {
+                    finishDriveAuthorization(result, null, "sync.googleDrive.authorization")
+                }
+            }
+            return
+        }
         if (requestCode != 100) return
         val result = documentResult ?: return
         val source = documentSource
@@ -379,6 +425,47 @@ class MainActivity : FlutterActivity() {
                 main.post { documentResult = null; result.success(response) }
             } catch (error: Exception) { captured?.delete(); main.post { documentResult = null; failure(result, error) } }
         }
+    }
+
+    private fun authorizeDriveAccount(result: MethodChannel.Result, email: String?, interactive: Boolean, expiredToken: String?) {
+        try {
+            val client = Identity.getAuthorizationClient(this)
+            val request = AuthorizationRequest.builder()
+                .setRequestedScopes(listOf(Scope("https://www.googleapis.com/auth/drive.file")))
+                .setOptOutIncludingGrantedScopes(true)
+                .apply {
+                    if (interactive) setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
+                    else setAccount(Account(requireNotNull(email), "com.google"))
+                }
+                .build()
+            val authorize = {
+                client.authorize(request).addOnSuccessListener { authorization ->
+                    if (driveAuthorization !== result) return@addOnSuccessListener
+                    val pending = authorization.pendingIntent
+                    if (pending == null || !interactive) finishDriveAuthorization(result, authorization.accessToken)
+                    else {
+                        try { startIntentSenderForResult(pending.intentSender, 102, null, 0, 0, 0) }
+                        catch (_: Exception) { finishDriveAuthorization(result, null, "sync.googleDrive.authorization") }
+                    }
+                }.addOnFailureListener { error ->
+                    val key = if ((error as? ApiException)?.statusCode == CommonStatusCodes.DEVELOPER_ERROR)
+                        "sync.googleDrive.buildConfig" else "sync.googleDrive.authorization"
+                    finishDriveAuthorization(result, null, key)
+                }
+            }
+            if (expiredToken == null) authorize()
+            else client.clearToken(ClearTokenRequest.builder()
+                .setToken(expiredToken).build()).addOnCompleteListener { authorize() }
+        } catch (_: Exception) {
+            finishDriveAuthorization(result, null, "sync.googleDrive.authorization")
+        }
+    }
+
+    private fun finishDriveAuthorization(result: MethodChannel.Result, token: String?, error: String = "sync.googleDrive.authorization") {
+        if (driveAuthorization !== result) return
+        driveAuthorization = null
+        if (token.isNullOrEmpty()) result.error(error, null, null)
+        else result.success(token)
     }
 
     private fun copySecret(call: MethodCall, result: MethodChannel.Result) {
@@ -465,6 +552,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         bridgeDestroyed = true
+        driveAuthorization?.let { finishDriveAuthorization(it, null, "sync.googleDrive.cancelled") }
         NativeAgent.deactivateUiSession(uiOwner)
         verification.cancelAuthentication()
         if (::channel.isInitialized) channel.setMethodCallHandler(null)

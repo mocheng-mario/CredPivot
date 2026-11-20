@@ -1,0 +1,672 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+
+import 'agent_bridge.dart';
+import 'app_ui.dart';
+
+const googleDriveProvider = 'google_drive';
+
+class GoogleDriveConnection {
+  GoogleDriveConnection(this.token, this.expires, {this.refreshToken});
+
+  String token;
+  DateTime expires;
+  String? refreshToken;
+  String accountId = '';
+  String email = '';
+}
+
+class _DriveReply {
+  const _DriveReply(this.status, this.bytes, this.location);
+
+  final int status;
+  final Uint8List bytes;
+  final String? location;
+
+  Map<String, dynamic> get object {
+    try {
+      return Map<String, dynamic>.from(jsonDecode(utf8.decode(bytes)) as Map);
+    } catch (_) {
+      throw GoogleDriveSync.error('sync.errors.format');
+    }
+  }
+}
+
+class _DriveVersion {
+  const _DriveVersion(this.id, this.nextId, this.snapshotId, this.sequence, this.previousId, this.head);
+
+  final String id, nextId, snapshotId;
+  final int sequence;
+  final String? previousId;
+  final Map<String, dynamic> head;
+}
+
+class GoogleDriveSync {
+  GoogleDriveSync._();
+  static final instance = GoogleDriveSync._();
+  static const _channel = MethodChannel('credpivot/agent');
+  static const _clientId = String.fromEnvironment('CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID');
+  static const _clientSecret = String.fromEnvironment('CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET');
+  static const _scope = 'https://www.googleapis.com/auth/drive.file';
+  static const _folderType = 'application/vnd.google-apps.folder';
+  static const _maxSnapshot = 64 * 1024 * 1024;
+  static const _maxVersion = 64 * 1024;
+  static final _identifier = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
+
+  final _random = Random.secure();
+  final _clients = <HttpClient>{};
+  HttpServer? _callback;
+  GoogleDriveConnection? _connection;
+  String? _connectionLocation;
+  _DriveVersion? _latest;
+  String? _latestLocation;
+  int _generation = 0;
+
+  static bool get available => Platform.isAndroid || (Platform.isMacOS && _clientId.isNotEmpty);
+
+  static PlatformException error(String key) => PlatformException(code: key, message: tr(key));
+
+  Future<Map<String, dynamic>> _agent(Map<String, dynamic> request) async =>
+      AgentBridge.payloadOf(await AgentBridge.request(request));
+
+  Future<Map<String, dynamic>> activeSettings() async {
+    final result = await _agent({'type': 'app_settings_get'});
+    final settings = result['settings'] as Map;
+    final drive = settings[googleDriveProvider];
+    return drive is Map ? _present(Map<String, dynamic>.from(drive)) : {};
+  }
+
+  Map<String, dynamic> _present(Map<String, dynamic> config) => {
+    ...config,
+    'provider': googleDriveProvider,
+    'root': 'https://drive.google.com/drive/folders/${config['folder_id']}',
+    'writes_paused': false,
+  };
+
+  void cancel() {
+    _generation++;
+    for (final client in _clients) {
+      client.close(force: true);
+    }
+    _clients.clear();
+    unawaited(_callback?.close(force: true));
+    _callback = null;
+    _connection = null;
+    _connectionLocation = null;
+    _latest = null;
+    _latestLocation = null;
+  }
+
+  void _check(int generation) {
+    if (generation != _generation) throw error('sync.errors.locked');
+  }
+
+  String _id(Object? value) {
+    if (value is! String || !_identifier.hasMatch(value)) throw error('sync.errors.format');
+    return value;
+  }
+
+  String _randomString() =>
+      base64UrlEncode(List<int>.generate(32, (_) => _random.nextInt(256))).replaceAll('=', '');
+
+  Future<String> _hash(List<int> bytes) async => (await _channel.invokeMethod<String>(
+      Platform.isAndroid ? 'androidSha256' : 'googleDriveSha256',
+      bytes is Uint8List ? bytes : Uint8List.fromList(bytes)))!;
+
+  Future<_DriveReply> _http(int generation, String method, Uri uri, {
+    Map<String, String> headers = const {}, List<int>? bytes, int limit = 1024 * 1024,
+  }) async {
+    _check(generation);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    _clients.add(client);
+    const timeout = Duration(seconds: 60);
+    try {
+      final request = await client.openUrl(method, uri).timeout(timeout);
+      request.followRedirects = false;
+      headers.forEach((name, value) => request.headers.set(name, value));
+      if (bytes != null) {
+        request.contentLength = bytes.length;
+        request.add(bytes);
+      }
+      final response = await request.close().timeout(timeout);
+      final body = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(timeout)) {
+        if (body.length + chunk.length > limit) throw error('sync.errors.responseTooLarge');
+        body.add(chunk);
+      }
+      _check(generation);
+      return _DriveReply(response.statusCode, body.takeBytes(), response.headers.value('location'));
+    } on IOException {
+      _check(generation);
+      throw error('sync.errors.network');
+    } on TimeoutException {
+      _check(generation);
+      throw error('sync.errors.network');
+    } finally {
+      client.close(force: true);
+      _clients.remove(client);
+    }
+  }
+
+  Future<GoogleDriveConnection> _exchange(int generation, Map<String, String> fields) async {
+    final body = Uri(queryParameters: {
+      'client_id': _clientId,
+      if (_clientSecret.isNotEmpty) 'client_secret': _clientSecret,
+      ...fields,
+    }).query;
+    final reply = await _http(generation, 'POST', Uri.https('oauth2.googleapis.com', '/token'),
+        headers: {'content-type': 'application/x-www-form-urlencoded'}, bytes: utf8.encode(body));
+    if (reply.status == 429) throw error('sync.errors.rateLimited');
+    if (reply.status >= 500) throw error('sync.errors.server');
+    if (reply.status != 200) throw error('sync.googleDrive.authorization');
+    final response = reply.object;
+    final token = response['access_token'], seconds = response['expires_in'];
+    if (token is! String || token.isEmpty || seconds is! int || seconds < 1) {
+      throw error('sync.googleDrive.authorization');
+    }
+    return GoogleDriveConnection(token, DateTime.now().add(Duration(seconds: max(0, seconds - 60))),
+        refreshToken: response['refresh_token'] as String?);
+  }
+
+  Future<GoogleDriveConnection> _macAuthorize(int generation, String? email) async {
+    if (!available) throw error('sync.googleDrive.buildConfig');
+    if (_callback != null) throw error('sync.errors.busy');
+    final verifier = _randomString(), state = _randomString();
+    final digest = await _hash(utf8.encode(verifier));
+    final challenge = base64UrlEncode([
+      for (var i = 0; i < digest.length; i += 2) int.parse(digest.substring(i, i + 2), radix: 16),
+    ]).replaceAll('=', '');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final redirect = 'http://127.0.0.1:${server.port}/oauth/google-drive';
+    _callback = server;
+    final code = Completer<String?>();
+    var received = false;
+    final listener = server.listen((request) async {
+      final params = request.uri.queryParameters;
+      if (request.method != 'GET' || request.uri.path != '/oauth/google-drive' ||
+          params['state'] != state || received) {
+        request.response.statusCode = 400;
+        await request.response.close();
+        return;
+      }
+      received = true;
+      request.response.headers.set('cache-control', 'no-store');
+      request.response.headers.contentType = ContentType.text;
+      request.response.write(tr('sync.googleDrive.returnToApp'));
+      try { await request.response.close(); }
+      finally {
+        if (!code.isCompleted) code.complete(params['error'] == null ? params['code'] : null);
+      }
+    }, onDone: () {
+      if (!code.isCompleted) code.complete(null);
+    });
+    String? authorizationCode;
+    try {
+      _check(generation);
+      final url = Uri.https('accounts.google.com', '/o/oauth2/v2/auth', {
+        'client_id': _clientId,
+        'redirect_uri': redirect,
+        'response_type': 'code',
+        'scope': _scope,
+        'state': state,
+        'code_challenge': challenge,
+        'code_challenge_method': 'S256',
+        'access_type': 'offline',
+        'prompt': 'consent select_account',
+        if (email != null) 'login_hint': email,
+      });
+      await _channel.invokeMethod<void>('googleDriveOpenAuthorization', url.toString());
+      authorizationCode = await code.future.timeout(const Duration(minutes: 3), onTimeout: () => null);
+    } finally {
+      await listener.cancel();
+      await server.close(force: true);
+      if (identical(_callback, server)) _callback = null;
+    }
+    _check(generation);
+    if (authorizationCode == null || authorizationCode.isEmpty) throw error('sync.googleDrive.cancelled');
+    final session = await _exchange(generation, {
+      'grant_type': 'authorization_code', 'code': authorizationCode,
+      'redirect_uri': redirect, 'code_verifier': verifier,
+    });
+    if (session.refreshToken?.isNotEmpty != true) throw error('sync.googleDrive.authorization');
+    return session;
+  }
+
+  Future<String> _androidToken({String? email, bool interactive = false, String? expiredToken}) async {
+    try {
+      final result = await _channel.invokeMethod<String>('googleDriveAndroidAuthorize', {
+        'email': email, 'interactive': interactive, 'expired_token': expiredToken,
+      });
+      if (result == null || result.isEmpty) throw error('sync.googleDrive.authorization');
+      return result;
+    } on PlatformException catch (problem) {
+      throw error(problem.code);
+    }
+  }
+
+  Future<GoogleDriveConnection> authorize({String? email}) async {
+    final generation = _generation;
+    final session = Platform.isAndroid
+        ? GoogleDriveConnection(await _androidToken(email: email, interactive: true),
+            DateTime.now().add(const Duration(minutes: 50)))
+        : await _macAuthorize(generation, email);
+    final reply = await _drive(generation, session, 'GET', '/drive/v3/about',
+        query: {'fields': 'user(permissionId,emailAddress)'});
+    _expect(reply, {200});
+    final user = reply.object['user'];
+    if (user is! Map || user['emailAddress'] is! String || (user['emailAddress'] as String).isEmpty) {
+      throw error('sync.googleDrive.authorization');
+    }
+    session.accountId = _id(user['permissionId']);
+    session.email = user['emailAddress'] as String;
+    _check(generation);
+    return session;
+  }
+
+  Future<_DriveReply> _drive(int generation, GoogleDriveConnection session, String method, String path, {
+    Map<String, String> query = const {}, Map<String, String> headers = const {},
+    String? contentType, List<int>? bytes, int limit = 1024 * 1024,
+  }) async {
+    final uri = Uri.https('www.googleapis.com', path, query);
+    Future<_DriveReply> send() => _http(generation, method, uri, headers: {
+      ...headers,
+      'authorization': 'Bearer ${session.token}',
+      if (contentType != null) 'content-type': contentType,
+    }, bytes: bytes, limit: limit);
+
+    if (session.token.isEmpty || !DateTime.now().isBefore(session.expires)) {
+      await _renew(generation, session);
+    }
+    var response = await send();
+    if (response.status == 401) {
+      await _renew(generation, session, expired: true);
+      response = await send();
+    }
+    return response;
+  }
+
+  Future<void> _renew(int generation, GoogleDriveConnection session, {bool expired = false}) async {
+    if (Platform.isAndroid) {
+      session.token = await _androidToken(email: session.email, expiredToken: expired ? session.token : null);
+      session.expires = DateTime.now().add(const Duration(minutes: 50));
+    } else {
+      final refresh = session.refreshToken;
+      if (refresh == null || !available) throw error('sync.googleDrive.authorization');
+      final renewed = await _exchange(generation, {'grant_type': 'refresh_token', 'refresh_token': refresh});
+      session.token = renewed.token;
+      session.expires = renewed.expires;
+    }
+    _check(generation);
+  }
+
+  void _expect(_DriveReply reply, Set<int> expected, {String failure = 'sync.errors.operation'}) {
+    if (expected.contains(reply.status)) return;
+    if (reply.status == 401) throw error('sync.googleDrive.authorization');
+    if (reply.status == 403) {
+      final details = reply.object['error'];
+      final errors = details is Map ? details['errors'] : null;
+      final reasons = errors is List ? errors.whereType<Map>().map((e) => e['reason']) : const [];
+      if (reasons.any((reason) => reason == 'rateLimitExceeded' || reason == 'userRateLimitExceeded')) {
+        throw error('sync.errors.rateLimited');
+      }
+      if (reasons.contains('storageQuotaExceeded')) throw error('sync.googleDrive.quota');
+      throw error('sync.googleDrive.access');
+    }
+    if (reply.status == 429) throw error('sync.errors.rateLimited');
+    if (reply.status >= 500) throw error('sync.errors.server');
+    throw error(failure);
+  }
+
+  Future<List<Map<String, dynamic>>> folders(GoogleDriveConnection session) async {
+    final generation = _generation;
+    final folders = <Map<String, dynamic>>[];
+    String? page;
+    do {
+      final reply = await _drive(generation, session, 'GET', '/drive/v3/files', query: {
+        'spaces': 'drive',
+        'q': "trashed = false and mimeType = '$_folderType' and appProperties has { key='credpivot' and value='vault-v1' }",
+        'fields': 'nextPageToken,files(id,name,appProperties)',
+        'pageSize': '100',
+        if (page != null) 'pageToken': page,
+      });
+      _expect(reply, {200});
+      final result = reply.object;
+      for (final value in (result['files'] as List).whereType<Map>()) {
+        final properties = value['appProperties'];
+        if (properties is! Map || value['name'] is! String) throw error('sync.errors.format');
+        folders.add(await _settings(session, _id(value['id']), _id(properties['root']), value['name'] as String));
+      }
+      page = result['nextPageToken'] as String?;
+      _check(generation);
+    } while (page != null);
+    return folders;
+  }
+
+  Future<Map<String, dynamic>> _settings(GoogleDriveConnection session, String folder, String root, String label) async =>
+    _present({
+      'folder_id': folder, 'root_id': root, 'label': label,
+      'account_id': session.accountId, 'account_email': session.email,
+      'location': await _hash(utf8.encode('google-drive:${session.accountId}:$folder:$root')),
+      'automatic': true, 'interval_seconds': 300,
+    });
+
+  Future<List<String>> _ids(int generation, GoogleDriveConnection session, int count) async {
+    final reply = await _drive(generation, session, 'GET', '/drive/v3/files/generateIds',
+        query: {'count': '$count', 'space': 'drive', 'type': 'files'});
+    _expect(reply, {200});
+    final ids = reply.object['ids'];
+    if (ids is! List || ids.length != count) throw error('sync.errors.format');
+    final values = ids.map(_id).toList();
+    if (values.toSet().length != count) throw error('sync.errors.format');
+    return values;
+  }
+
+  Future<Map<String, dynamic>> createFolder(GoogleDriveConnection session, String label) async {
+    final generation = _generation;
+    final ids = await _ids(generation, session, 2);
+    final reply = await _drive(generation, session, 'POST', '/drive/v3/files',
+        query: {'fields': 'id'}, contentType: 'application/json', bytes: utf8.encode(jsonEncode({
+          'id': ids[0], 'name': label, 'mimeType': _folderType,
+          'appProperties': {'credpivot': 'vault-v1', 'root': ids[1]},
+        })));
+    _expect(reply, {200, 201});
+    if (reply.object['id'] != ids[0]) throw error('sync.errors.integrity');
+    return _settings(session, ids[0], ids[1], label);
+  }
+
+  Future<void> _verifyFolder(int generation, GoogleDriveConnection session, Map<String, dynamic> config) async {
+    final reply = await _drive(generation, session, 'GET', '/drive/v3/files/${_id(config['folder_id'])}',
+        query: {'fields': 'id,mimeType,trashed,appProperties'});
+    _expect(reply, {200}, failure: 'sync.googleDrive.folderMissing');
+    final folder = reply.object;
+    final props = folder['appProperties'];
+    if (folder['id'] != config['folder_id'] || folder['trashed'] == true || folder['mimeType'] != _folderType ||
+        props is! Map || props['credpivot'] != 'vault-v1' || props['root'] != config['root_id']) {
+      throw error('sync.googleDrive.folderMissing');
+    }
+  }
+
+  Future<GoogleDriveConnection> _configuredConnection(int generation, Map<String, dynamic> config) async {
+    if (_connectionLocation == config['location'] && _connection != null) return _connection!;
+    String? refresh;
+    if (Platform.isMacOS) {
+      refresh = await _channel.invokeMethod<String>('googleDriveReadToken', {'location': config['location']});
+      if (refresh == null) throw error('sync.googleDrive.authorization');
+    }
+    _check(generation);
+    final session = GoogleDriveConnection('', DateTime.fromMillisecondsSinceEpoch(0), refreshToken: refresh)
+      ..accountId = config['account_id'] as String
+      ..email = config['account_email'] as String;
+    _connection = session;
+    _connectionLocation = config['location'] as String;
+    return session;
+  }
+
+  Future<void> _writeToken(Object? location, String? token) async {
+    if (Platform.isMacOS) {
+      await _channel.invokeMethod<void>('googleDriveWriteToken', {'location': location, 'token': token});
+    }
+  }
+
+  Future<Map<String, dynamic>> _save(Map<String, dynamic> settings, Map<String, dynamic> values) async {
+    final existing = values['location'] == settings['location'] && settings.isNotEmpty;
+    final session = values['drive_connection'] as GoogleDriveConnection?;
+    if (!existing && session == null) throw error('sync.googleDrive.authorization');
+    if (session != null && (session.accountId != values['account_id'] || session.email != values['account_email'])) {
+      throw error('sync.googleDrive.accountMismatch');
+    }
+    const configKeys = ['folder_id', 'root_id', 'account_id', 'account_email', 'label', 'location', 'automatic', 'interval_seconds'];
+    final config = {for (final key in configKeys) key: values[key]};
+    final generation = _generation;
+    final previousToken = existing && session != null && Platform.isMacOS
+        ? await _channel.invokeMethod<String>('googleDriveReadToken', {'location': config['location']})
+        : null;
+    if (session != null) await _writeToken(config['location'], session.refreshToken);
+    try {
+      _check(generation);
+      await _agent({'type': 'sync_google_drive_configure', 'settings': config});
+    } catch (_) {
+      if (session != null) {
+        try { await _writeToken(config['location'], previousToken); } catch (_) {}
+      }
+      rethrow;
+    }
+    if (session != null && generation == _generation) {
+      _connection = session;
+      _connectionLocation = config['location'] as String;
+    }
+    return _present(config);
+  }
+
+  Future<_DriveVersion?> _readVersion(int generation, GoogleDriveConnection session,
+      Map<String, dynamic> config, String id) async {
+    final reply = await _drive(generation, session, 'GET', '/drive/v3/files/$id',
+        query: {'alt': 'media'}, limit: _maxVersion);
+    if (reply.status == 404) return null;
+    _expect(reply, {200}, failure: 'sync.errors.format');
+    final value = reply.object;
+    final sequence = value['sequence'];
+    if (value['format'] != 'credpivot-drive-v1' || value['head'] is! Map<String, dynamic> ||
+        value['folder_id'] != config['folder_id'] || value['root_id'] != config['root_id'] ||
+        sequence is! int || sequence < 1 || sequence > 9007199254740991) {
+      throw error('sync.errors.format');
+    }
+    final next = _id(value['next_id']), snapshot = _id(value['snapshot_id']);
+    final head = value['head'] as Map<String, dynamic>;
+    final previous = value['previous_id'] == null ? null : _id(value['previous_id']);
+    if (next == id || snapshot == id || next == snapshot || previous == id ||
+        (sequence == 1) != (id == config['root_id']) ||
+        (sequence == 1) != (previous == null) || (sequence == 1) != (head['parent'] == null) ||
+        head['revision'] is! String || head['mac'] is! String) {
+      throw error('sync.errors.integrity');
+    }
+    return _DriveVersion(id, next, snapshot, sequence, previous, head);
+  }
+
+  bool _linked(_DriveVersion prior, _DriveVersion next) => next.id == prior.nextId &&
+      next.previousId == prior.id && next.sequence == prior.sequence + 1 &&
+      next.head['parent'] == prior.head['revision'];
+
+  String _versionName(int sequence, Object? revision) =>
+      'version-${sequence.toString().padLeft(16, '0')}-$revision.json';
+
+  Future<_DriveVersion?> _indexedTip(int generation, GoogleDriveConnection session,
+      Map<String, dynamic> config) async {
+    final folder = _id(config['folder_id']);
+    final reply = await _drive(generation, session, 'GET', '/drive/v3/files', query: {
+      'q': "'$folder' in parents and trashed = false and appProperties has { key='credpivot' and value='version-v1' }",
+      'fields': 'files(id,name)', 'orderBy': 'name desc', 'pageSize': '1',
+    });
+    _expect(reply, {200});
+    final items = reply.object['files'];
+    if (items is! List || items.isEmpty || items.first is! Map) return null;
+    final item = items.first as Map;
+    final candidate = await _readVersion(generation, session, config, _id(item['id']));
+    if (candidate == null || item['name'] != _versionName(candidate.sequence, candidate.head['revision'])) return null;
+    if (candidate.previousId != null) {
+      final prior = await _readVersion(generation, session, config, candidate.previousId!);
+      if (prior == null || !_linked(prior, candidate)) throw error('sync.errors.integrity');
+    }
+    return candidate;
+  }
+
+  Future<_DriveVersion?> _tip(int generation, GoogleDriveConnection session, Map<String, dynamic> config) async {
+    final useCache = _latestLocation == config['location'];
+    final prior = useCache ? _latest : null;
+    var current = prior == null
+        ? await _indexedTip(generation, session, config) ??
+            await _readVersion(generation, session, config, _id(config['root_id']))
+        : await _readVersion(generation, session, config, prior.id);
+    if (prior != null && (current == null || current.nextId != prior.nextId ||
+        current.snapshotId != prior.snapshotId || current.head['mac'] != prior.head['mac'])) {
+      throw error('sync.errors.integrity');
+    }
+    final seen = <String>{};
+    while (current != null) {
+      if (!seen.add(current.id) || seen.contains(current.nextId)) throw error('sync.errors.integrity');
+      final next = await _readVersion(generation, session, config, current.nextId);
+      if (next == null) break;
+      if (!_linked(current, next)) throw error('sync.errors.integrity');
+      current = next;
+      _latest = current;
+      _latestLocation = config['location'] as String;
+    }
+    _latest = current;
+    _latestLocation = config['location'] as String;
+    return current;
+  }
+
+  Future<Map<String, dynamic>> _read(int generation, GoogleDriveConnection session,
+      Map<String, dynamic> config, Map<String, dynamic> args) async {
+    await _verifyFolder(generation, session, config);
+    final tip = await _tip(generation, session, config);
+    if (tip == null) return {'empty': true, 'location': config['location']};
+    if (args['etag'] == tip.id) return {'not_modified': true, 'location': config['location'], 'etag': tip.id};
+    final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${tip.snapshotId}',
+        query: {'alt': 'media'}, limit: _maxSnapshot);
+    _expect(snapshot, {200}, failure: 'sync.errors.integrity');
+    if (await _hash(snapshot.bytes) != tip.head['sha256']) throw error('sync.errors.integrity');
+    _check(generation);
+    return {
+      'location': config['location'], 'etag': tip.id, 'head': tip.head,
+      'remote_ovb': base64Encode(snapshot.bytes),
+    };
+  }
+
+  Future<_DriveReply> _create(int generation, GoogleDriveConnection session, Map<String, dynamic> metadata,
+      Uint8List bytes, String type) async {
+    if (bytes.length > 5 * 1000 * 1000) {
+      final start = await _drive(generation, session, 'POST', '/upload/drive/v3/files',
+          query: {'uploadType': 'resumable', 'fields': 'id,sha256Checksum'},
+          headers: {'x-upload-content-type': type, 'x-upload-content-length': '${bytes.length}'},
+          contentType: 'application/json', bytes: utf8.encode(jsonEncode(metadata)));
+      _expect(start, {200}, failure: 'sync.errors.upload');
+      final uri = Uri.tryParse(start.location ?? '');
+      if (uri == null || uri.scheme != 'https' || uri.host != 'www.googleapis.com' ||
+          uri.path != '/upload/drive/v3/files' || uri.hasPort || uri.userInfo.isNotEmpty ||
+          uri.hasFragment || uri.queryParameters['upload_id']?.isNotEmpty != true) {
+        throw error('sync.errors.format');
+      }
+      return _drive(generation, session, 'PUT', uri.path, query: uri.queryParameters,
+          contentType: type, bytes: bytes);
+    }
+    final boundary = _randomString();
+    final body = BytesBuilder(copy: false)
+      ..add(utf8.encode('--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${jsonEncode(metadata)}\r\n'))
+      ..add(utf8.encode('--$boundary\r\nContent-Type: $type\r\n\r\n'))
+      ..add(bytes)
+      ..add(utf8.encode('\r\n--$boundary--\r\n'));
+    return _drive(generation, session, 'POST', '/upload/drive/v3/files',
+        query: {'uploadType': 'multipart', 'fields': 'id,sha256Checksum'}, contentType: 'multipart/related; boundary=$boundary',
+        bytes: body.takeBytes());
+  }
+
+  Future<Map<String, dynamic>> _publish(int generation, GoogleDriveConnection session, Map<String, dynamic> config,
+      Map<String, dynamic> args) async {
+    if (args['location'] != config['location']) throw error('sync.errors.configuration');
+    final head = Map<String, dynamic>.from(args['head'] as Map);
+    final archive = base64Decode(args['ovb'] as String);
+    if (archive.length > _maxSnapshot || await _hash(archive) != head['sha256']) {
+      throw error('sync.errors.integrity');
+    }
+    Future<void> authorize() async {
+      _check(generation);
+      await _agent({'type': 'sync_publish_authorize', 'location': config['location'], 'head': head});
+      _check(generation);
+    }
+    await authorize();
+    await _verifyFolder(generation, session, config);
+    final current = await _tip(generation, session, config);
+    if (current?.id != args['etag'] || current?.head['revision'] != head['parent'] ||
+        current?.head['mac'] != (args['expected_head'] as Map?)?['mac']) {
+      throw error('sync.errors.remoteChanged');
+    }
+    final slot = current?.nextId ?? _id(config['root_id']);
+    final sequence = (current?.sequence ?? 0) + 1;
+    final ids = await _ids(generation, session, 2);
+    final snapshot = ids[0], next = ids[1];
+    final folder = _id(config['folder_id']);
+    await authorize();
+    final uploaded = await _create(generation, session, {
+      'id': snapshot, 'name': (head['snapshot'] as String).split('/').last, 'parents': [folder],
+    }, archive, 'application/octet-stream');
+    _expect(uploaded, {200, 201}, failure: 'sync.errors.upload');
+    final uploadedFile = uploaded.object;
+    if (uploadedFile['id'] != snapshot) throw error('sync.errors.integrity');
+    var checksum = uploadedFile['sha256Checksum'];
+    if (checksum == null) {
+      final saved = await _drive(generation, session, 'GET', '/drive/v3/files/$snapshot',
+          query: {'alt': 'media'}, limit: _maxSnapshot);
+      _expect(saved, {200}, failure: 'sync.errors.integrity');
+      checksum = await _hash(saved.bytes);
+    }
+    if (checksum != head['sha256']) throw error('sync.errors.integrity');
+    await authorize();
+    final record = {
+      'format': 'credpivot-drive-v1', 'head': head, 'snapshot_id': snapshot, 'next_id': next,
+      'sequence': sequence, 'previous_id': current?.id, 'folder_id': folder, 'root_id': config['root_id'],
+    };
+    // 每个已发布版本指定唯一的后继文件 ID。Drive 以同一 ID 创建时只允许一个请求成功。
+    final committed = await _create(generation, session, {
+      'id': slot, 'name': _versionName(sequence, head['revision']), 'parents': [folder],
+      'appProperties': {'credpivot': 'version-v1'},
+    }, Uint8List.fromList(utf8.encode(jsonEncode(record))), 'application/json');
+    if (committed.status == 409) {
+      final winner = await _readVersion(generation, session, config, slot);
+      if (winner != null && winner.snapshotId != snapshot) {
+        // 只清理本次上传、已确定没有进入版本链的快照。
+        try {
+          await _drive(generation, session, 'DELETE', '/drive/v3/files/$snapshot');
+        } catch (_) {}
+      }
+      throw error('sync.errors.remoteChanged');
+    }
+    _expect(committed, {200, 201}, failure: 'sync.errors.upload');
+    if (committed.object['id'] != slot) throw error('sync.errors.integrity');
+    final visible = await _readVersion(generation, session, config, slot);
+    if (visible?.head['mac'] != head['mac'] || visible?.snapshotId != snapshot || visible?.nextId != next) {
+      throw error('sync.errors.integrity');
+    }
+    _latest = visible;
+    _latestLocation = config['location'] as String;
+    return {'published': true, 'etag': slot};
+  }
+
+  Future<Map<String, dynamic>> invoke(String method, Map<String, dynamic> settings,
+      [Map<String, dynamic>? arguments]) async {
+    final args = arguments ?? <String, dynamic>{};
+    final generation = _generation;
+    if (method == 'webdavSave') return _save(settings, args);
+    if (method == 'webdavRemove') {
+      await _agent({'type': 'sync_google_drive_configure', 'settings': null});
+      try { await _writeToken(settings['location'], null); } finally { cancel(); }
+      return {'removed': true};
+    }
+    if (method == 'webdavBootstrapTemplate') return {};
+    final bootstrap = method == 'webdavBootstrapRead';
+    final config = bootstrap ? args : settings;
+    final session = bootstrap ? args['drive_connection'] as GoogleDriveConnection
+        : await _configuredConnection(generation, config);
+    if (bootstrap) {
+      final state = await _agent({'type': 'status'});
+      if (state['vault_exists'] != false || state['unlocked'] == true) throw error('sync.bootstrap.existing');
+    }
+    switch (method) {
+      case 'webdavBootstrapRead':
+      case 'webdavRead':
+        return _read(generation, session, config, args);
+      case 'webdavProbe':
+        await _verifyFolder(generation, session, config);
+        return {'ok': true};
+      case 'webdavPublish':
+        return _publish(generation, session, config, args);
+      default:
+        throw error('sync.errors.operation');
+    }
+  }
+}

@@ -424,6 +424,7 @@ async fn handle_request_inner(
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
         | AgentRequest::SyncPreviewPage { .. }
+        | AgentRequest::SyncGoogleDriveConfigure { .. }
         | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect
         | AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
         | AgentRequest::VaultManage { .. } | AgentRequest::AppCredentialPasswordUpdate { .. } | AgentRequest::AppPasskey { .. }
@@ -519,6 +520,7 @@ async fn handle_request_inner(
         request @ (AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
             | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
             | AgentRequest::SyncPreviewPage { .. }
+            | AgentRequest::SyncGoogleDriveConfigure { .. }
             | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect) => {
             let applies=matches!(&request,AgentRequest::SyncApply { .. });
             let mut vault=st.vault.lock().await;
@@ -949,8 +951,10 @@ async fn handle_request_inner(
                 Ok(repositories) => repositories,
                 Err(_) => return AgentResponse::err("bad_settings", "Git 信任列表地址无效，或超过 100 个不同目标"),
             };
-            if let Err(e) = settings.validate() { return AgentResponse::err("bad_settings", e.to_string()); }
+            let mut v = st.vault.lock().await;
             let old = credpivot_core::effective_app_settings();
+            settings.google_drive = old.google_drive.clone();
+            if let Err(e) = settings.validate() { return AgentResponse::err("bad_settings", e.to_string()); }
             if old.vault_directory != settings.vault_directory {
                 return AgentResponse::err("bad_settings", "请使用切换保险库入口修改目录，避免跳过锁定流程");
             }
@@ -958,7 +962,6 @@ async fn handle_request_inner(
             let protection_changed = security_changed
                 || old.restore_interval_hours != settings.restore_interval_hours
                 || old.restore_keep_count != settings.restore_keep_count;
-            let mut v = st.vault.lock().await;
             if protection_changed && v.vault_exists() && !v.authorize_sensitive_operation() {
                 return AgentResponse::err("auth_required", "identity verification required");
             }

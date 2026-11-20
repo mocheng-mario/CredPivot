@@ -2156,6 +2156,53 @@ final class CredPivotPlatform: NSObject {
       result(nil)
     case "webdavBootstrapRead", "webdavBootstrapTemplate", "webdavPublishTemplate", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup", "webdavSyncSettings":
       Task { @MainActor in CredPivotWebDAV.shared.handle(call, result:result) }
+    case "openHttpsUrl":
+      guard let address = call.arguments as? String, let url = URL(string: address),
+            url.scheme == "https", let host = url.host, !host.isEmpty,
+            url.user == nil, url.password == nil else {
+        result(false); return
+      }
+      result(NSWorkspace.shared.open(url))
+    case "googleDriveOpenAuthorization":
+      guard let value = call.arguments as? String, let url = URL(string: value),
+            url.scheme == "https", url.host == "accounts.google.com", url.path == "/o/oauth2/v2/auth",
+            url.port == nil, url.user == nil, url.password == nil, NSWorkspace.shared.open(url) else {
+        result(FlutterError(code: "sync.googleDrive.authorization", message: nil, details: nil)); return
+      }
+      result(nil)
+    case "googleDriveSha256":
+      guard let bytes = call.arguments as? FlutterStandardTypedData else {
+        result(FlutterError(code: "bad_args", message: nil, details: nil)); return
+      }
+      result(SHA256.hash(data: bytes.data).map { String(format: "%02x", $0) }.joined())
+    case "googleDriveReadToken", "googleDriveWriteToken":
+      guard agentIsUnlocked(), let args = call.arguments as? [String: Any], let location = args["location"] as? String,
+            location.utf8.count == 64, location.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+        result(FlutterError(code: "sync.errors.locked", message: nil, details: nil)); return
+      }
+      var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "io.credpivot.google-drive", kSecAttrAccount as String: location,
+        kSecUseDataProtectionKeychain as String: false]
+      let status: OSStatus
+      if call.method == "googleDriveReadToken" {
+        query[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        status = SecItemCopyMatching(query as CFDictionary, &value)
+        if status == errSecSuccess, let data = value as? Data {
+          result(String(data: data, encoding: .utf8)); return
+        }
+      } else if let token = args["token"] as? String {
+        let data = Data(token.utf8)
+        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if updated == errSecItemNotFound {
+          query[kSecValueData as String] = data
+          status = SecItemAdd(query as CFDictionary, nil)
+        } else { status = updated }
+      } else {
+        status = SecItemDelete(query as CFDictionary)
+      }
+      if status == errSecSuccess || status == errSecItemNotFound { result(nil) }
+      else { result(FlutterError(code: "sync.errors.keychain", message: nil, details: nil)) }
     case "captureAppIntegrations":
       do {
         try CredPivotGitSsh.captureForReset()
@@ -2178,6 +2225,9 @@ final class CredPivotPlatform: NSObject {
       let webdav: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "io.credpivot.webdav", kSecUseDataProtectionKeychain as String: false]
       SecItemDelete(webdav as CFDictionary)
+      var googleDrive = webdav
+      googleDrive[kSecAttrService as String] = "io.credpivot.google-drive"
+      SecItemDelete(googleDrive as CFDictionary)
       if call.arguments as? String == "app", #available(macOS 13.0, *) {
         try? SMAppService.mainApp.unregister()
       }
