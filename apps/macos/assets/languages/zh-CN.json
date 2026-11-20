@@ -12900,6 +12900,13 @@
       "placeholders": {},
       "locations": ["crates/agent/src/sync.rs"]
     },
+    "sync.googleDrive.retention": {
+      "source": "Google Drive 保留最近 {count} 份已发布的加密快照。较旧的快照会在成功同步后清理。",
+      "translation": "Google Drive 保留最近 {count} 份已发布的加密快照。较旧的快照会在成功同步后清理。",
+      "description": "Google Drive 远端快照保留策略",
+      "placeholders": {"count": "保留的快照数量"},
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.providers.s3": {
       "source": "S3 / S3 兼容存储（未实现）",
       "translation": "S3 / S3 兼容存储（未实现）",

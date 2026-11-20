@@ -57,7 +57,9 @@ class GoogleDriveSync {
   static const _folderType = 'application/vnd.google-apps.folder';
   static const _maxSnapshot = 64 * 1024 * 1024;
   static const _maxVersion = 64 * 1024;
+  static const retainedSnapshots = 5;
   static final _identifier = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
+  static final _snapshotPath = RegExp(r'^snapshots/credpivot_[A-Za-z0-9_-]+\.ovb$');
 
   final _random = Random.secure();
   final _clients = <HttpClient>{};
@@ -66,6 +68,7 @@ class GoogleDriveSync {
   String? _connectionLocation;
   _DriveVersion? _latest;
   String? _latestLocation;
+  ({String location, int sequence})? _prunedThrough;
   int _generation = 0;
 
   static bool get available => (Platform.isAndroid && _androidEnabled) || (Platform.isMacOS && _clientId.isNotEmpty);
@@ -531,6 +534,9 @@ class GoogleDriveSync {
     if (args['etag'] == tip.id) return {'not_modified': true, 'location': config['location'], 'etag': tip.id};
     final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${tip.snapshotId}',
         query: {'alt': 'media'}, limit: _maxSnapshot);
+    if (snapshot.status == 404 && (await _tip(generation, session, config))?.id != tip.id) {
+      throw error('sync.errors.remoteChanged');
+    }
     _expect(snapshot, {200}, failure: 'sync.errors.integrity');
     if (await _hash(snapshot.bytes) != tip.head['sha256']) throw error('sync.errors.integrity');
     _check(generation);
@@ -639,6 +645,73 @@ class GoogleDriveSync {
     return {'published': true, 'etag': slot};
   }
 
+  Future<Map<String, dynamic>> _cleanup(int generation, GoogleDriveConnection session,
+      Map<String, dynamic> config, Map<String, dynamic> args) async {
+    final location = config['location'] as String;
+    final head = args['head'];
+    if (args['location'] != location || head is! Map) throw error('sync.cleanup.changed');
+    await _verifyFolder(generation, session, config);
+    final tip = await _tip(generation, session, config);
+    if (tip == null || tip.id != args['etag']) throw error('sync.cleanup.changed');
+    final verifiedHead = tip.head;
+    if (verifiedHead.length != head.length || head.entries.any((entry) =>
+        !verifiedHead.containsKey(entry.key) || verifiedHead[entry.key] != entry.value)) {
+      throw error('sync.cleanup.changed');
+    }
+    final limit = tip.sequence - retainedSnapshots;
+    final previousCleanup = _prunedThrough;
+    final prunedThrough = previousCleanup != null && previousCleanup.location == location
+        ? previousCleanup.sequence : 0;
+    if (limit <= prunedThrough) return {'completed': true};
+
+    final retained = <String>{};
+    final folder = _id(config['folder_id']);
+    _DriveVersion version = tip;
+    while (version.sequence > prunedThrough) {
+      if (version.sequence > limit) {
+        retained.add(version.snapshotId);
+      } else if (!retained.contains(version.snapshotId)) {
+        await _deleteOldSnapshot(generation, session, folder, version);
+      }
+      final previousId = version.previousId;
+      if (previousId == null) break;
+      final previous = await _readVersion(generation, session, config, previousId);
+      if (previous == null || !_linked(previous, version)) throw error('sync.cleanup.incomplete');
+      version = previous;
+    }
+    _prunedThrough = (location: location, sequence: limit);
+    return {'completed': true};
+  }
+
+  Future<void> _deleteOldSnapshot(int generation, GoogleDriveConnection session,
+      String folder, _DriveVersion version) async {
+    final snapshot = version.head['snapshot'];
+    if (snapshot is! String || !_snapshotPath.hasMatch(snapshot)) throw error('sync.cleanup.incomplete');
+    final path = '/drive/v3/files/${version.snapshotId}';
+    final reply = await _drive(generation, session, 'GET', path,
+        query: {'fields': 'name,parents,mimeType,ownedByMe,trashed,sha256Checksum'});
+    if (reply.status == 404) return;
+    _expect(reply, {200}, failure: 'sync.cleanup.incomplete');
+    final file = reply.object;
+    final parents = file['parents'];
+    // 保留版本记录。只删除本账户拥有且仍在此保险库目录中的对应二进制快照。
+    if (file['ownedByMe'] != true || file['trashed'] == true || parents is! List || !parents.contains(folder)) return;
+    if (file['name'] != snapshot.split('/').last || file['mimeType'] != 'application/octet-stream') {
+      throw error('sync.cleanup.incomplete');
+    }
+    var checksum = file['sha256Checksum'];
+    if (checksum == null) {
+      final content = await _drive(generation, session, 'GET', path,
+          query: {'alt': 'media'}, limit: _maxSnapshot);
+      if (content.status == 404) return;
+      _expect(content, {200}, failure: 'sync.cleanup.incomplete');
+      checksum = await _hash(content.bytes);
+    }
+    if (checksum != version.head['sha256']) throw error('sync.cleanup.incomplete');
+    final removed = await _drive(generation, session, 'DELETE', path);
+    _expect(removed, {200, 204, 404}, failure: 'sync.cleanup.incomplete');
+  }
+
   Future<Map<String, dynamic>> invoke(String method, Map<String, dynamic> settings,
       [Map<String, dynamic>? arguments]) async {
     final args = arguments ?? <String, dynamic>{};
@@ -646,6 +719,7 @@ class GoogleDriveSync {
     if (method == 'webdavSave') return _save(settings, args);
     if (method == 'webdavRemove') {
       await _agent({'type': 'sync_google_drive_configure', 'settings': null});
+      _prunedThrough = null;
       try { await _writeToken(settings['location'], null); } finally { cancel(); }
       return {'removed': true};
     }
@@ -667,6 +741,8 @@ class GoogleDriveSync {
         return {'ok': true};
       case 'webdavPublish':
         return _publish(generation, session, config, args);
+      case 'webdavCleanup':
+        return _cleanup(generation, session, config, args);
       default:
         throw error('sync.errors.operation');
     }

@@ -550,7 +550,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         : 'sync.result.completed');
     notifyListeners();
     // 只有已验证并完成确认的远端版本才能作为清理依据；失败上传留到后续成功同步再处理。
-    if (!usesGoogleDrive && epoch == _epoch &&
+    if (epoch == _epoch &&
         unlocked &&
         connected &&
         canUploadVault &&
@@ -1944,9 +1944,11 @@ class WebDavSyncPage extends StatelessWidget {
                           }, icon: const Icon(Icons.save_outlined), label: const LText('common.save')),
                         ])),
                       ],
-                      if (sync.vaultUpload && !sync.usesGoogleDrive) ...[
+                      if (sync.vaultUpload) ...[
                         const SizedBox(height: 12),
-                        LText('sync.cleanup.policy', args: {
+                        if (sync.usesGoogleDrive)
+                          const LText('sync.googleDrive.retention', args: {'count': GoogleDriveSync.retainedSnapshots})
+                        else LText('sync.cleanup.policy', args: {
                           'dailyCount': (sync.settings['daily_history_count'] as num?)?.toInt() ?? 5}),
                       ],
                     ])],
