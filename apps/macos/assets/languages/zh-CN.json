@@ -12893,6 +12893,13 @@
         "google_drive_sync.dart"
       ]
     },
+    "sync.googleDrive.disconnectRollback": {
+      "source": "断开 Google Drive 失败，原连接配置未能恢复。请重新加载同步页面，检查连接状态。",
+      "translation": "断开 Google Drive 失败，原连接配置未能恢复。请重新加载同步页面，检查连接状态。",
+      "description": "Google Drive 断开失败后的配置恢复提示",
+      "placeholders": {},
+      "locations": ["crates/agent/src/sync.rs"]
+    },
     "sync.providers.s3": {
       "source": "S3 / S3 兼容存储（未实现）",
       "translation": "S3 / S3 兼容存储（未实现）",

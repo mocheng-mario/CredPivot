@@ -155,8 +155,17 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 .map_err(|_| AgentError::Vault("sync.googleDrive.settingsWrite".into()))?;
             if let Some(tx) = disconnect {
                 if let Err(error) = tx.commit() {
-                    app.google_drive = previous;
-                    let _ = credpivot_core::write_app_settings(&app);
+                    let rollback = credpivot_core::read_app_settings().and_then(|mut current| {
+                        if current.sync_location().is_some() {
+                            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                        }
+                        current.google_drive = previous;
+                        credpivot_core::write_app_settings(&current)
+                    });
+                    if rollback.is_err() {
+                        crate::diagnostics::error("sync_google_drive_configure", "disconnect failed and connection settings could not be restored");
+                        return Err(AgentError::Vault("sync.googleDrive.disconnectRollback".into()));
+                    }
                     return Err(vault_error(error.into()));
                 }
                 vault.sync_plan = None;
