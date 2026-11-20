@@ -143,6 +143,7 @@ void main() {
           final type = request['type'] as String;
           requests.add(type);
           final payload = switch (type) {
+            'app_settings_get' => {'settings': <String, dynamic>{}},
             'sync_policy_get' => {'policy': defaultSyncScopes()},
             'sync_status' => {'connected': true, 'location': 'test'},
             'sync_prepare' => request['download_only'] == true

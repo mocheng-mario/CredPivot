@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-agent"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "base64",
  "chrono",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-core"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-ffi-android"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "credpivot-agent",
  "rusqlite",

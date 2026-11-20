@@ -1,4 +1,4 @@
-import {readBrowserSettings, settingsError, isUnsupportedRegex} from "./browser_settings.js";
+import {settingsError, isUnsupportedRegex} from "./browser_settings.js";
 
 const $ = (id) => document.getElementById(id);
 const lists = {
@@ -166,8 +166,9 @@ $("versionsRefresh").addEventListener("click", async () => {
   }
 });
 
-chrome.runtime.sendMessage({type: "browser_settings_sync"}).catch(() => {})
-  .then(() => readBrowserSettings()).then((settings) => {
+chrome.runtime.sendMessage({type: "browser_settings_sync"}).then((response) => {
+  if (!response?.ok || !response.settings) throw new Error(response?.message || "读取配置失败");
+  const settings = response.settings;
   show(settings);
   $("save").disabled = false;
   setStatus("Chrome 和 Firefox 共用此设置；可在 Mac App 的同步范围中开启 WebDAV 备份。");

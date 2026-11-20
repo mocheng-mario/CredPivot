@@ -6,9 +6,10 @@ import {
 } from "./fill_flow.js";
 import {handlePasskey, cancelPasskey, passkeySiteState, setPasskeySiteState, syncPasskeyScripts, enablePasskeySiteIfUnset, onPasskeySitesChanged, trackMfaFill} from "./passkey_background.js";
 import {addMfa, cancelMfa, cancelMfaIfOriginChanged} from "./mfa_background.js";
-import {readBrowserSettings, writeBrowserSettings, acceptBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny, isUnsupportedRegex} from "./browser_settings.js";
+import {readBrowserSettings, writeBrowserSettings, updateBrowserSettings, acceptBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny, isUnsupportedRegex} from "./browser_settings.js";
 
 chrome.runtime.onInstalled.addListener(() => {
+  installInlineMenus();
   void syncBrowserSettings().catch(() => {});
   void readBrowserSettings().then(() => publishPasskeySites()).catch(() => {});
   void syncPasskeyScripts().catch(() => {});
@@ -19,6 +20,7 @@ chrome.runtime.onInstalled.addListener(() => {
     .catch(() => {});
 });
 chrome.runtime.onStartup.addListener(() => {
+  void refreshInlineMenus().catch(() => {});
   void syncBrowserSettings().catch(() => {});
   void readBrowserSettings().then(() => publishPasskeySites()).catch(() => {});
   void syncPasskeyScripts().catch(() => {});
@@ -385,6 +387,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     void syncBrowserSettings().catch(() => {});
     void broadcastBrowserPreference();
     void publishPasskeySites();
+    void refreshInlineMenus().catch(() => {});
   }
 });
 async function broadcastBrowserPreference() {
@@ -584,9 +587,9 @@ async function setInlineHidden(origin, hidden) {
     if (siteEnabled(settings.fill, origin)) throw inlineError("禁用的网站过多，请先在插件设置中删除部分规则");
     return;
   }
-  const settings = await readBrowserSettings();
-  settings.fill.deny = settings.fill.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
-  await writeBrowserSettings(settings);
+  await updateBrowserSettings(({fill}) => {
+    fill.deny = fill.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
+  });
 }
 async function fillGeneratedPassword(expected, password) {
   const tabId = expected?.tabId;
@@ -774,16 +777,32 @@ async function handleInlineMessage(message, sender) {
     return metadata;
   } finally { record.busy = false; }
 }
+let menuGeneration = 0;
+async function refreshInlineMenus() {
+  if (!chrome.contextMenus) return;
+  const generation = ++menuGeneration;
+  const [[tab], settings] = await Promise.all([
+    chrome.tabs.query({active: true, lastFocusedWindow: true}), readBrowserSettings(),
+  ]);
+  if (generation !== menuGeneration) return;
+  const url = /^https?:\/\//.test(tab?.url || '') ? new URL(tab.url) : null;
+  const properties = url && siteEnabled(settings.fill, url.origin)
+    ? {visible:true, documentUrlPatterns:[`${url.protocol}//${url.hostname}/*`]}
+    : {visible:false};
+  chrome.contextMenus.update('credpivot-fill', properties, () => { void chrome.runtime.lastError; });
+}
+
 function installInlineMenus() {
   if (!chrome.contextMenus) return;
   chrome.contextMenus.removeAll(() => {
     if (chrome.runtime.lastError) return;
     const options = {contexts:['editable'],documentUrlPatterns:['https://*/*','http://*/*']};
     const create = (item) => chrome.contextMenus.create({...options,...item},() => { void chrome.runtime.lastError; });
-    create({id:'credpivot-fill',title:'CredPivot'});
+    create({id:'credpivot-fill',title:'CredPivot',visible:false});
     create({id:'credpivot-login',parentId:'credpivot-fill',title:'填充账号与密码'});
     create({id:'credpivot-otp',parentId:'credpivot-fill',title:'填充 MFA 验证码'});
     create({id:'credpivot-add-mfa-qr',title:'识别此页面的 MFA 二维码',contexts:['page','image']});
+    void refreshInlineMenus().catch(() => {});
   });
 }
 async function recordMfaResult(tabId, response) {
@@ -829,6 +848,7 @@ chrome.contextMenus?.onClicked.addListener((info,tab) => {
   }
   if (!['credpivot-login','credpivot-otp'].includes(info.menuItemId) || info.frameId !== 0 || !tab?.id) return;
   (async () => {
+    if (!/^https?:\/\//.test(tab.url || '') || !siteEnabled((await readBrowserSettings()).fill, new URL(tab.url).origin)) return;
     await requestPageContext(tab.id);
     const page = await chrome.tabs.sendMessage(tab.id,
       {type:'inline_menu_context',mode:info.menuItemId === 'credpivot-otp' ? 'otp' : 'login'},{frameId:0});
@@ -837,20 +857,22 @@ chrome.contextMenus?.onClicked.addListener((info,tab) => {
       {type:'inline_show',document_id:page.documentId,target_id:page.menuTarget},{frameId:0});
   })().catch(() => {});
 });
-chrome.tabs.onUpdated?.addListener((tabId,change) => {
+chrome.tabs.onUpdated?.addListener((tabId,change,tab) => {
+  if (tab.active && (change.url || change.status === 'complete')) void refreshInlineMenus().catch(() => {});
   if (change.url) void cancelMfaIfOriginChanged(tabId, change.url, sendNative).catch(() => {});
   if (!change.url && change.status !== 'loading') return;
   for (const record of inlineSessions.values()) if (record.tabId === tabId) cancelInline(record);
 });
 chrome.tabs.onActivated?.addListener(({tabId,windowId}) => {
+  void refreshInlineMenus().catch(() => {});
   for (const record of inlineSessions.values()) if (record.windowId === windowId && record.tabId !== tabId) cancelInline(record);
   void refreshInlinePage(tabId);
 });
 chrome.windows?.onFocusChanged?.addListener((windowId) => {
   if (windowId < 0) return; // 系统指纹弹窗不属于 Chrome 窗口，不能因此取消合法验证。
+  void refreshInlineMenus().catch(() => {});
   for (const record of inlineSessions.values()) if (record.windowId !== windowId) cancelInline(record);
 });
-installInlineMenus();
 async function refreshInlinePage(tabId) {
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -994,8 +1016,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (msg.type === "browser_settings_sync") {
-        await syncBrowserSettings();
-        sendResponse({ok: true}); return;
+        try { await syncBrowserSettings(); } catch (_) { /* 本机 App 离线时仍可编辑浏览器设置。 */ }
+        sendResponse({ok: true, settings: await readBrowserSettings()}); return;
       }
       if (msg.type === "fill_site_state") {
         const settings = await readBrowserSettings();

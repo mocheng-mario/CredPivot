@@ -314,6 +314,7 @@ pub struct Plan {
     pub remote_host_name: String,
     pub preserve_previous: bool,
     pub password_updated: bool,
+    pub independent_password_confirmed: bool,
     generation: String,
 }
 
@@ -365,12 +366,15 @@ fn same_password_family(left: &CpvcConfig, right: &CpvcConfig) -> Result<bool> {
 /// 只保存已加密的密钥槽，不保存旧密码或新密码。配置替换前提交意图，供崩溃后重试。
 pub fn stage_password_change(conn: &Connection, current: &CpvcConfig, next: &CpvcConfig, vmk: &[u8; 32]) -> Result<()> {
     let Some(state) = binding(conn)? else { return Ok(()); };
-    if read_state::<RemotePasswordChange>(conn, "password_remote")?.is_some() {
+    let independent = state.previous_remote_vmk.is_some();
+    if !independent && read_state::<RemotePasswordChange>(conn, "password_remote")?.is_some() {
         return Err(CoreError::format("sync.errors.passwordChanged"));
     }
     let current_hash = control_hash(current)?;
     let pending: Option<PasswordChange> = read_state(conn, "password_local")?;
-    let base = if let Some(pending) = pending.filter(|pending| {
+    let base = if independent && state.control_hash == current_hash {
+        current.clone()
+    } else if let Some(pending) = pending.filter(|pending| {
         control_hash(&pending.target).ok().as_deref() == Some(current_hash.as_str())
     }) {
         pending.base
@@ -401,10 +405,12 @@ pub fn password_status(conn: &Connection, config: &CpvcConfig) -> Result<Value> 
         control_hash(&pending.target).ok().as_deref() == Some(current_hash.as_str())
     });
     let remote: Option<RemotePasswordChange> = read_state(conn, "password_remote")?;
+    let independent = remote.is_some() && binding(conn)?.is_some_and(|state| state.previous_remote_vmk.is_some());
     Ok(json!({
         "control_revision":config.control_revision,
         "password_state":if remote.is_some() { "awaiting_confirmation" } else if local_pending { "pending_publish" } else { "current" },
         "password_conflict":remote.as_ref().is_some_and(|remote| remote.conflict),
+        "password_remote_independent":independent,
         "password_remote_revision":remote.as_ref().map(|remote| remote.target.control_revision),
         "password_remote_host":remote.as_ref().map(|remote| &remote.host_name),
     }))
@@ -1114,6 +1120,7 @@ pub fn prepare(
         control_hash(&change.target).ok().as_deref() == Some(current_hash.as_str())
     });
     let mut password_updated = false;
+    let mut independent_password_confirmed = false;
     if initial {
         if let Some((_, remote_config, key)) = &remote {
             if let Some(known) = state.as_ref().filter(|state| state.location == location)
@@ -1140,10 +1147,12 @@ pub fn prepare(
     if !initial {
         let state = state.as_ref().ok_or_else(invalid)?;
         let expected = state.remote_control_hash.as_deref().unwrap_or(&state.control_hash);
+        let independent = state.previous_remote_vmk.is_some();
         if state.control_hash != current_hash {
             let change = local_change.as_ref().ok_or_else(|| CoreError::format("sync.errors.localControlChanged"))?;
             change.base.verify_mac(vmk)?;
-            if control_hash(&change.base)? != expected || !same_password_family(&change.base, config)?
+            let local_base = if independent { state.control_hash.as_str() } else { expected };
+            if control_hash(&change.base)? != local_base || !same_password_family(&change.base, config)?
                 || config.control_revision <= change.base.control_revision
             {
                 return Err(CoreError::format("sync.errors.localControlChanged"));
@@ -1205,9 +1214,9 @@ pub fn prepare(
             }
             if observed != expected && observed != current_hash {
                 let base = base.ok_or_else(|| CoreError::format("sync.errors.remoteControlChanged"))?;
-                base.verify_mac(vmk)?;
-                if &**key != vmk || !same_password_family(base, remote_config)?
-                    || !same_password_family(config, remote_config)?
+                base.verify_mac(if independent { &**key } else { vmk })?;
+                if !same_password_family(base, remote_config)?
+                    || (!independent && (&**key != vmk || !same_password_family(config, remote_config)?))
                 {
                     return Err(CoreError::format("sync.errors.remoteControlChanged"));
                 }
@@ -1215,14 +1224,16 @@ pub fn prepare(
                     return Err(CoreError::format("sync.errors.controlConflict"));
                 }
                 // 同一基准产生的两个新版也不能互相覆盖；只有验证已发布密码后才采用远端配置。
-                let conflict = local_change.is_some();
+                let conflict = !independent && local_change.is_some();
                 write_state(conn, "password_remote", &RemotePasswordChange {
                     target: remote_config.clone(), host_name: remote_host_name.clone(), conflict,
                 })?;
                 if remote_password.is_empty() {
                     return Err(CoreError::format(if conflict { "sync.errors.passwordConflict" } else { "sync.errors.passwordChanged" }));
                 }
-                password_updated = true;
+                // 独立保险库只确认远端密钥槽，继续用本机原有保险库解锁。
+                independent_password_confirmed = independent;
+                password_updated = !independent;
             }
         }
     }
@@ -1311,6 +1322,7 @@ pub fn prepare(
         remote_host_name,
         preserve_previous,
         password_updated,
+        independent_password_confirmed,
     })
 }
 
@@ -1361,6 +1373,7 @@ impl Plan {
         let page = self.preview_changes(0, 20);
         json!({"plan_id":self.id,"initial":self.initial,"strategy":self.strategy,"local_count":self.local.records.len(),
             "password_updated":self.password_updated,"control_revision":self.target_config.control_revision,
+            "independent_password_confirmed":self.independent_password_confirmed,
             "remote_host_name":self.remote_host_name,
             "download_only":self.download_only,
             "remote_count":self.remote.records.len(),"result_count":self.result.records.len(),"conflicts":conflicts,
@@ -1916,6 +1929,9 @@ pub fn store_applied(conn: &Connection, plan: &Plan, published_head: &Head) -> R
         host_name: plan.remote_host_name.clone(),
     };
     write_state(conn, "binding", &state)?;
+    if plan.independent_password_confirmed {
+        conn.execute("DELETE FROM sync_state WHERE key='password_remote'", [])?;
+    }
     write_state(
         conn,
         "pending",
@@ -2034,7 +2050,9 @@ fn store_current_contents(conn: &Connection, plan: &Plan) -> Result<()> {
     write_state(conn, "download_local_changes", &retained)?;
     conn.execute("DELETE FROM sync_state WHERE key='pending'", [])?;
     if plan.download_only {
-        if plan.password_updated { conn.execute("DELETE FROM sync_state WHERE key='password_remote'", [])?; }
+        if plan.password_updated || plan.independent_password_confirmed {
+            conn.execute("DELETE FROM sync_state WHERE key='password_remote'", [])?;
+        }
     } else { clear_password_changes(conn)?; }
     Ok(())
 }

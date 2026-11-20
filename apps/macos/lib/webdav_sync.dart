@@ -75,7 +75,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       status['location'] == settings['location'];
   bool get hasPreview => preview['plan_id'] is String;
   bool get needsPassword => status['password_state'] == 'awaiting_confirmation' &&
-      preview['password_updated'] != true;
+      preview['password_updated'] != true && preview['independent_password_confirmed'] != true;
   List<Map<String, dynamic>> get conflicts =>
       (preview['conflicts'] as List? ?? [])
           .map((v) => Map<String, dynamic>.from(v as Map))
@@ -1403,7 +1403,9 @@ class WebDavSyncPage extends StatelessWidget {
                         child: Column(mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                      LText(sync.status['password_conflict'] == true
+                      LText(sync.status['password_remote_independent'] == true
+                          ? 'sync.password.independentConfirmHelp'
+                          : sync.status['password_conflict'] == true
                           ? 'sync.password.conflictHelp'
                           : 'sync.password.confirmHelp'),
                       const SizedBox(height: 16),
@@ -2003,6 +2005,10 @@ class WebDavSyncPage extends StatelessWidget {
                             if (sync.preview['password_updated'] == true) ...[
                               const SizedBox(height: 12),
                               AppNotice(tr('sync.password.preview', args: {'version': sync.preview['control_revision']})),
+                            ],
+                            if (sync.preview['independent_password_confirmed'] == true) ...[
+                              const SizedBox(height: 12),
+                              AppNotice(tr('sync.password.independentPreview')),
                             ],
                             if (sync.preview['remote_present'] == false) ...[
                               const SizedBox(height: 10),

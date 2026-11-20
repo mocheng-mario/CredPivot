@@ -49,6 +49,8 @@ class MainActivity : FlutterActivity() {
     private var bridgeDestroyed = false
     private var lockAfterPrompt = false
     private var driveAuthorization: MethodChannel.Result? = null
+    private var driveAuthorizationDeadline: Runnable? = null
+    private var driveAuthorizationRequestCode = 102
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -371,7 +373,7 @@ class MainActivity : FlutterActivity() {
     @Deprecated("FlutterActivity uses the activity result callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 102) {
+        if (requestCode == driveAuthorizationRequestCode && driveAuthorizationDeadline != null) {
             val result = driveAuthorization ?: return
             if (resultCode != RESULT_OK || data == null) {
                 finishDriveAuthorization(result, null, "sync.googleDrive.cancelled")
@@ -444,7 +446,10 @@ class MainActivity : FlutterActivity() {
                     val pending = authorization.pendingIntent
                     if (pending == null || !interactive) finishDriveAuthorization(result, authorization.accessToken)
                     else {
-                        try { startIntentSenderForResult(pending.intentSender, 102, null, 0, 0, 0) }
+                        val deadline = Runnable { finishDriveAuthorization(result, null, "sync.googleDrive.cancelled") }
+                        driveAuthorizationDeadline = deadline
+                        main.postDelayed(deadline, 120_000)
+                        try { startIntentSenderForResult(pending.intentSender, driveAuthorizationRequestCode, null, 0, 0, 0) }
                         catch (_: Exception) { finishDriveAuthorization(result, null, "sync.googleDrive.authorization") }
                     }
                 }.addOnFailureListener { error ->
@@ -464,6 +469,13 @@ class MainActivity : FlutterActivity() {
     private fun finishDriveAuthorization(result: MethodChannel.Result, token: String?, error: String = "sync.googleDrive.authorization") {
         if (driveAuthorization !== result) return
         driveAuthorization = null
+        driveAuthorizationDeadline?.let {
+            main.removeCallbacks(it)
+            // 超时后晚到的系统结果不能交给下一次授权。
+            driveAuthorizationRequestCode = if (driveAuthorizationRequestCode == 65535) 102 else driveAuthorizationRequestCode + 1
+        }
+        driveAuthorizationDeadline = null
+        if (!bridgeDestroyed) finishDeferredLock()
         if (token.isNullOrEmpty()) result.error(error, null, null)
         else result.success(token)
     }
@@ -516,18 +528,21 @@ class MainActivity : FlutterActivity() {
         super.onStop()
         // 系统文件选择是用户主动发起的流程；其他离开 App 的情况立即清除当前授权。
         if (!isChangingConfigurations && documentResult == null && ::channel.isInitialized) {
-            // 系统指纹框会让页面进入 onStop。这时取消会把刚出现的弹窗立刻关掉。
-            if (::verification.isInitialized && verification.isPrompting()) { lockAfterPrompt = true; return }
+            // 指纹框和 Google 授权页属于本次操作，等待返回或超时再判断是否锁库。
+            if (driveAuthorizationDeadline != null || (::verification.isInitialized && verification.isPrompting())) {
+                lockAfterPrompt = true
+                return
+            }
             lockBecauseBackgrounded()
         }
     }
 
     private fun finishDeferredLock() {
         if (!lockAfterPrompt || !::channel.isInitialized) return
-        // 再等一次主线程：验证结束时页面通常正在恢复。这时上锁会取消紧接着的指纹框。
+        // 系统回调可能先于前台恢复，等到下一次主线程调度再检查生命周期。
         main.post {
-            if (!lockAfterPrompt || !::channel.isInitialized) return@post
-            if (::verification.isInitialized && verification.isPrompting()) return@post
+            if (bridgeDestroyed || !lockAfterPrompt || !::channel.isInitialized) return@post
+            if (driveAuthorizationDeadline != null || (::verification.isInitialized && verification.isPrompting())) return@post
             if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                 lockAfterPrompt = false
                 return@post
@@ -538,6 +553,7 @@ class MainActivity : FlutterActivity() {
 
     private fun lockBecauseBackgrounded() {
         lockAfterPrompt = false
+        driveAuthorization?.let { finishDriveAuthorization(it, null, "sync.googleDrive.cancelled") }
         NativeAgent.deactivateUiSession(uiOwner)
         epoch.incrementAndGet(); verification.cancelAuthentication()
         channel.invokeMethod("onVaultLocked", null)
@@ -554,6 +570,9 @@ class MainActivity : FlutterActivity() {
         bridgeDestroyed = true
         driveAuthorization?.let { finishDriveAuthorization(it, null, "sync.googleDrive.cancelled") }
         NativeAgent.deactivateUiSession(uiOwner)
+        if (lockAfterPrompt && !isChangingConfigurations) {
+            worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        }
         verification.cancelAuthentication()
         if (::channel.isInitialized) channel.setMethodCallHandler(null)
         worker.shutdown()

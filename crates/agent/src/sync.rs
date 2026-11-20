@@ -248,7 +248,8 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 .as_ref()
                 .filter(|p| p.id == plan_id)
                 .ok_or_else(|| AgentError::Vault("sync.errors.previewExpired".into()))?;
-            let manual = plan.initial || plan.password_updated || !plan.conflicts.is_empty();
+            let manual = plan.initial || plan.password_updated || plan.independent_password_confirmed
+                || !plan.conflicts.is_empty();
             if manual && !vault.authorize_sensitive_operation() {
                 return Err(AgentError::Protocol("auth_required".into()));
             }

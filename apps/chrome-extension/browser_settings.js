@@ -263,7 +263,7 @@ async function mirrorExactPasskeyDenies(settings) {
   await chrome.storage.local.set({passkey_enabled_sites: sites});
 }
 
-export async function readBrowserSettings() {
+async function loadBrowserSettings() {
   const stored = await chrome.storage.local.get([STORAGE_KEY, "passkey_enabled_sites", "inline_hidden_sites", LEGACY_MERGED]);
   const settings = normalizeBrowserSettings(stored[STORAGE_KEY]);
   if (stored[STORAGE_KEY] && !Object.hasOwn(stored[STORAGE_KEY], "updated_at_ms")) {
@@ -276,6 +276,10 @@ export async function readBrowserSettings() {
   await chrome.storage.local.set({[LEGACY_MERGED]: true, ...(changed ? {[STORAGE_KEY]: settings} : {})});
   if (changed) await mirrorExactPasskeyDenies(settings);
   return settings;
+}
+
+export function readBrowserSettings() {
+  return serializeSettingsWrite(loadBrowserSettings);
 }
 
 async function persistBrowserSettings(settings, current) {
@@ -291,7 +295,7 @@ async function persistBrowserSettings(settings, current) {
 
 export async function writeBrowserSettings(settings, expected) {
   return serializeSettingsWrite(async () => {
-    const current = await readBrowserSettings();
+    const current = await loadBrowserSettings();
     // 与同步写入共用队列，检查和保存之间不能插入另一份设置。
     if (expected !== undefined && JSON.stringify(current) !== JSON.stringify(expected)) {
       throw new Error("设置已在其他页面或同步中更新，请刷新设置页后重新修改并保存");
@@ -300,10 +304,19 @@ export async function writeBrowserSettings(settings, expected) {
   });
 }
 
+export function updateBrowserSettings(edit) {
+  return serializeSettingsWrite(async () => {
+    const settings = await loadBrowserSettings();
+    const before = JSON.stringify(settings);
+    edit(settings);
+    return JSON.stringify(settings) === before ? settings : persistBrowserSettings(settings, settings);
+  });
+}
+
 // 同步返回值保留来源时间；请求期间若发生本地编辑，交给下一次交换处理。
 export async function acceptBrowserSettings(document, expected) {
   return serializeSettingsWrite(async () => {
-    const current = await readBrowserSettings();
+    const current = await loadBrowserSettings();
     if (JSON.stringify(current) !== JSON.stringify(expected)) return false;
     const settings = normalizeBrowserSettings({...document.settings,
       updated_at_ms: document.updated_at_ms, device_name: document.device_name});
@@ -318,13 +331,11 @@ export async function acceptBrowserSettings(document, expected) {
 }
 
 export async function addExactDeny(section, origin) {
-  return serializeSettingsWrite(async () => {
-    const settings = await readBrowserSettings();
+  return updateBrowserSettings((settings) => {
     const list = section === "save_prompt" ? settings.save_prompt.deny : settings[section]?.deny;
     if (!list) throw new Error("网站规则类型无效");
-    if (rulesMatch(list, origin)) return settings;
+    if (rulesMatch(list, origin)) return;
     if (list.length >= 100) throw new Error("禁用规则已达 100 条，请先在插件设置中删除部分规则");
     list.push({id: ruleId(), uri: origin, match_mode: "exact_origin"});
-    return persistBrowserSettings(settings, settings);
   });
 }

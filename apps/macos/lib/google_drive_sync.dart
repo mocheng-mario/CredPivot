@@ -602,6 +602,7 @@ class GoogleDriveSync {
     await authorize();
     final uploaded = await _create(generation, session, {
       'id': snapshot, 'name': (head['snapshot'] as String).split('/').last, 'parents': [folder],
+      'appProperties': {'credpivot': 'snapshot-v1', 'slot': slot},
     }, archive, 'application/octet-stream');
     _expect(uploaded, {200, 201}, failure: 'sync.errors.upload');
     final uploadedFile = uploaded.object;
@@ -662,25 +663,66 @@ class GoogleDriveSync {
     final previousCleanup = _prunedThrough;
     final prunedThrough = previousCleanup != null && previousCleanup.location == location
         ? previousCleanup.sequence : 0;
-    if (limit <= prunedThrough) return {'completed': true};
-
-    final retained = <String>{};
-    final folder = _id(config['folder_id']);
-    _DriveVersion version = tip;
-    while (version.sequence > prunedThrough) {
-      if (version.sequence > limit) {
-        retained.add(version.snapshotId);
-      } else if (!retained.contains(version.snapshotId)) {
-        await _deleteOldSnapshot(generation, session, folder, version);
+    if (limit > prunedThrough) {
+      final retained = <String>{};
+      final folder = _id(config['folder_id']);
+      _DriveVersion version = tip;
+      while (version.sequence > prunedThrough) {
+        if (version.sequence > limit) {
+          retained.add(version.snapshotId);
+        } else if (!retained.contains(version.snapshotId)) {
+          await _deleteOldSnapshot(generation, session, folder, version);
+        }
+        final previousId = version.previousId;
+        if (previousId == null) break;
+        final previous = await _readVersion(generation, session, config, previousId);
+        if (previous == null || !_linked(previous, version)) throw error('sync.cleanup.incomplete');
+        version = previous;
       }
-      final previousId = version.previousId;
-      if (previousId == null) break;
-      final previous = await _readVersion(generation, session, config, previousId);
-      if (previous == null || !_linked(previous, version)) throw error('sync.cleanup.incomplete');
-      version = previous;
+      _prunedThrough = (location: location, sequence: limit);
     }
-    _prunedThrough = (location: location, sequence: limit);
+    await _cleanupUnpublishedSnapshots(generation, session, config, tip);
     return {'completed': true};
+  }
+
+  Future<void> _cleanupUnpublishedSnapshots(int generation, GoogleDriveConnection session,
+      Map<String, dynamic> config, _DriveVersion tip) async {
+    final folder = _id(config['folder_id']);
+    final versions = <String, _DriveVersion?>{tip.id: tip};
+    final orphanIds = <String>{};
+    String? page;
+    do {
+      final reply = await _drive(generation, session, 'GET', '/drive/v3/files', query: {
+        'q': "'$folder' in parents and trashed = false and appProperties has { key='credpivot' and value='snapshot-v1' }",
+        'fields': 'nextPageToken,files(id,name,mimeType,ownedByMe,appProperties)',
+        'pageSize': '100',
+        if (page != null) 'pageToken': page,
+      });
+      _expect(reply, {200}, failure: 'sync.cleanup.incomplete');
+      final result = reply.object;
+      final files = result['files'] ?? const [];
+      if (files is! List) throw error('sync.cleanup.incomplete');
+      for (final file in files.whereType<Map>()) {
+        final properties = file['appProperties'], name = file['name'];
+        if (file['ownedByMe'] != true || file['mimeType'] != 'application/octet-stream' ||
+            name is! String || !_snapshotPath.hasMatch('snapshots/$name') ||
+            properties is! Map || properties['credpivot'] != 'snapshot-v1') continue;
+        final id = _id(file['id']), slot = _id(properties['slot']);
+        if (!versions.containsKey(slot)) {
+          versions[slot] = await _readVersion(generation, session, config, slot);
+        }
+        // 空位置可能仍有发布进行中。只有另一份快照已占据该位置时，才能回收本次上传。
+        final published = versions[slot];
+        if (published != null && published.sequence <= tip.sequence && published.snapshotId != id) {
+          orphanIds.add(id);
+        }
+      }
+      page = result['nextPageToken'] as String?;
+    } while (page != null);
+    for (final id in orphanIds) {
+      final removed = await _drive(generation, session, 'DELETE', '/drive/v3/files/$id');
+      _expect(removed, {200, 204, 404}, failure: 'sync.cleanup.incomplete');
+    }
   }
 
   Future<void> _deleteOldSnapshot(int generation, GoogleDriveConnection session,

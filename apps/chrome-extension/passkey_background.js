@@ -1,4 +1,4 @@
-import {readBrowserSettings, siteEnabled, writeBrowserSettings, rulesMatch} from "./browser_settings.js";
+import {readBrowserSettings, siteEnabled, updateBrowserSettings, rulesMatch} from "./browser_settings.js";
 
 const ENABLED_SITES = "passkey_enabled_sites";
 let afterSiteChange = async () => {};
@@ -68,16 +68,16 @@ export async function passkeySiteState(origin) {
 }
 
 export async function setPasskeySiteState(origin, enabled) {
-  const settings = await readBrowserSettings();
-  if (enabled) {
-    settings.passkey.deny = settings.passkey.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
-    if (settings.passkey.default_enabled === false && !rulesMatch(settings.passkey.allow, origin) && settings.passkey.allow.length < 100) {
-      settings.passkey.allow.push({id: crypto.randomUUID(), uri: origin, match_mode: "exact_origin"});
+  await updateBrowserSettings(({passkey}) => {
+    if (enabled) {
+      passkey.deny = passkey.deny.filter((rule) => !(rule.match_mode === "exact_origin" && rule.uri === origin));
+      if (passkey.default_enabled === false && !rulesMatch(passkey.allow, origin) && passkey.allow.length < 100) {
+        passkey.allow.push({id: crypto.randomUUID(), uri: origin, match_mode: "exact_origin"});
+      }
+    } else if (!rulesMatch(passkey.deny, origin) && passkey.deny.length < 100) {
+      passkey.deny.push({id: crypto.randomUUID(), uri: origin, match_mode: "exact_origin"});
     }
-  } else if (!rulesMatch(settings.passkey.deny, origin) && settings.passkey.deny.length < 100) {
-    settings.passkey.deny.push({id: crypto.randomUUID(), uri: origin, match_mode: "exact_origin"});
-  }
-  await writeBrowserSettings(settings);
+  });
   await syncPasskeyScripts();
   try { await afterSiteChange(); } catch (_) { /* 本机 App 未连接时保留浏览器里的开关。 */ }
   for (const request of active.values()) {

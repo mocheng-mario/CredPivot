@@ -18770,6 +18770,20 @@
         "sync.rs"
       ]
     },
+    "sync.password.independentConfirmHelp": {
+      "source": "请输入远端保险库的新主密码以恢复同步。本机继续使用自己的主密码解锁。",
+      "translation": "请输入远端保险库的新主密码以恢复同步。本机继续使用自己的主密码解锁。",
+      "description": "Confirmation for a separate remote vault password.",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.password.independentPreview": {
+      "source": "已验证远端新主密码。确认后将继续合并记录，本机仍使用自己的主密码。",
+      "translation": "已验证远端新主密码。确认后将继续合并记录，本机仍使用自己的主密码。",
+      "description": "Preview after confirming a separate remote vault password.",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.password.conflictHelp": {
       "source": "本机改密尚未发布，另一设备已先发布了不同的主密码。请输入已发布的新主密码并检查合并预览。本地记录会保留并参与合并；本机尚未发布的密码将被放弃，不会自动递增版本覆盖远端。",
       "translation": "本机改密尚未发布，另一设备已先发布了不同的主密码。请输入已发布的新主密码并检查合并预览。本地记录会保留并参与合并；本机尚未发布的密码将被放弃，不会自动递增版本覆盖远端。",
