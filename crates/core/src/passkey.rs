@@ -231,12 +231,29 @@ impl Request {
     }
 
     pub fn login_candidates(&self, conn: &Connection) -> Result<Vec<Value>> {
+        self.login_candidates_with_mfa(conn, None)
+    }
+
+    pub fn login_candidates_with_mfa(
+        &self,
+        conn: &Connection,
+        selected_mfa: Option<(&str, &str)>,
+    ) -> Result<Vec<Value>> {
+        let origin = self.website_origin();
+        // MFA 可能有自己的站点规则。沿用当前页面选定的账户前，验证该 MFA 确实挂在该账户下且适用此站点。
+        let mfa_login = selected_mfa.and_then(|(login, mfa)| {
+            (!login.is_empty() && !mfa.is_empty()
+                && crate::website_rules::browser_mfa_allowed(conn, &origin, Some(login), mfa, None)
+                    .unwrap_or(false))
+            .then_some(login)
+        });
         let mut logins = crate::credential_management::rows(conn, "SELECT l.id,l.item_id,i.title,l.origin,l.username,i.partition_id,p.name AS partition_name
             FROM login_credentials l JOIN items i ON i.id=l.item_id JOIN partitions p ON p.id=i.partition_id
             WHERE i.trashed=0 ORDER BY i.title,l.username,l.id", [])?;
-        let origin = self.website_origin();
-        logins.retain(|login| login["id"].as_str().is_some_and(|id|
-            crate::website_rules::credential_matches_origin(conn, id, &origin).unwrap_or(false)));
+        logins.retain(|login| login["id"].as_str().is_some_and(|id| {
+            Some(id) == mfa_login
+                || crate::website_rules::credential_matches_origin(conn, id, &origin).unwrap_or(false)
+        }));
         Ok(logins)
     }
 

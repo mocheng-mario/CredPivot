@@ -736,7 +736,7 @@ async fn handle_request_inner(
                 Err(error) => AgentResponse::err("vault", error.to_string()),
             }
         }
-        AgentRequest::PasskeyBegin { request_id, kind, origin, options, suggested_linked_login_id } => {
+        AgentRequest::PasskeyBegin { request_id, kind, origin, options, suggested_linked_login_id, suggested_mfa_id } => {
             let Some(session) = peer.browser_session.filter(|_|peer.from_native_host) else { return AgentResponse::err("forbidden","browser only"); };
             if uuid::Uuid::parse_str(&request_id).is_err() { return AgentResponse::err("bad_args","invalid request id"); }
             let request = match credpivot_core::passkey::Request::parse(&kind,&origin,&options) {
@@ -755,7 +755,9 @@ async fn handle_request_inner(
                 return AgentResponse::err("busy","已有通行密钥请求正在处理");
             }
             let preferred = if request.create && !suggested_linked_login_id.is_empty() {
-                request.login_candidates(db.conn()).ok().and_then(|logins| {
+                let selected_mfa = opt_nonempty(&suggested_mfa_id)
+                    .map(|mfa| (suggested_linked_login_id.as_str(), mfa));
+                request.login_candidates_with_mfa(db.conn(), selected_mfa).ok().and_then(|logins| {
                     logins
                         .iter()
                         .any(|login| login.get("id").and_then(Value::as_str) == Some(suggested_linked_login_id.as_str()))
@@ -764,7 +766,10 @@ async fn handle_request_inner(
             } else {
                 None
             };
-            v.passkey_requests.insert(request_id, request, session, preferred);
+            let suggested_mfa_id = if preferred.is_some() && !suggested_mfa_id.is_empty() {
+                Some(suggested_mfa_id)
+            } else { None };
+            v.passkey_requests.insert(request_id, request, session, preferred, suggested_mfa_id);
             v.touch_activity();
             AgentResponse::ok(json!({"state":"pending"}))
         }
@@ -799,7 +804,8 @@ async fn handle_request_inner(
             let requests: Vec<_> = pending.filter_map(|(id,p)| {
                 let c = p.request.candidates(db.conn()).ok()?;
                 let (logins, unavailable) = if p.request.create {
-                    match p.request.login_candidates(db.conn()) {
+                    let selected_mfa = p.preferred_linked_login_id.as_deref().zip(p.suggested_mfa_id.as_deref());
+                    match p.request.login_candidates_with_mfa(db.conn(), selected_mfa) {
                         Ok(logins) => (logins, false),
                         Err(_) => {
                             crate::diagnostics::warn("passkey", "linked account list unavailable");

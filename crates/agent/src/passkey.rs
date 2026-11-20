@@ -14,6 +14,7 @@ pub struct Pending {
     pub session: Uuid,
     pub outcome: Option<Value>,
     pub preferred_linked_login_id: Option<String>,
+    pub suggested_mfa_id: Option<String>,
     created: Instant,
 }
 
@@ -35,6 +36,7 @@ impl PendingRequests {
         request: Request,
         session: Uuid,
         preferred_linked_login_id: Option<String>,
+        suggested_mfa_id: Option<String>,
     ) {
         self.0.insert(
             id,
@@ -43,6 +45,7 @@ impl PendingRequests {
                 session,
                 outcome: None,
                 preferred_linked_login_id,
+                suggested_mfa_id,
                 created: Instant::now(),
             },
         );

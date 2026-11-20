@@ -189,6 +189,7 @@ fn map_extension_to_agent(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            suggested_mfa_id: envelope["suggested_mfa_id"].as_str().unwrap_or("").into(),
         }),
         "passkey.poll" => Ok(AgentRequest::PasskeyPoll {
             request_id: envelope["passkey_request_id"].as_str().unwrap_or("").into(),

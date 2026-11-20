@@ -2020,7 +2020,8 @@ final class CredPivotPlatform: NSObject {
       scroll.hasVerticalScroller = true
       scroll.autohidesScrollers = true
       scroll.drawsBackground = false
-      scroll.contentView.scroll(to: NSPoint(x: 0, y: contentHeight - listHeight))
+      let scrollY = min(contentHeight - listHeight, accountButtons[defaultTag].frame.minY)
+      scroll.contentView.scroll(to: NSPoint(x: 0, y: scrollY))
       scroll.reflectScrolledClipView(scroll.contentView)
       let partitions = LocalVaultUnlock.request(["type": "vault_manage", "action": ["action": "partition_list"]])?["partitions"] as? [[String: Any]] ?? []
       for partition in partitions {

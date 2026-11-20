@@ -99,9 +99,20 @@ function selectedAccountKey(tabId, origin) {
   return `selected_account:${tabId}:${origin}`;
 }
 
+function selectedMfaKey(tabId, origin, credentialId) {
+  return `selected_mfa:${tabId}:${origin}:${credentialId}`;
+}
+
 // 仅保存账号 ID；不同标签页和网站分别记录，秘密不会写入扩展存储。
 async function rememberSelectedAccount(tabId, origin, credentialId) {
   await chrome.storage.session.set({ [selectedAccountKey(tabId, origin)]: credentialId });
+}
+
+async function rememberSelectedMfa(tabId, origin, credentialId, totpId) {
+  await chrome.storage.session.set({
+    [selectedAccountKey(tabId, origin)]: credentialId,
+    [selectedMfaKey(tabId, origin, credentialId)]: totpId,
+  });
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -529,7 +540,7 @@ async function inlineMetadata(record, accountId) {
   record.accountId = selected; record.accounts = accounts;
   record.candidates = accounts; record.more = false;
   if (record.mode === 'otp') {
-    const mfaKey = `selected_mfa:${record.tabId}:${record.origin}:${selected}`;
+    const mfaKey = selectedMfaKey(record.tabId, record.origin, selected);
     const rememberedMfa = (await chrome.storage.session.get(mfaKey))[mfaKey];
     let mfas = await suggestMetadata({action:'mfa.suggest_for_origin',origin:record.origin,
       credential_id:selected,include_other_matches:record.includeOther === true},true);
@@ -555,16 +566,14 @@ async function fillInline(record, id) {
   await checkInline(record);
   const result = record.mode === 'login'
     ? await runFillLoginOnTab(record.tabId,sendNative,id,binding)
-    : await runFillOtpFromVaultOnTab(record.tabId,sendNative,record.accountId,id,binding);
+    : await runFillOtpFromVaultOnTab(record.tabId, sendNative, record.accountId, id,
+      {binding, rememberSelection: rememberSelectedMfa});
   if (!result?.ok) throw inlineSafeError(result);
   record.completed = true;
-  try {
-    if (record.mode === 'login') await rememberSelectedAccount(record.tabId,record.origin,id);
-    else {
-      await rememberSelectedAccount(record.tabId,record.origin,record.accountId || '');
-      await chrome.storage.session.set({[`selected_mfa:${record.tabId}:${record.origin}:${record.accountId || ''}`]:id});
-    }
-  } catch (_) { /* 本次已经填充成功，记忆失败不能重放秘密。 */ }
+  if (record.mode === 'login') {
+    try { await rememberSelectedAccount(record.tabId, record.origin, id); }
+    catch (_) { /* 本次已经填充成功，记忆失败不能重放秘密。 */ }
+  }
   return {ok:true,filled:true,partial:result.partial === true,
     message:result.partial ? '仅填入了当前步骤可用的字段。进入下一步后，可继续使用同一账号。' :
       record.mode === 'otp' ? 'MFA 验证码已填充，请在网页确认后继续。' : '账号与密码已填充，请在网页确认后继续。'};
@@ -1105,13 +1114,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       connectNativeIfNeeded();
       if (msg.type === "suggest_mfas" || msg.type === "select_mfa") {
         const origin = await originFromSender(sender, msg);
-        if (!origin) { sendResponse({ok:false,message:"无法确定页面来源"}); return; }
+        const selecting = msg.type === "select_mfa";
+        if (!origin || (selecting && (!Number.isInteger(msg.tab_id) || msg.origin !== origin))) {
+          sendResponse({ok:false,message:selecting ? "页面已改变，请重新打开插件面板" : "无法确定页面来源"}); return;
+        }
         const credentialId = typeof msg.credential_id === "string" ? msg.credential_id : "";
-        const key = `selected_mfa:${msg.tab_id}:${origin}:${credentialId}`;
+        const key = selectedMfaKey(msg.tab_id, origin, credentialId);
         const stored = await chrome.storage.session.get(key);
         const remembered = stored[key];
         const request = {action:"mfa.suggest_for_origin",origin,credential_id:credentialId,
-          include_other_matches: msg.type === "select_mfa" || msg.include_other_matches === true};
+          include_other_matches: selecting || msg.include_other_matches === true};
         let resp = await suggestMetadata(request, true);
         // 用户曾手动选过次级/独立匹配时，重新检查全部规则后再恢复选择。
         if (resp?.ok && remembered && !request.include_other_matches &&
@@ -1120,9 +1132,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         if (resp?.ok) {
           const candidates = resp.payload?.candidates ?? [];
-          if (msg.type === "select_mfa") {
+          if (selecting) {
             if (!candidates.some((row) => row.id === msg.totp_id)) { sendResponse({ok:false,message:"MFA 已不适用于当前网站"}); return; }
-            await chrome.storage.session.set({[key]:msg.totp_id});
+            if (await originFromSender(sender, msg) !== origin) {
+              sendResponse({ok:false,message:"页面已改变，请重新打开插件面板"}); return;
+            }
+            await rememberSelectedMfa(msg.tab_id, origin, credentialId, msg.totp_id);
           } else {
             const valid = candidates.some((row) => row.id === remembered);
             resp.payload = {...resp.payload,selected_totp_id:valid ? remembered : null};
@@ -1231,15 +1246,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "缺少 tab_id" });
           return;
         }
-        const result = await runFillOtpFromVaultOnTab(tabId, sendNative, msg.credential_id, msg.totp_id);
-        if (result.ok) {
-          try {
-            await rememberSelectedAccount(tabId, result.origin, result.credential_id || "");
-            await chrome.storage.session.set({[`selected_mfa:${tabId}:${result.origin}:${result.credential_id || ""}`]:result.totp_id});
-          } catch (_) {
-            result.selection_remembered = false;
-          }
-        }
+        const result = await runFillOtpFromVaultOnTab(tabId, sendNative, msg.credential_id, msg.totp_id,
+          {rememberSelection: rememberSelectedMfa});
         sendResponse(result);
         return;
       }

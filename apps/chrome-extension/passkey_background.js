@@ -12,13 +12,21 @@ function rpIdMatchesHost(rpId, host) {
   return host === rpId || (host.endsWith(`.${rpId}`) && host.length > rpId.length + 1);
 }
 
-async function sessionLinkedLoginId(tabId, origin) {
-  if (!tabId || !origin?.startsWith("https://")) return undefined;
+async function sessionPasskeySelection(tabId, origin) {
+  if (!tabId || !origin?.startsWith("https://")) return {};
   const key = `selected_account:${tabId}:${origin}`;
   const stored = await chrome.storage.session.get(key);
   const id = stored[key];
   // 显式保存的空串表示「独立账号」，不向 App 建议关联。
-  return typeof id === "string" && id ? id : undefined;
+  if (typeof id !== "string" || !id) return {};
+  const mfaKey = `selected_mfa:${tabId}:${origin}:${id}`;
+  const selection = await chrome.storage.session.get([key, mfaKey]);
+  if (selection[key] !== id) return {};
+  const mfa = selection[mfaKey];
+  return {
+    suggested_linked_login_id: id,
+    ...(typeof mfa === "string" && mfa ? {suggested_mfa_id: mfa} : {}),
+  };
 }
 
 function siteEnabledInMap(sites, origin) {
@@ -139,8 +147,7 @@ export async function handlePasskey(message, sender, sendNative, gateGeneration 
       sent = true;
       let beginPayload = {action:"passkey.begin",passkey_request_id:message.request_id,origin,kind:message.kind,options};
       if (!started && message.kind === "create") {
-        const linked = await sessionLinkedLoginId(request.tabId, origin);
-        if (linked) beginPayload = {...beginPayload, suggested_linked_login_id: linked};
+        beginPayload = {...beginPayload, ...await sessionPasskeySelection(request.tabId, origin)};
       }
       const response = await sendNative(started ? {action:"passkey.poll",passkey_request_id:message.request_id,origin} : beginPayload);
       await checkDocument(request);

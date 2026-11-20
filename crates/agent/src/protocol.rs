@@ -81,6 +81,8 @@ pub enum AgentRequest {
         options: Value,
         #[serde(default)]
         suggested_linked_login_id: String,
+        #[serde(default)]
+        suggested_mfa_id: String,
     },
     PasskeyPoll { request_id: String, origin: String },
     PasskeyCancel { request_id: String },

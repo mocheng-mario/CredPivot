@@ -447,7 +447,9 @@ $("otp").addEventListener("change", async () => {
   selectedTotpId = $("otp").value; setBusy(true);
   try {
     const tab = await getTargetTab();
-    const response = await chrome.runtime.sendMessage({type:"select_mfa",tab_id:tab.id,credential_id:selectedId,totp_id:selectedTotpId});
+    const response = await chrome.runtime.sendMessage({
+      type: "select_mfa", tab_id: tab.id, origin: targetOrigin, credential_id: selectedId, totp_id: selectedTotpId,
+    });
     if (!response?.ok) { selectedTotpId = ""; renderMfas(); showError(response); }
     else setStatus("已选择 MFA，可直接填充验证码。");
   } catch (e) { selectedTotpId = ""; renderMfas(); showError({error:e.message}); }
