@@ -20,7 +20,6 @@ import 'settings_page.dart';
 import 'shortcuts_page.dart';
 import 'vault_tools.dart';
 import 'vault_transfer_tools.dart';
-import 'vault_bundle_tools.dart';
 import 'webdav_sync.dart';
 import 'sync_scopes.dart';
 import 'webdav_bootstrap.dart';
@@ -98,15 +97,12 @@ class _VaultHomePageState extends State<VaultHomePage> {
   final _newPassword = TextEditingController();
   final _confirmNewPassword = TextEditingController();
   final _syncHostName = TextEditingController();
-  final _recoveryKey = TextEditingController();
-  // 备份可能来自其他保险库，恢复密码不与当前主密码共用输入状态。
-  final _recoveryPassword = TextEditingController();
-  final _chromeExtensionId = TextEditingController();
   Map<String, dynamic> _status = {};
   int _memoryBytes = 0;
   bool _busy = false;
   bool _skippedSetup = false;
   bool _creatingVault = false;
+  bool _showingTransferSetup = false;
   Map<String, dynamic>? _createTemplate;
   bool _openingRemote = false;
   bool _initializing = true;
@@ -214,8 +210,6 @@ class _VaultHomePageState extends State<VaultHomePage> {
     _statusRequestGeneration++;
     clearSensitiveAuthGrace();
     _password.clear();
-    _recoveryKey.clear();
-    _recoveryPassword.clear();
     _newPassword.clear();
     _confirmNewPassword.clear();
     if (mounted) {
@@ -272,9 +266,6 @@ class _VaultHomePageState extends State<VaultHomePage> {
     _newPassword.dispose();
     _confirmNewPassword.dispose();
     _syncHostName.dispose();
-    _recoveryKey.dispose();
-    _recoveryPassword.dispose();
-    _chromeExtensionId.dispose();
     super.dispose();
   }
 
@@ -329,8 +320,6 @@ class _VaultHomePageState extends State<VaultHomePage> {
         _password.clear();
         _newPassword.clear();
         _confirmNewPassword.clear();
-        _recoveryKey.clear();
-        _recoveryPassword.clear();
         _showMasterPassword = false;
         _unlockMessage = '';
         _operationMessage = '';
@@ -342,6 +331,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
       _unlockMessage = '';
     }
     setState(() {
+      if (payload['vault_exists'] == true) _showingTransferSetup = false;
       if (payload['vault_exists'] != true) {
         _skippedSetup = false;
         _creatingVault = false;
@@ -370,9 +360,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
       }
       try { await AppPresentation.instance.load(); } catch (_) { /* 外观设置不能阻止保险库解锁。 */ }
       try {
-        _chromeExtensionId.text = await AgentBridge.getChromeExtensionId();
         final chrome = await AgentBridge.chromeHostStatus();
-        final id = _chromeExtensionId.text.trim();
+        final id = chrome['stored_extension_id']?.toString() ?? '';
         if (id.isNotEmpty &&
             (chrome['manifest_exists'] != true ||
                 chrome['installed_host_exists'] != true ||
@@ -747,40 +736,27 @@ class _VaultHomePageState extends State<VaultHomePage> {
     });
   }
 
-  Future<void> _recoverOvb({required bool useRecovery}) async {
+  Future<void> _recoverOvb() async {
     if (_busy || !mounted) return;
     final initial = !_vaultExists;
-    // 在打开系统面板前记录输入，避免后续锁定清空控件后将空口令提交给恢复操作。
-    var password = _recoveryPassword.text;
-    final recoveryKey = _recoveryKey.text.trim();
-    if (useRecovery && recoveryKey.isEmpty) {
-      _appendLog(tr('vault.recoverOvb.recoveryKeyRequired'));
-      return;
-    }
-    if (!initial && !useRecovery && password.isEmpty) {
-      _appendLog(tr('vault.recoverOvb.passwordRequired'));
-      return;
-    }
     final ovb = await AgentBridge.pickOpenFile();
     if (ovb == null || !mounted) return;
     final target = await AgentBridge.pickDirectory();
     if (target == null || !mounted) return;
-    if (initial && !useRecovery && password.isEmpty) {
-      final supplied = await askInitialBackupPassword(context);
-      if (supplied == null || !mounted) return;
-      password = supplied;
-    }
+    final credentials = await askOvbRecoveryCredential(context);
+    if (credentials == null || !mounted) return;
+    final (useRecovery, secret) = credentials;
     await _run(tr('vault.recoverOvb.text'), () async {
       await AgentBridge.vaultRecoverOvb(
         ovbPath: ovb,
         targetDir: target,
-        password: useRecovery ? null : password,
-        recoveryKey: useRecovery ? recoveryKey : null,
+        password: useRecovery ? null : secret,
+        recoveryKey: useRecovery ? secret : null,
       );
       await AgentBridge.lockVault();
       await AgentBridge.vaultOpenDir(target);
       _onVaultLockedExternally();
-      if (initial && !useRecovery && !await AgentBridge.unlockWithPassword(password)) {
+      if (initial && !useRecovery && !await AgentBridge.unlockWithPassword(secret)) {
         throw AgentException('bad_unlock', tr('sync.bootstrap.openFailed'));
       }
       await _refreshStatus();
@@ -815,19 +791,33 @@ class _VaultHomePageState extends State<VaultHomePage> {
     Expanded(child: _vaultOverview()),
   ]) : _skippedSetup ? UnconfiguredVaultPage(onSetup: () => setState(() => _skippedSetup = false)) : Column(children: [
     if (_operationMessage.isNotEmpty) Padding(padding: const EdgeInsets.all(16), child: AppNotice(_operationMessage)),
-    Wrap(spacing: 10, children: [
+    if (_showingTransferSetup) ...[
+      Align(alignment: Alignment.centerLeft, child: TextButton.icon(
+        onPressed: _busy ? null : () => setState(() => _showingTransferSetup = false),
+        icon: const Icon(Icons.arrow_back), label: const LText('setup.back'))),
+      Expanded(child: _transferPage()),
+    ] else ...[
       TextButton(onPressed: _busy ? null : _openVaultDir, child: const LText('vaultTools.maintenance.switch')),
-      if (Platform.isMacOS) TextButton(onPressed: _busy ? null : () => _run(tr('bundle.import'), () async {
-        await showVaultBundleTool(context, importing: true); await _refreshStatus();
-      }), child: const LText('bundle.import')),
-      TextButton(onPressed: _busy || _pendingRecoveryKey.isNotEmpty ? null : () => _run(tr('vaultTools.maintenance.importJson'), () async {
-        await showVaultTransferTool(context, VaultTransferTool.importJson, onRecoveryKey: _retainRecoveryKey);
-      }), child: const LText('vaultTools.maintenance.importJson')),
-    ]),
-    Expanded(child: VaultSetupChoices(busy: _busy, onCreate: () => setState(() => _creatingVault = true),
-      onWebDav: _openRemote, onRestore: () => _recoverOvb(useRecovery: false),
-      onSkip: () => setState(() => _skippedSetup = true))),
+      Expanded(child: VaultSetupChoices(busy: _busy, onCreate: () => setState(() => _creatingVault = true),
+        onWebDav: _openRemote, restoreTitle: 'vaultTransfer.setupTitle', restoreHelp: 'vaultTransfer.setupHelp',
+        onRestore: () => setState(() => _showingTransferSetup = true),
+        onSkip: () => setState(() => _skippedSetup = true))),
+    ],
   ]));
+
+  Widget _transferPage() => VaultTransferPage(
+    unlocked: _unlocked,
+    busy: _busy,
+    pendingRecoveryKey: _pendingRecoveryKey.isNotEmpty,
+    onRecoveryKey: _retainRecoveryKey,
+    onChanged: _refreshStatus,
+    onVaultSwitched: () {
+      _onVaultLockedExternally();
+      _refreshStatus();
+    },
+    onExportOvb: _exportOvb,
+    onRecoverOvb: _recoverOvb,
+  );
 
   Future<void> _openVaultDir() async {
     if (_busy || !mounted) return;
@@ -972,7 +962,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
                               index: _pageIndex,
                               children: List.generate(
                                   appPageTitles.length,
-                                  (index) => _visitedPages.contains(index)
+                                  (index) => _visitedPages.contains(index) &&
+                                      (index != passwordGeneratorPageIndex || index == _pageIndex)
                                       ? TickerMode(
                                           enabled: index == _pageIndex,
                                           child: ExcludeFocus(
@@ -1090,18 +1081,13 @@ class _VaultHomePageState extends State<VaultHomePage> {
             key: ValueKey(AgentBridge.activePartitionId),
             unlocked: _unlocked, onUnlock: () => _selectPage(0));
       case 2:
-        return ChromeSetupTab(
-            extensionIdController: _chromeExtensionId, busy: _busy,
-            active: _pageIndex == 2, onOpenSettings: () => _selectPage(5));
+        return BrowserConnectionPage(active: _pageIndex == 2, busy: _busy);
       case 3:
-        return SecurityCenterTab(
-          unlocked: _unlocked,
-          onUnlock: () => _selectPage(0),
-          onVaultSwitched: () {
-            _onVaultLockedExternally();
-            _refreshStatus();
-          },
-        );
+        return const SecurityCenterTab();
+      case passwordGeneratorPageIndex:
+        return const PasswordGeneratorPage();
+      case vaultTransferPageIndex:
+        return _transferPage();
       case 4:
         return DiagnosticsTab(
             active: _pageIndex == 4,
@@ -1125,7 +1111,6 @@ class _VaultHomePageState extends State<VaultHomePage> {
             onSaved: () async {
               await AppPresentation.instance.load();
               await WebDavSync.instance.refresh();
-              _chromeExtensionId.text = await AgentBridge.getChromeExtensionId();
               await _refreshStatus();
             });
       default:
@@ -1278,35 +1263,38 @@ class _VaultHomePageState extends State<VaultHomePage> {
             title: tr('vaultTools.maintenance.title'),
             subtitle: tr('vaultTools.maintenance.help'),
             icon: Icons.folder_open_outlined,
-            child: Wrap(spacing: 10, runSpacing: 10, children: [
-              OutlinedButton(onPressed: _busy ? null : _openVaultDir,
-                child: const LText('vaultTools.maintenance.switch')),
-              if (_unlocked) OutlinedButton.icon(onPressed: () => generatePasswordDialog(context, selectPassword: false),
-                icon: const Icon(Icons.auto_awesome), label: const LText('vaultTools.build.text.item60')),
-              if (Platform.isMacOS) ...[
-                if (_unlocked) OutlinedButton(onPressed: _busy ? null : () => _run(tr('bundle.export'), () async {
-                  await showVaultBundleTool(context, importing: false);
-                }), child: const LText('bundle.export')),
-                OutlinedButton(onPressed: _busy ? null : () => _run(tr('bundle.import'), () async {
-                  await showVaultBundleTool(context, importing: true); await _refreshStatus();
-                }), child: const LText('bundle.import')),
-              ],
-              for (final tool in VaultTransferTool.values)
-                if (_unlocked || tool == VaultTransferTool.importJson)
-                  OutlinedButton(onPressed: _busy || (_pendingRecoveryKey.isNotEmpty &&
-                      (tool == VaultTransferTool.importJson || tool == VaultTransferTool.resetRecovery)) ? null : () => _run(tr(tool.label), () async {
-                    await showVaultTransferTool(context, tool, onRecoveryKey: _retainRecoveryKey);
-                    await _refreshStatus();
-                  }), child: LText(tool.label)),
-            ]),
+            child: Align(alignment: Alignment.centerLeft,
+              child: OutlinedButton(onPressed: _busy ? null : _openVaultDir,
+                child: const LText('vaultTools.maintenance.switch'))),
           ),
           const SizedBox(height: 16),
           if (_unlocked) ...[
             AppPanel(
-              title: tr('vault.vaultOverview.title'),
-              subtitle: tr('vault.vaultOverview.description'),
-              icon: Icons.password_rounded,
-              child: Column(children: [
+              title: tr('vaultTransfer.recoveryKey'),
+              subtitle: tr('vaultTransfer.recoveryKeyHelp'),
+              icon: Icons.vpn_key_outlined,
+              child: Wrap(spacing: 10, runSpacing: 10, children: [
+                for (final tool in [VaultTransferTool.verifyRecovery, VaultTransferTool.resetRecovery])
+                  OutlinedButton(
+                    onPressed: _busy || (_pendingRecoveryKey.isNotEmpty && tool == VaultTransferTool.resetRecovery)
+                      ? null : () => _run(tr(tool.label), () async {
+                        await showVaultTransferTool(context, tool, onRecoveryKey: _retainRecoveryKey);
+                        await _refreshStatus();
+                      }),
+                    child: LText(tool.label),
+                  ),
+              ]),
+            ),
+            const SizedBox(height: 16),
+            Card(child: ExpansionTile(
+              initiallyExpanded: false,
+              shape: const Border(),
+              collapsedShape: const Border(),
+              leading: Icon(Icons.password_rounded, color: AppColors.primary),
+              title: const LText('vault.vaultOverview.title'),
+              subtitle: const LText('vault.vaultOverview.description'),
+              childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+              children: [
                 AppFieldRow(label: tr('vault.vaultOverview.text.item19'), child: TextField(
                     controller: _password,
                     enabled: !_busy,
@@ -1334,53 +1322,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
                           onPressed: _busy ? null : _changePassword,
                           child: const LText('vault.vaultOverview.text.item21')),
                     ])),
-              ]),
-            ),
-            const SizedBox(height: 16),
-            AppPanel(
-              title: tr('vault.vaultOverview.text.item22'),
-              subtitle: tr('vault.backup.help'),
-              icon: Icons.file_download_outlined,
-              child: Align(alignment: Alignment.centerLeft, child: OutlinedButton.icon(
-                onPressed: _busy ? null : _exportOvb, icon: const Icon(Icons.file_download_outlined),
-                label: const LText('vault.vaultOverview.text.item22'))),
-            ),
+              ],
+            )),
             const SizedBox(height: 16),
           ],
-          Card(
-              child: ExpansionTile(
-            shape: const Border(),
-            collapsedShape: const Border(),
-            leading:
-                Icon(Icons.restore_rounded, color: AppColors.primary),
-            title: const LText('vault.vaultOverview.text.item23'),
-            subtitle: const LText('vault.vaultOverview.text.item24'),
-            childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-            children: [
-              if (_unlocked) AppNotice(tr('vault.vaultOverview.text.item25')),
-              AppFieldRow(label: tr('vault.vaultOverview.text.item26'), child: TextField(
-                  controller: _recoveryPassword,
-                  obscureText: true,
-                  decoration: InputDecoration())),
-              const SizedBox(height: 12),
-              AppFieldRow(label: tr('vault.fields.recoveryKey'), child: TextField(
-                  controller: _recoveryKey,
-                  obscureText: true,
-                  decoration: InputDecoration())),
-              const SizedBox(height: 14),
-              Align(
-                  alignment: Alignment.centerLeft,
-                  child: Wrap(spacing: 10, runSpacing: 10, children: [
-                    OutlinedButton(
-                        onPressed: () => _recoverOvb(useRecovery: false),
-                        child: const LText('vault.vaultOverview.text.item27')),
-                    OutlinedButton(
-                        onPressed: () => _recoverOvb(useRecovery: true),
-                        child: const LText('vault.vaultOverview.text.item28')),
-                  ])),
-            ],
-          )),
-          const SizedBox(height: 16),
           Card(
               child: ExpansionTile(
             shape: const Border(),

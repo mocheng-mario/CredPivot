@@ -41,7 +41,9 @@ pub struct AppSettings {
     pub log_backup_count: usize,
     pub terminal_app_path: Option<String>,
     pub launch_at_login: Option<bool>,
-    pub chrome_extension_id: Option<String>,
+    // TODO: 移除 settings.json 中 Chrome 插件 ID 的迁移兼容时删除此字段。
+    #[serde(rename = "chrome_extension_id", skip_serializing_if = "Option::is_none")]
+    pub legacy_chrome_extension_id: Option<String>,
     pub vault_directory: Option<String>,
     pub webdav: Option<crate::sync::WebDavSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,7 +86,7 @@ impl Default for AppSettings {
             // 缺失表示还没选择。默认 false 会在启动时被当成关闭，并注销系统登录项。
             launch_at_login: None,
             // 缺失不是用户清空。空字符串才会移除已安装的浏览器连接。
-            chrome_extension_id: None,
+            legacy_chrome_extension_id: None,
             vault_directory: None,
             webdav: None,
             google_drive: None,
@@ -152,7 +154,7 @@ impl AppSettings {
             && self.terminal_app_path.as_ref().map_or(true, |p| {
                 p.is_empty() || (p.starts_with('/') && p.ends_with(".app") && p.len() <= 4096)
             })
-            && self.chrome_extension_id.as_ref().map_or(true, |id| {
+            && self.legacy_chrome_extension_id.as_ref().map_or(true, |id| {
                 id.is_empty() || (id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c)))
             })
             && self

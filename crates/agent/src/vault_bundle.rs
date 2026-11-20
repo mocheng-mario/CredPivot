@@ -321,7 +321,7 @@ fn restore_preferences(settings: BackupSettings) -> Result<()> {
     app.device_name = current.device_name;
     app.vault_directory = current.vault_directory;
     app.terminal_app_path = current.terminal_app_path;
-    app.chrome_extension_id = current.chrome_extension_id;
+    app.legacy_chrome_extension_id = current.legacy_chrome_extension_id;
     app.webdav = current.webdav;
     app.google_drive = current.google_drive;
     app.sync_host_names = current.sync_host_names;

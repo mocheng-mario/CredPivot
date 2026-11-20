@@ -1,10 +1,60 @@
 import 'package:flutter/material.dart';
 import 'agent_bridge.dart';
 import 'app_ui.dart';
+import 'google_password_import.dart';
+import 'touch_id_gate.dart';
+import 'vault_bundle_tools.dart';
+import 'vault_tools.dart';
 
 enum VaultTransferTool {
   exportJson, importJson, verifyRecovery, resetRecovery;
   String get label => 'vaultTools.maintenance.$name';
+}
+
+Future<(bool, String)?> askOvbRecoveryCredential(BuildContext context) async {
+  final input = TextEditingController();
+  final form = GlobalKey<FormState>();
+  ModalRoute<(bool, String)>? route;
+  var useRecovery = false;
+  try {
+    return await showDialog<(bool, String)>(context: context, builder: (dialogContext) {
+      route = ModalRoute.of<(bool, String)>(dialogContext);
+      return StatefulBuilder(builder: (context, update) {
+        void submit() {
+          if (form.currentState?.validate() != true) return;
+          Navigator.pop(context, (useRecovery, useRecovery ? input.text.trim() : input.text));
+        }
+
+        return AlertDialog(
+          title: const LText('vaultTransfer.restoreOvb'),
+          content: SizedBox(width: appEditDialogWidth(context), child: Form(key: form,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const AppNotice('vaultTransfer.restoreOvbHelp'),
+              CheckboxListTile(contentPadding: EdgeInsets.zero, value: useRecovery,
+                title: const LText('bundle.useRecovery'), onChanged: (value) => update(() {
+                  useRecovery = value == true;
+                  input.clear();
+                  form.currentState?.reset();
+                })),
+              TextFormField(controller: input, obscureText: true, autofocus: true,
+                autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
+                decoration: InputDecoration(labelText: tr(useRecovery ? 'vault.fields.recoveryKey' : 'bundle.sourcePassword')),
+                validator: (value) => (useRecovery ? value?.trim() : value)?.isNotEmpty == true ? null : tr(useRecovery
+                  ? 'vault.recoverOvb.recoveryKeyRequired' : 'vault.recoverOvb.passwordRequired'),
+                onFieldSubmitted: (_) => submit()),
+            ]),
+          )),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.cancel')),
+            FilledButton(onPressed: submit, child: const LText('common.restore')),
+          ],
+        );
+      });
+    });
+  } finally {
+    await route?.completed;
+    input.dispose();
+  }
 }
 
 Future<void> showVaultTransferTool(BuildContext context, VaultTransferTool tool, {required ValueChanged<String> onRecoveryKey}) async {
@@ -109,4 +159,277 @@ Future<void> showVaultTransferTool(BuildContext context, VaultTransferTool tool,
     });
     await route?.completed;
   } finally { password.dispose(); repeat.dispose(); recovery.dispose(); }
+}
+
+class VaultTransferPage extends StatefulWidget {
+  const VaultTransferPage({super.key, required this.unlocked, required this.busy,
+    required this.pendingRecoveryKey, required this.onRecoveryKey,
+    required this.onChanged, required this.onVaultSwitched,
+    required this.onExportOvb, required this.onRecoverOvb});
+
+  final bool unlocked, busy, pendingRecoveryKey;
+  final ValueChanged<String> onRecoveryKey;
+  final Future<void> Function() onChanged, onExportOvb, onRecoverOvb;
+  final VoidCallback onVaultSwitched;
+
+  @override
+  State<VaultTransferPage> createState() => _VaultTransferPageState();
+}
+
+class _VaultTransferPageState extends State<VaultTransferPage> {
+  int _loadGeneration = 0;
+  Map<String, dynamic> _backupStatus = {};
+  List<Map<String, dynamic>> _restorePoints = [];
+  String _log = '';
+  bool _working = false;
+  bool get _busy => widget.busy || _working;
+
+  void _onVaultChanged() { if (mounted && widget.unlocked) _loadAll(); }
+
+  @override
+  void initState() {
+    super.initState();
+    AgentBridge.vaultChanges.addListener(_onVaultChanged);
+    if (widget.unlocked) {
+      _loadAll();
+    }
+  }
+
+  @override
+  void dispose() {
+    AgentBridge.vaultChanges.removeListener(_onVaultChanged);
+    super.dispose();
+  }
+
+  Future<void> _loadAll() async {
+    if (!widget.unlocked) return;
+    final generation = ++_loadGeneration;
+    try {
+      final backupStatus = await AgentBridge.backupStatus();
+      final restorePoints = await AgentBridge.listRestorePoints();
+      // 页面保留在导航栈中，旧请求不能把锁定前的数据重新写回。
+      if (!mounted || !widget.unlocked || generation != _loadGeneration) return;
+      setState(() {
+        _backupStatus = backupStatus;
+        _restorePoints = restorePoints;
+      });
+    } on AgentException catch (e) {
+      if (mounted && widget.unlocked && generation == _loadGeneration) {
+        setState(() => _log = AgentBridge.diagnosticMessage(e));
+      }
+    }
+  }
+
+  Future<void> _run(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() { _working = true; _log = ''; });
+    try {
+      await action();
+    } catch (error) {
+      if (mounted) setState(() => _log = error is AgentException
+          ? AgentBridge.diagnosticMessage(error) : tr('common.operationFailed'));
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _bundle({required bool importing}) async {
+    await showVaultBundleTool(context, importing: importing);
+    if (!mounted) return;
+    if (importing) await widget.onChanged();
+    if (mounted) await _loadAll();
+  }
+
+  Future<void> _transferJson(VaultTransferTool tool) async {
+    await showVaultTransferTool(context, tool, onRecoveryKey: widget.onRecoveryKey);
+    if (mounted) await widget.onChanged();
+  }
+
+  Future<void> _recoverPoint(Map<String, dynamic> point) async {
+    String? password;
+    if (point['requires_password'] == true) {
+      final controller = TextEditingController();
+      final form = GlobalKey<FormState>();
+      ModalRoute<String>? route;
+      try {
+        password = await showDialog<String>(
+          context: context,
+          builder: (ctx) {
+            route = ModalRoute.of<String>(ctx);
+            return AlertDialog(
+              title: const LText('credentials.recoverPoint.text'),
+              content: Form(key: form, child: SizedBox(width: appEditDialogWidth(ctx), child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: appFormFields([
+                  const LText('credentials.recoverPoint.text.item2'),
+                  AppFieldRow(label: tr('credentials.recoverPoint.text.item3'), child: TextFormField(controller: controller, obscureText: true, autofocus: true,
+                    autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
+                    validator: (value) => (value ?? '').isEmpty ? tr('vault.recoverOvb.passwordRequired') : null,
+                    decoration: InputDecoration())),
+                ]),
+              ))),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel')),
+                FilledButton(onPressed: () {
+                  if (form.currentState?.validate() == true) Navigator.pop(ctx, controller.text);
+                }, child: const LText('common.continue')),
+              ],
+            );
+          },
+        );
+      } finally { await route?.completed; controller.dispose(); }
+      if (password == null || !mounted) return;
+    }
+    final target = await AgentBridge.pickDirectory();
+    if (target == null || !mounted) return;
+    if (!await requireTouchId(context, reason: tr('credentials.recoverPoint.reason')) || !mounted) return;
+    final ts = point['created_at_ms'] as int? ?? 0;
+    try {
+      await AgentBridge.recoverRestorePoint(ts, target, password: password);
+      await AgentBridge.lockVault();
+      await AgentBridge.vaultOpenDir(target);
+      widget.onVaultSwitched();
+      if (mounted) setState(() => _log = tr('credentials.recoverPoint.text.item4', args: {'target': target}));
+    } on AgentException catch (e) {
+      if (mounted) setState(() => _log = AgentBridge.diagnosticMessage(e));
+    }
+  }
+
+  Future<void> _migrateVault() async {
+    if (!mounted || !widget.unlocked) return;
+    final target = await AgentBridge.pickDirectory();
+    if (target == null || !mounted || !widget.unlocked) return;
+    // 系统目录选择可能耗时很久，应在选定目标后才取得短期敏感授权。
+    if (!await requireTouchId(context, reason: tr('credentials.migrateVault.reason')) || !mounted) return;
+    try {
+      await AgentBridge.migrateVault(target);
+      if (!mounted) return;
+      setState(() => _log = tr('credentials.migrateVault.text', args: {'target': target}));
+      await _loadAll();
+    } on AgentException catch (e) {
+      if (mounted) setState(() => _log = AgentBridge.diagnosticMessage(e));
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant VaultTransferPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.unlocked && oldWidget.unlocked) {
+      _loadGeneration++;
+      _backupStatus = {};
+      _restorePoints = [];
+      _log = '';
+    } else if (widget.unlocked && !oldWidget.unlocked) {
+      _loadAll();
+    }
+  }
+
+  Widget _action(String label, IconData icon, Future<void> Function() run, {bool disabled = false}) =>
+      OutlinedButton.icon(onPressed: _busy || disabled ? null : () => _run(run),
+        icon: Icon(icon), label: LText(label));
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
+    children: [
+      if (_log.isNotEmpty) AppNotice(_log),
+      AppPanel(
+        title: tr('vaultTransfer.backups'),
+        subtitle: tr('vaultTransfer.backupsHelp'),
+        icon: Icons.inventory_2_outlined,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Wrap(spacing: 10, runSpacing: 10, children: [
+            if (widget.unlocked) ...[
+              _action('bundle.export', Icons.file_download_outlined, () => _bundle(importing: false)),
+              _action('vault.vaultOverview.text.item22', Icons.file_download_outlined, () async {
+                await widget.onExportOvb();
+                if (mounted) await _loadAll();
+              }),
+            ],
+            _action('vaultTransfer.restoreBundle', Icons.restore_outlined, () => _bundle(importing: true)),
+            _action('vaultTransfer.restoreOvb', Icons.restore_outlined, widget.onRecoverOvb),
+          ]),
+          if (widget.unlocked) ...[
+            const Divider(height: 28),
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: const LText('credentials.build.text.item34'),
+              subtitle: const LText('credentials.build.description.item6'),
+              children: [
+                if (_restorePoints.isEmpty) AppNotice(tr('credentials.build.text.item44')),
+                for (final point in _restorePoints)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.restore_rounded),
+                    title: Text(displayDateTime(point['created_at_ms'])),
+                    trailing: OutlinedButton(
+                      onPressed: _busy ? null : () => _run(() => _recoverPoint(point)),
+                      child: const LText('common.restore'),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ]),
+      ),
+      const SizedBox(height: 12),
+      AppPanel(
+        title: tr('credentials.build.title.item16'),
+        subtitle: tr('vaultTransfer.migrationHelp'),
+        icon: Icons.drive_file_move_outlined,
+        child: Wrap(spacing: 10, runSpacing: 10, children: [
+          if (widget.unlocked) ...[
+            _action('credentials.build.text.item45', Icons.file_upload_outlined, () async {
+              await importBitwardenWithPreview(context);
+            }),
+            _action('import.google.action', Icons.file_upload_outlined, () async {
+              await importGooglePasswords(context);
+            }),
+            _action('credentials.build.text.item46', Icons.folder_outlined, _migrateVault),
+            _action('vaultTools.maintenance.exportJson', Icons.file_download_outlined,
+              () => _transferJson(VaultTransferTool.exportJson)),
+          ],
+          _action('vaultTools.maintenance.importJson', Icons.file_upload_outlined,
+            () => _transferJson(VaultTransferTool.importJson), disabled: widget.pendingRecoveryKey),
+        ]),
+      ),
+      if (widget.unlocked) ...[
+        const SizedBox(height: 12),
+        AppPanel(
+          title: tr('credentials.build.title.item15'),
+          subtitle: tr('credentials.build.description.item4'),
+          icon: Icons.cloud_done_outlined,
+          trailing: IconButton(onPressed: _busy ? null : () => _run(_loadAll),
+            tooltip: tr('credentials.build.text.item33'), icon: const Icon(Icons.refresh_rounded)),
+          child: Column(children: [
+            _backupRow(tr('credentials.build.text.item34'), 'local_restore_verified_ms'),
+            _backupRow(tr('credentials.build.text.item35'), 'ovb_export_verified_ms'),
+            _backupRow(tr('credentials.build.text.item36'), 'ovb_decrypt_verified_ms'),
+            _backupRow(tr('credentials.build.text.item37'), 'recovery_key_verified_ms'),
+          ]),
+        ),
+      ],
+    ],
+  );
+
+  Widget _backupRow(String title, String key) {
+    final value = _backupStatus[key];
+    final verified = value is num && value > 0;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 9),
+      child: Row(children: [
+        Icon(
+            verified
+                ? Icons.check_circle_outline_rounded
+                : Icons.radio_button_unchecked_rounded,
+            size: 18,
+            color: verified ? AppColors.green : AppColors.muted),
+        const SizedBox(width: 10),
+        Expanded(child: Text(title)),
+        const SizedBox(width: 12),
+        Text(displayDateTime(value),
+            style: Theme.of(context).textTheme.bodySmall),
+      ]),
+    );
+  }
 }

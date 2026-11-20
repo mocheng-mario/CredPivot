@@ -111,18 +111,77 @@ pub fn read_settings_document(kind: &str) -> io::Result<Option<SettingsDocument>
             Ok(Some(SettingsDocument { version: 1, updated_at_ms: settings.updated_at_ms,
                 device_name: settings.device_name.clone(), settings: app_values(&settings) }))
         }
-        "browser" => match fs::read(browser_settings_path()) {
-            Ok(bytes) => {
-                if bytes.len() > 4 * 1024 * 1024 { return Err(invalid()); }
-                let document: SettingsDocument = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-                document.validate(kind)?;
-                Ok(Some(document))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        },
+        "browser" => read_browser_file().map(|(document, _)| document),
         _ => Err(invalid()),
     }
+}
+
+fn valid_extension_id(id: &str) -> bool {
+    id.is_empty() || (id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c)))
+}
+
+fn read_browser_file() -> io::Result<(Option<SettingsDocument>, Option<String>)> {
+    let bytes = match fs::read(browser_settings_path()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(error) => return Err(error),
+    };
+    if bytes.len() > 4 * 1024 * 1024 { return Err(invalid()); }
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let fields = value.as_object_mut().ok_or_else(invalid)?;
+    let extension_id = fields.remove("chrome_extension_id").map(|id| {
+        id.as_str().filter(|id| valid_extension_id(id)).map(str::to_owned).ok_or_else(invalid)
+    }).transpose()?;
+    if fields.is_empty() && extension_id.is_some() { return Ok((None, extension_id)); }
+    let document: SettingsDocument = serde_json::from_value(value).map_err(|_| invalid())?;
+    document.validate("browser")?;
+    Ok((Some(document), extension_id))
+}
+
+fn write_browser_file(document: Option<&SettingsDocument>, extension_id: Option<&str>) -> io::Result<()> {
+    // 插件 ID 绑定本机安装路径，始终保存在磁盘封装中，不能进入同步文档或跨设备备份。
+    let mut value = document.map_or_else(|| json!({}), |doc| json!(doc));
+    if let Some(id) = extension_id { value["chrome_extension_id"] = json!(id); }
+    let bytes = serde_json::to_vec_pretty(&value).map_err(io::Error::other)?;
+    if bytes.len() > 4 * 1024 * 1024 { return Err(invalid()); }
+    let path = browser_settings_path();
+    fs::create_dir_all(path.parent().unwrap())?;
+    let next = path.with_extension("json.next");
+    fs::write(&next, bytes)?;
+    fs::File::open(&next)?.sync_all()?;
+    fs::rename(next, path)
+}
+
+// TODO: 移除旧版兼容时删除 settings.json 和早期私有文件的 ID 读取。
+pub fn chrome_extension_id(update: Option<&str>) -> io::Result<(Option<String>, bool)> {
+    if update.is_some_and(|id| !valid_extension_id(id)) { return Err(invalid()); }
+    let _guard = SETTINGS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (document, stored) = read_browser_file()?;
+    let mut app = read_app_settings().ok();
+    let previous = stored.clone()
+        .or_else(|| app.as_ref().and_then(|settings| settings.legacy_chrome_extension_id.clone()))
+        .or_else(legacy_extension_id);
+    let next = update.map(str::to_owned).or_else(|| previous.clone());
+    if next != stored { write_browser_file(document.as_ref(), next.as_deref())?; }
+    if next.is_some() {
+        if let Some(settings) = app.as_mut() {
+            if settings.legacy_chrome_extension_id.take().is_some() {
+                // 先保住新文件中的值。旧文件清理失败时，以新文件为准并留待下一次重试。
+                let _ = crate::app_settings::persist_app_settings(settings);
+            }
+        }
+    }
+    let changed = next.as_deref().unwrap_or_default() != previous.as_deref().unwrap_or_default();
+    Ok((next, changed))
+}
+
+fn legacy_extension_id() -> Option<String> {
+    let path = app_settings_path().with_file_name("chrome_extension_id");
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || !(1..=16_384).contains(&metadata.len()) { return None; }
+    let text = fs::read_to_string(path).ok()?;
+    let id = text.trim();
+    (!id.is_empty() && valid_extension_id(id)).then(|| id.to_owned())
 }
 
 /// 单写者锁内再次比较本机版本，下载期间的本地编辑不能被旧快照覆盖。
@@ -130,17 +189,12 @@ pub fn apply_settings_document(kind: &str, mut document: SettingsDocument, from_
     if kind != "browser" { return Err(invalid()); }
     document.validate(kind)?;
     let _guard = SETTINGS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let current = read_settings_document(kind)?;
+    let (current, extension_id) = read_browser_file()?;
     if let Some(current) = current {
         if !document.newer_than(&current) { return Ok(current); }
     }
     if from_browser { document.device_name = device_name(); }
-    let path = browser_settings_path();
-    fs::create_dir_all(path.parent().unwrap())?;
-    let next = path.with_extension("json.next");
-    fs::write(&next, serde_json::to_vec_pretty(&document).map_err(io::Error::other)?)?;
-    fs::File::open(&next)?.sync_all()?;
-    fs::rename(next, path)?;
+    write_browser_file(Some(&document), extension_id.as_deref())?;
     Ok(document)
 }
 

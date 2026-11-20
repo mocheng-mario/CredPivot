@@ -418,6 +418,7 @@ async fn handle_request_inner(
         | AgentRequest::UnlockLocal { .. } | AgentRequest::VerifyMasterPassword { .. }
         | AgentRequest::SensitiveAuthGrant | AgentRequest::ExtensionGateGrant { .. }
         | AgentRequest::AppSettingsGet | AgentRequest::AppSettingsBackup | AgentRequest::AppSettingsSet { .. }
+        | AgentRequest::BrowserExtensionId { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. }
         | AgentRequest::SettingsTemplateGet | AgentRequest::SettingsTemplatePreview { .. }
         | AgentRequest::AppAutofillLogin { .. }
@@ -443,6 +444,7 @@ async fn handle_request_inner(
     if !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
+        | AgentRequest::BrowserExtensionId { .. }
         | AgentRequest::ExtensionConnect { .. } | AgentRequest::ExtensionGateCancel { .. }
         | AgentRequest::ExtensionGateGrant { .. } | AgentRequest::SensitiveAuthGrant
         | AgentRequest::LocalUnlockPolicySet { .. } | AgentRequest::LocalUnlockMaterial
@@ -911,6 +913,15 @@ async fn handle_request_inner(
                 Err(_) => AgentResponse::err("settings_write", "浏览器设置保存失败，请检查 App 中的配置源文件"),
             }
         }
+        AgentRequest::BrowserExtensionId { update } => {
+            match credpivot_core::settings_sync::chrome_extension_id(update.as_deref()) {
+                Ok((id, changed)) => {
+                    if changed { revoke_extension_gate(st); }
+                    AgentResponse::ok(json!({"chrome_extension_id": id}))
+                }
+                Err(_) => AgentResponse::err("settings_write", "浏览器插件 ID 无法保存或读取"),
+            }
+        }
         AgentRequest::SettingsSyncApply { kind, document } => {
             if kind != "browser" {
                 return AgentResponse::err("forbidden", "应用设置只能在初始化时从模板恢复");
@@ -954,6 +965,7 @@ async fn handle_request_inner(
             let mut v = st.vault.lock().await;
             let old = credpivot_core::effective_app_settings();
             settings.google_drive = old.google_drive.clone();
+            settings.legacy_chrome_extension_id = old.legacy_chrome_extension_id.clone();
             if let Err(e) = settings.validate() { return AgentResponse::err("bad_settings", e.to_string()); }
             if old.vault_directory != settings.vault_directory {
                 return AgentResponse::err("bad_settings", "请使用切换保险库入口修改目录，避免跳过锁定流程");
@@ -979,7 +991,7 @@ async fn handle_request_inner(
             let locked = v.idle_expired();
             if locked { v.lock(); }
             drop(v);
-            if security_changed || old.chrome_extension_id != settings.chrome_extension_id || locked {
+            if security_changed || locked {
                 revoke_extension_gate(st);
             }
             if locked { st.pending_ssh_sessions.clear(); }

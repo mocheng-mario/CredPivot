@@ -2351,14 +2351,6 @@ final class CredPivotPlatform: NSObject {
           shortcutController?.apply(next)
           // 显式保存时也重试应用系统偏好，避免上次注册失败后只能反复切换开关。
           if let notice = LoginItemRegistrar.applyPreference() { notices.append(notice) }
-          if (previousSettings?["chrome_extension_id"] as? String) != (next["chrome_extension_id"] as? String) {
-            let installation = ChromeHostInstaller.applyPreference()
-            if installation["ok"] as? Bool != true {
-              notices.append(NativePresentation.tr("native.handle.text"))
-            } else {
-              notices.append((next["chrome_extension_id"] as? String ?? "").isEmpty ? NativePresentation.tr("native.handle.text.item2") : NativePresentation.tr("native.handle.text.item3"))
-            }
-          }
           if let data = response.data(using: .utf8),
              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
              var payload = object["payload"] as? [String: Any] {
@@ -2396,8 +2388,6 @@ final class CredPivotPlatform: NSObject {
       LoginItemRegistrar.setEnabled(enabled, result: result)
     case "loginItemStatus":
       result(LoginItemRegistrar.status())
-    case "getChromeExtensionId":
-      result(ChromeHostInstaller.storedExtensionId() ?? "")
     case "chromeHostStatus":
       result(ChromeHostInstaller.status())
     case "installChromeHost":
@@ -3197,7 +3187,8 @@ enum ChromeHostInstaller {
   }
 
   static func status() -> [String: Any] {
-    let stored = storedExtensionId() ?? ""
+    let preference = LocalVaultUnlock.request(["type": "browser_extension_id"])
+    let stored = preference?["chrome_extension_id"] as? String ?? ""
     let manifestId = manifestExtensionId()
     let extensionDir = extensionDirectoryPath()
     let firefoxId = firefoxExtensionId() ?? ""
@@ -3227,6 +3218,7 @@ enum ChromeHostInstaller {
       "installed_host_sha256": installedHostDigest,
       "manifest_host_matches_installed": false,
       "stored_extension_id": stored,
+      "extension_id_read_error": preference == nil,
       "manifest_extension_id": manifestId ?? "",
       "host_id_matches_manifest": !stored.isEmpty && manifestId == stored,
       "extension_dir_path": extensionDir ?? "",
@@ -3401,12 +3393,6 @@ enum ChromeHostInstaller {
     try digest.write(to: out, atomically: true, encoding: .utf8)
   }
 
-  static func storedExtensionId() -> String? {
-    guard let raw = AppPreferences.settings()["chrome_extension_id"] as? String else { return nil }
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? nil : trimmed
-  }
-
   private static func normalizeExtensionId(_ input: String) -> String {
     var s = input.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.hasPrefix("chrome-extension://") {
@@ -3428,16 +3414,20 @@ enum ChromeHostInstaller {
   }
 
   static func install(extensionId: String?) -> [String: Any] {
-    let candidate = extensionId ?? storedExtensionId() ?? ""
-    let extId = normalizeExtensionId(candidate)
-    if extId.range(of: "^[a-p]{32}$", options: .regularExpression) == nil {
-      return [
-        "ok": false,
-        "message": NativePresentation.tr("native.install.text"),
-      ]
+    guard let input = extensionId?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+      return ["ok": false, "message": NativePresentation.tr("native.install.text")]
     }
-    guard AppPreferences.update(["chrome_extension_id": extId]) else { return ["ok": false, "message": NativePresentation.tr("native.install.text.item2")] }
+    let extId = normalizeExtensionId(input)
+    guard input.isEmpty || extId.range(of: "^[a-p]{32}$", options: .regularExpression) != nil else {
+      return ["ok": false, "message": NativePresentation.tr("native.install.text")]
+    }
+    guard LocalVaultUnlock.request(["type": "browser_extension_id", "update": extId]) != nil else {
+      return ["ok": false, "message": NativePresentation.tr("native.install.text.item2")]
+    }
+    return extId.isEmpty ? removeChromeManifest() : installChromeHost(extensionId: extId)
+  }
 
+  private static func installChromeHost(extensionId extId: String) -> [String: Any] {
     do {
       let host = try materializeHostBinary()
       try writeNativeManifest(at: manifestURL, payload: [
@@ -3496,35 +3486,31 @@ enum ChromeHostInstaller {
     try data.write(to: url, options: .atomic)
   }
 
-  /// 设置里还没有扩展 ID 时，只认升级前写在私有目录中的那一份。
-  private static func legacyExtensionId() -> String? {
-    let url = credPivotDir.appendingPathComponent("chrome_extension_id")
-    guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-          values.isRegularFile == true, values.isSymbolicLink != true,
-          let size = values.fileSize, size > 0, size <= 16384,
-          let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-    let id = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    return id.range(of: "^[a-p]{32}$", options: .regularExpression) == nil ? nil : id
+  private static func removeChromeManifest() -> [String: Any] {
+    do {
+      if FileManager.default.fileExists(atPath: manifestURL.path) {
+        try FileManager.default.removeItem(at: manifestURL)
+      }
+      return ["ok": true, "message": NativePresentation.tr("native.handle.text.item2")]
+    } catch {
+      return ["ok": false, "message": NativePresentation.tr("native.applyPreference.text.item6")]
+    }
   }
 
   static func applyPreference() -> [String: Any] {
     // 启动新版 App 时同步固定目录，避免只更新 Native Host、插件文件仍停留在旧版本。
     _ = extensionDirectoryPath()
-    let raw = AppPreferences.settings()["chrome_extension_id"]
-    if let id = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
-      return install(extensionId: id)
-    }
-    // 没有这项设置时不能删掉现有连接；只有用户明确保存成空字符串才移除清单。
-    if raw == nil || raw is NSNull {
-      if let legacy = legacyExtensionId() { return install(extensionId: legacy) }
+    guard let preference = LocalVaultUnlock.request(["type": "browser_extension_id"]) else {
       _ = installFirefoxHost()
-      return ["ok": true]
+      return ["ok": false]
     }
-    do {
-      if FileManager.default.fileExists(atPath: manifestURL.path) { try FileManager.default.removeItem(at: manifestURL) }
+    if let id = preference["chrome_extension_id"] as? String {
+      if !id.isEmpty { return installChromeHost(extensionId: id) }
       _ = installFirefoxHost()
-      return ["ok": true]
-    } catch { return ["ok": false, "message": NativePresentation.tr("native.applyPreference.text.item6")] }
+      return removeChromeManifest()
+    }
+    _ = installFirefoxHost()
+    return ["ok": true]
   }
 }
 

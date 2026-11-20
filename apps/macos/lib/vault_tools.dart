@@ -1327,9 +1327,17 @@ Future<String?> generatePasswordDialog(BuildContext context, {bool selectPasswor
       builder: (_) => _PasswordGeneratorDialog(selectPassword: selectPassword));
 }
 
+class PasswordGeneratorPage extends StatelessWidget {
+  const PasswordGeneratorPage({super.key});
+
+  @override
+  Widget build(BuildContext context) => const _PasswordGeneratorDialog(selectPassword: false, standalone: true);
+}
+
 class _PasswordGeneratorDialog extends StatefulWidget {
-  const _PasswordGeneratorDialog({required this.selectPassword});
+  const _PasswordGeneratorDialog({required this.selectPassword, this.standalone = false});
   final bool selectPassword;
+  final bool standalone;
   @override
   State<_PasswordGeneratorDialog> createState() => _PasswordGeneratorDialogState();
 }
@@ -1374,11 +1382,18 @@ class _PasswordGeneratorDialogState extends State<_PasswordGeneratorDialog> {
       items: [for (var n = 0; n <= 9; n++) DropdownMenuItem(value: n, child: Text('$n'))],
       onChanged: !enabled ? null : (v) => setState(() { change(v!); generate(); })));
 
+  Future<void> _copyPassword() async {
+    final value = password;
+    try {
+      final session = await AgentBridge.clipboardSession();
+      if (!mounted) return;
+      await AgentBridge.copyConcealed(value, session: session);
+    } catch (e) { vaultMessage(context, e); }
+  }
+
   @override
-  Widget build(BuildContext context) => AppEditDialog(
-    title: const LText('vaultTools.build.text.item60'),
-    content: SizedBox(width: appEditDialogWidth(context), child: SingleChildScrollView(
-      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+  Widget build(BuildContext context) {
+    final form = Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         if (password.isNotEmpty) SelectableText(password, style: const TextStyle(fontFamily: 'monospace', fontSize: 20)),
         if (error.isNotEmpty) AppNotice(error),
         LText('passwordGenerator.length', args: {'length': length}),
@@ -1394,19 +1409,31 @@ class _PasswordGeneratorDialogState extends State<_PasswordGeneratorDialog> {
         const SizedBox(height: 12),
         OutlinedButton.icon(onPressed: () => setState(generate), icon: const Icon(Icons.refresh),
           label: const LText('passwordGenerator.regenerate')),
-      ]))),
-    actions: [
-      TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.close')),
-      TextButton(onPressed: password.isEmpty ? null : () async {
-        try {
-          final session = await AgentBridge.clipboardSession();
-          if (!mounted) return;
-          await AgentBridge.copyConcealed(password, session: session);
-        } catch (e) { vaultMessage(context, e); }
-      }, child: const LText('common.copy')),
-      if (widget.selectPassword) FilledButton(onPressed: password.isEmpty ? null : () => Navigator.pop(context, password),
-        child: const LText('vaultTools.build.text.item64')),
-    ]);
+      ]);
+    if (widget.standalone) {
+      return ListView(padding: const EdgeInsets.fromLTRB(24, 6, 24, 24), children: [
+        Align(alignment: Alignment.topLeft, child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 620),
+          child: AppPanel(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            form,
+            const SizedBox(height: 12),
+            FilledButton.icon(onPressed: password.isEmpty ? null : _copyPassword,
+              icon: const Icon(Icons.copy_outlined), label: const LText('common.copy')),
+          ])),
+        )),
+      ]);
+    }
+    return AppEditDialog(
+      title: const LText('vaultTools.build.text.item60'),
+      content: SizedBox(width: appEditDialogWidth(context), child: SingleChildScrollView(child: form)),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.close')),
+        TextButton(onPressed: password.isEmpty ? null : _copyPassword, child: const LText('common.copy')),
+        if (widget.selectPassword) FilledButton(onPressed: password.isEmpty ? null : () => Navigator.pop(context, password),
+          child: const LText('vaultTools.build.text.item64')),
+      ],
+    );
+  }
 }
 
 Future<void> copySelectedCredential(BuildContext context, Map<String, dynamic> row) async {
@@ -1720,20 +1747,37 @@ class _CredentialSecurityReportState extends State<CredentialSecurityReport> {
     finally { if (mounted && version == generation) setState(() => loading = false); }
   }
   @override
-  Widget build(BuildContext context) => AppPanel(title: tr('vaultTools.build.title'), icon: Icons.security_outlined,
+  Widget build(BuildContext context) {
+    final visible = filter == 'all' ? rows : rows.where((row) => (row['reasons'] as List).contains(filter)).toList();
+    final counts = <String, int>{'all': rows.length};
+    for (final row in rows) {
+      for (final reason in (row['reasons'] as List).whereType<String>().toSet()) {
+        counts.update(reason, (count) => count + 1, ifAbsent: () => 1);
+      }
+    }
+    return AppPanel(title: tr('vaultTools.build.title'), icon: Icons.security_outlined,
     subtitle: tr('vaultTools.build.description.item2'),
     trailing: IconButton(onPressed: loading ? null : load, tooltip: tr('vaultTools.build.text.item67'), icon: const Icon(Icons.refresh_rounded)),
     child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Wrap(spacing: 8, runSpacing: 8, children: [for (final entry in labels.entries)
-        ChoiceChip(label: Row(mainAxisSize: MainAxisSize.min, children: [LText(entry.value), Text(' · ${entry.key == 'all' ? rows.length : rows.where((row) => (row['reasons'] as List).contains(entry.key)).length}')]),
-          selected: filter == entry.key, onSelected: (_) => setState(() => filter = entry.key))]),
+      Align(alignment: Alignment.centerLeft, child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 280),
+        child: DropdownButtonFormField<String>(
+          initialValue: filter,
+          isExpanded: true,
+          decoration: InputDecoration(labelText: tr('securityReport.filter'), isDense: true),
+          items: [for (final entry in labels.entries)
+            DropdownMenuItem(value: entry.key,
+              child: Text('${tr(entry.value)} · ${counts[entry.key] ?? 0}', overflow: TextOverflow.ellipsis))],
+          onChanged: (value) { if (value != null) setState(() => filter = value); },
+        ),
+      )),
       const SizedBox(height: 12),
       if (loading) const LinearProgressIndicator(),
       if (error.isNotEmpty) AppNotice(error),
-      if (!loading && error.isEmpty && rows.where((row) => filter == 'all' || (row['reasons'] as List).contains(filter)).isEmpty)
+      if (!loading && error.isEmpty && visible.isEmpty)
         const LText('vaultTools.build.text.item68'),
-      ConstrainedBox(constraints: const BoxConstraints(maxHeight: 360), child: ListView(shrinkWrap: true, children: [
-        for (final row in rows.where((row) => filter == 'all' || (row['reasons'] as List).contains(filter))) ListTile(
+      ConstrainedBox(constraints: const BoxConstraints(maxHeight: 360), child: ListView(shrinkWrap: true, primary: false, children: [
+        for (final row in visible) ListTile(
           contentPadding: EdgeInsets.zero, title: Text(row['title']?.toString() ?? ''),
           subtitle: Text([row['partition_name'], (row['reasons'] as List).map((value) => tr(labels[value] ?? value.toString())).join(' · ')].where((v) => v != null && v != '').join(' · ')),
           onTap: () => openCredentialActions(context,row),
@@ -1745,4 +1789,5 @@ class _CredentialSecurityReportState extends State<CredentialSecurityReport> {
             ])),
       ])),
     ]));
+  }
 }

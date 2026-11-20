@@ -1,57 +1,116 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import 'agent_bridge.dart';
 import 'app_ui.dart';
 
-/// 个人版 Chrome：开发者模式加载扩展，扩展 ID 变更后由用户自行更新并重装 Host。
-class ChromeSetupTab extends StatefulWidget {
-  const ChromeSetupTab(
-      {super.key, required this.extensionIdController, required this.onOpenSettings,
-      this.active = true, this.busy = false});
+enum _BrowserSection { extensions, sync }
 
-  final TextEditingController extensionIdController;
-  final bool busy;
-  final bool active;
-  final VoidCallback onOpenSettings;
+class BrowserConnectionPage extends StatefulWidget {
+  const BrowserConnectionPage({super.key, required this.active, required this.busy});
+
+  final bool active, busy;
 
   @override
-  State<ChromeSetupTab> createState() => _ChromeSetupTabState();
+  State<BrowserConnectionPage> createState() => _BrowserConnectionPageState();
 }
 
-class _ChromeSetupTabState extends State<ChromeSetupTab> {
+class _BrowserConnectionPageState extends State<BrowserConnectionPage> {
+  _BrowserSection _section = _BrowserSection.extensions;
+
+  @override
+  Widget build(BuildContext context) {
+    final showExtensions = _section == _BrowserSection.extensions;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(24, 6, 24, 12),
+        child: Align(alignment: Alignment.centerLeft, child: SegmentedButton<_BrowserSection>(
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: _BrowserSection.extensions, icon: Icon(Icons.extension_outlined),
+              label: LText('navigation.browserExtensions.title')),
+            ButtonSegment(value: _BrowserSection.sync, icon: Icon(Icons.sync_rounded),
+              label: LText('navigation.browser.sync')),
+          ],
+          selected: {_section},
+          onSelectionChanged: (selection) => setState(() => _section = selection.single),
+        )),
+      ),
+      Expanded(child: IndexedStack(index: _section.index, children: [
+        ExcludeFocus(excluding: !showExtensions, child: _BrowserExtensionsPage(
+          active: widget.active && showExtensions, busy: widget.busy,
+        )),
+        ExcludeFocus(excluding: showExtensions, child: _BrowserSyncSettingsPage(
+          active: widget.active && !showExtensions,
+        )),
+      ])),
+    ]);
+  }
+}
+
+class _BrowserExtensionsPage extends StatefulWidget {
+  const _BrowserExtensionsPage({required this.active, required this.busy});
+
+  final bool busy;
+  final bool active;
+
+  @override
+  State<_BrowserExtensionsPage> createState() => _BrowserExtensionsPageState();
+}
+
+class _BrowserExtensionsPageState extends State<_BrowserExtensionsPage> {
+  final _extensionId = TextEditingController();
   Map<String, dynamic> _host = {};
   String _message = '';
-  bool _working = false;
+  bool _working = false, _refreshing = false;
+  bool _firefoxAction = false;
+
+  @override
+  void dispose() {
+    _extensionId.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
     super.initState();
-    _refresh();
+    if (widget.active) _refresh();
   }
 
   @override
-  void didUpdateWidget(covariant ChromeSetupTab oldWidget) {
+  void didUpdateWidget(covariant _BrowserExtensionsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) _refresh();
+    if (widget.active && !oldWidget.active && !_working) _refresh();
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool reloadId = false}) async {
+    if (!mounted || _refreshing) return;
+    setState(() => _refreshing = true);
     try {
       final host = await AgentBridge.chromeHostStatus();
       if (mounted) setState(() {
+        final hasDraft = _extensionId.text != (_host['stored_extension_id']?.toString() ?? '');
         _host = host;
-        widget.extensionIdController.text = host['stored_extension_id']?.toString() ?? '';
+        if (host['extension_id_read_error'] != true && (!hasDraft || reloadId)) {
+          _extensionId.text = host['stored_extension_id']?.toString() ?? '';
+        }
       });
     } catch (e) {
-      if (mounted)
-        setState(() => _message =
-            tr('browser.errors.readConfiguration', args: {'error': e is AgentException ? AgentBridge.diagnosticMessage(e) : tr('diagnostics.labels.text')}));
+      if (mounted) setState(() => _message = tr('browser.errors.readConfiguration',
+        args: {'error': e is AgentException ? AgentBridge.diagnosticMessage(e) : tr('diagnostics.labels.text')}));
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
     }
   }
 
-  Future<void> _run(String label, Future<void> Function() action) async {
-    if (_working || !mounted) return;
-    setState(() => _working = true);
+  Future<void> _run(String label, Future<void> Function() action, {bool firefox = false}) async {
+    if (widget.busy || _working || _refreshing || !mounted) return;
+    setState(() {
+      _working = true;
+      _message = '';
+      _firefoxAction = firefox;
+    });
     try {
       await action();
     } catch (e) {
@@ -64,12 +123,8 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
   }
 
   Future<void> _installHost() async {
-    final id = widget.extensionIdController.text.trim();
-    if (id.isEmpty) {
-      setState(() => _message = tr('browser.installHost.status'));
-      return;
-    }
-    await _run(tr('browser.installHost.text'), () async {
+    final id = _extensionId.text.trim();
+    await _run(tr('browser.connection.save'), () async {
       final r = await AgentBridge.installChromeHost(id);
       if (!mounted) return;
       final firefoxNote = r['firefox_ok'] == false ? (r['firefox_message']?.toString() ?? '') : '';
@@ -78,7 +133,7 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
             .where((line) => line.isNotEmpty)
             .join('\n');
       });
-      await _refresh();
+      await _refresh(reloadId: r['ok'] == true);
     });
   }
 
@@ -108,7 +163,7 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
         trustedHostOk &&
         hostCurrent &&
         hostPathMatch;
-    final busy = widget.busy || _working;
+    final busy = widget.busy || _working || _refreshing;
 
     return AbsorbPointer(
       absorbing: busy,
@@ -136,7 +191,7 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
                 detail: manifestId.isNotEmpty && !idMatch
                     ? tr('browser.build.text.item5')
                     : tr('browser.build.text.item6'),
-                ok: widget.extensionIdController.text.trim().isNotEmpty,
+                ok: stored.isNotEmpty,
               ),
               _StepTile(
                 step: 3,
@@ -155,21 +210,20 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  AppFieldRow(label: tr('browser.build.text.item9'), child: TextField(
-                    controller: widget.extensionIdController,
-                    readOnly: true,
+                  AppFieldRow(label: tr('browser.build.text.item9'), help: tr('browser.connection.idHelp'), child: TextField(
+                    controller: _extensionId,
+                    enabled: !busy,
+                    autocorrect: false,
+                    enableSuggestions: false,
                     decoration: InputDecoration(hintText: tr('browser.build.text.item10')),
+                    onSubmitted: (_) => _installHost(),
                   )),
                   const SizedBox(height: 14),
                   Wrap(spacing: 10, runSpacing: 10, children: [
-                    OutlinedButton.icon(
-                        onPressed: widget.onOpenSettings,
-                        icon: const Icon(Icons.settings_outlined),
-                        label: const LText('common.openSettings')),
                     FilledButton.icon(
                         onPressed: busy ? null : _installHost,
                         icon: const Icon(Icons.link_rounded),
-                        label: LText(_working ? tr('common.processing') : tr('browser.build.text.item11'))),
+                        label: const LText('browser.connection.save')),
                     OutlinedButton.icon(
                       onPressed: () => _run(tr('browser.build.text.item12'), () async {
                         final r = await AgentBridge.revealChromeExtensionDir();
@@ -195,13 +249,12 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
                         icon: const Icon(Icons.refresh_rounded),
                         label: const LText('common.refresh')),
                   ]),
-                  if (_working)
+                  if (_working && !_firefoxAction)
                     const Padding(
                         padding: EdgeInsets.only(top: 14),
                         child: LinearProgressIndicator(minHeight: 2)),
-                  if (_message.isNotEmpty) AppNotice(_message),
-                  AppNotice(
-                      tr('browser.build.text.item17')),
+                  if (_message.isNotEmpty && !_firefoxAction) AppNotice(_message),
+                  const AppNotice('browser.build.text.item17'),
                 ]),
           ),
           const SizedBox(height: 16),
@@ -228,7 +281,7 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
                     if (!mounted) return;
                     setState(() => _message = r['message']?.toString() ?? '');
                     await _refresh();
-                  }),
+                  }, firefox: true),
                   icon: const Icon(Icons.link_rounded),
                   label: const LText('browser.firefox.install'),
                 ),
@@ -236,11 +289,14 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
                   onPressed: () => _run(tr('browser.firefox.open'), () async {
                     final r = await AgentBridge.openFirefoxDebuggingPage();
                     if (mounted) setState(() => _message = r['message']?.toString() ?? '');
-                  }),
+                  }, firefox: true),
                   icon: const Icon(Icons.open_in_new_rounded),
                   label: const LText('browser.firefox.open'),
                 ),
               ]),
+              if (_working && _firefoxAction)
+                const Padding(padding: EdgeInsets.only(top: 14), child: LinearProgressIndicator(minHeight: 2)),
+              if (_message.isNotEmpty && _firefoxAction) AppNotice(_message),
             ]),
           ),
           const SizedBox(height: 16),
@@ -276,6 +332,92 @@ class _ChromeSetupTabState extends State<ChromeSetupTab> {
           )),
         ],
       ),
+    );
+  }
+}
+
+class _BrowserSyncSettingsPage extends StatefulWidget {
+  const _BrowserSyncSettingsPage({required this.active});
+
+  final bool active;
+
+  @override
+  State<_BrowserSyncSettingsPage> createState() => _BrowserSyncSettingsPageState();
+}
+
+class _BrowserSyncSettingsPageState extends State<_BrowserSyncSettingsPage> {
+  Map<String, dynamic> _browserSource = {};
+  String _browserPath = '', _sourceError = '';
+  bool _refreshing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) _refresh();
+  }
+
+  @override
+  void didUpdateWidget(covariant _BrowserSyncSettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) _refresh();
+  }
+
+  Future<void> _refresh() async {
+    if (!mounted || _refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      final source = AgentBridge.payloadOf(await AgentBridge.request({'type': 'settings_sync_get', 'kind': 'browser'}));
+      if (mounted) setState(() {
+        _browserSource = Map<String, dynamic>.from(source['document'] as Map? ?? {});
+        _browserPath = source['path']?.toString() ?? '';
+        _sourceError = '';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _sourceError = tr('settings.sync.readFailed'));
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  Future<void> _showBrowserSource() {
+    return showDialog<void>(context: context, builder: (context) => AlertDialog(
+      title: const LText('settings.sync.source'),
+      content: SizedBox(width: appEditDialogWidth(context), child: SingleChildScrollView(
+        child: SelectableText(const JsonEncoder.withIndent('  ').convert(_browserSource)))),
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.close'))],
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
+    children: [_browserSettingsPanel()],
+  );
+
+  Widget _browserSettingsPanel() {
+    final device = _browserSource['device_name']?.toString() ?? '';
+    return AppPanel(
+      title: tr('settings.sync.browser'),
+      subtitle: tr('settings.sync.browserHelp'),
+      icon: Icons.data_object_rounded,
+      trailing: IconButton(onPressed: _refreshing ? null : _refresh,
+        tooltip: tr('common.refresh'), icon: const Icon(Icons.refresh_rounded)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (_sourceError.isNotEmpty) AppNotice(_sourceError)
+        else if (_browserSource.isEmpty) const LText('settings.sync.noBrowser')
+        else appFieldRows([
+          AppFieldRow(label: tr('settings.sync.device'), child: SelectableText(device.isEmpty ? '—' : device)),
+          AppFieldRow(label: tr('settings.sync.updated'),
+            child: SelectableText(displayDateTime(_browserSource['updated_at_ms']))),
+        ]),
+        if (_browserPath.isNotEmpty) Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: SelectableText(_browserPath, style: Theme.of(context).textTheme.bodySmall),
+        ),
+        if (_sourceError.isEmpty && _browserSource.isNotEmpty)
+          TextButton.icon(onPressed: _showBrowserSource,
+            icon: const Icon(Icons.code_rounded), label: const LText('settings.sync.source')),
+      ]),
     );
   }
 }

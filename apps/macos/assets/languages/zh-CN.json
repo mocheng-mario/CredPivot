@@ -5,6 +5,150 @@
   "name": "简体中文",
   "source_locale": "zh-CN",
   "messages": {
+    "passwordGenerator.pageHelp": {
+      "source": "按长度和字符规则生成并复制密码。",
+      "translation": "按长度和字符规则生成并复制密码。",
+      "description": "按长度和字符规则生成并复制密码。",
+      "placeholders": {},
+      "locations": [
+        "app_navigation.dart"
+      ]
+    },
+    "vaultTransfer.title": {
+      "source": "备份与迁移",
+      "translation": "备份与迁移",
+      "description": "保险库备份、恢复和迁移页面标题",
+      "placeholders": {},
+      "locations": [
+        "app_navigation.dart"
+      ]
+    },
+    "vaultTransfer.description": {
+      "source": "备份保险库、导入凭据、迁移数据或从备份恢复。",
+      "translation": "备份保险库、导入凭据、迁移数据或从备份恢复。",
+      "description": "备份保险库、导入凭据、迁移数据或从备份恢复。",
+      "placeholders": {},
+      "locations": [
+        "app_navigation.dart"
+      ]
+    },
+    "vaultTransfer.backups": {
+      "source": "备份与恢复",
+      "translation": "备份与恢复",
+      "description": "备份与恢复",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.backupsHelp": {
+      "source": "完整备份 ZIP 可包含应用配置，OVB 只包含加密保险库。恢复备份时请选择空目录。",
+      "translation": "完整备份 ZIP 可包含应用配置，OVB 只包含加密保险库。恢复备份时请选择空目录。",
+      "description": "完整备份 ZIP 可包含应用配置，OVB 只包含加密保险库。恢复备份时请选择空目录。",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.restoreBundle": {
+      "source": "从完整备份恢复（ZIP）",
+      "translation": "从完整备份恢复（ZIP）",
+      "description": "从完整备份恢复（ZIP）",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.restoreOvb": {
+      "source": "从加密备份恢复（OVB）",
+      "translation": "从加密备份恢复（OVB）",
+      "description": "从加密备份恢复（OVB）",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.restoreOvbHelp": {
+      "source": "使用此备份对应的主密码或恢复码解密，数据将恢复到已选的空目录。",
+      "translation": "使用此备份对应的主密码或恢复码解密，数据将恢复到已选的空目录。",
+      "description": "OVB 恢复对话框说明",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.migrationHelp": {
+      "source": "从其他密码管理器导入凭据，或通过 CredPivot 明文 JSON 和保险库目录迁移数据。",
+      "translation": "从其他密码管理器导入凭据，或通过 CredPivot 明文 JSON 和保险库目录迁移数据。",
+      "description": "从其他密码管理器导入凭据，或通过 CredPivot 明文 JSON 和保险库目录迁移数据。",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.recoveryKey": {
+      "source": "保险库恢复码",
+      "translation": "保险库恢复码",
+      "description": "保险库恢复码",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vaultTransfer.recoveryKeyHelp": {
+      "source": "验证或重置当前保险库的恢复码。恢复备份时，请使用备份对应的恢复码。",
+      "translation": "验证或重置当前保险库的恢复码。恢复备份时，请使用备份对应的恢复码。",
+      "description": "验证或重置当前保险库的恢复码。恢复备份时，请使用备份对应的恢复码。",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vaultTransfer.setupTitle": {
+      "source": "从文件导入或恢复",
+      "translation": "从文件导入或恢复",
+      "description": "从文件导入或恢复",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vaultTransfer.setupHelp": {
+      "source": "选择完整备份 ZIP、加密 OVB 或 CredPivot 明文 JSON。",
+      "translation": "选择完整备份 ZIP、加密 OVB 或 CredPivot 明文 JSON。",
+      "description": "选择完整备份 ZIP、加密 OVB 或 CredPivot 明文 JSON。",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "securityReport.filter": {
+      "source": "检查类型",
+      "translation": "检查类型",
+      "description": "检查类型",
+      "placeholders": {},
+      "locations": [
+        "vault_tools.dart"
+      ]
+    },
+    "browser.connection.save": {
+      "source": "保存并更新连接",
+      "translation": "保存并更新连接",
+      "description": "保存并更新连接",
+      "placeholders": {},
+      "locations": [
+        "chrome_setup_tab.dart"
+      ]
+    },
+    "browser.connection.idHelp": {
+      "source": "可填写扩展 ID 或 Chrome 扩展地址。留空保存会停用 Chrome 连接。扩展 ID 仅保存在本机。",
+      "translation": "可填写扩展 ID 或 Chrome 扩展地址。留空保存会停用 Chrome 连接。扩展 ID 仅保存在本机。",
+      "description": "可填写扩展 ID 或 Chrome 扩展地址。留空保存会停用 Chrome 连接。扩展 ID 仅保存在本机。",
+      "placeholders": {},
+      "locations": [
+        "chrome_setup_tab.dart"
+      ]
+    },
     "sync.scope.unsaved": {
       "source": "同步范围有未保存的修改，保存后生效。",
       "translation": "同步范围有未保存的修改，保存后生效。",
@@ -260,13 +404,13 @@
       "source": "尚未修改", "translation": "尚未修改", "description": "默认设置未产生修改时间", "placeholders": {}, "locations": ["settings_page.dart"]
     },
     "settings.sync.source": {
-      "source": "查看配置源文件", "translation": "查看配置源文件", "description": "只读展示 App 保存的浏览器配置", "placeholders": {}, "locations": ["settings_page.dart"]
+      "source": "查看同步配置", "translation": "查看同步配置", "description": "只读展示可同步的浏览器规则", "placeholders": {}, "locations": ["chrome_setup_tab.dart"]
     },
     "settings.sync.noBrowser": {
-      "source": "尚未收到浏览器配置，请先连接插件。", "translation": "尚未收到浏览器配置，请先连接插件。", "description": "本机尚无浏览器设置文件", "placeholders": {}, "locations": ["settings_page.dart"]
+      "source": "尚未收到浏览器规则，请先连接插件。", "translation": "尚未收到浏览器规则，请先连接插件。", "description": "本机尚无浏览器设置文件", "placeholders": {}, "locations": ["settings_page.dart"]
     },
     "settings.sync.browserHelp": {
-      "source": "Chrome 和 Firefox 共用此配置，由 App 保存到 WebDAV 的 settings/browser.json。重装插件后连接 App 即可恢复。", "translation": "Chrome 和 Firefox 共用此配置，由 App 保存到 WebDAV 的 settings/browser.json。重装插件后连接 App 即可恢复。", "description": "浏览器配置保存和恢复方式", "placeholders": {}, "locations": ["settings_page.dart"]
+      "source": "Chrome 和 Firefox 共用这些规则。WebDAV 同步范围包含浏览器设置时，会同步此处的规则。", "translation": "Chrome 和 Firefox 共用这些规则。WebDAV 同步范围包含浏览器设置时，会同步此处的规则。", "description": "浏览器规则同步范围", "placeholders": {}, "locations": ["chrome_setup_tab.dart"]
     },
     "settings.sync.appHelp": {
       "source": "通用偏好独立备份到 WebDAV 的 settings/macos.json，按修改时间采用较新的整份设置。设备路径、开机启动、浏览器安装标识和 WebDAV 连接信息仅保存在本机。", "translation": "通用偏好独立备份到 WebDAV 的 settings/macos.json，按修改时间采用较新的整份设置。设备路径、开机启动、浏览器安装标识和 WebDAV 连接信息仅保存在本机。", "description": "应用配置同步范围", "placeholders": {}, "locations": ["settings_page.dart"]
@@ -2047,8 +2191,8 @@
       ]
     },
     "browser.build.text.item10": {
-      "source": "请在设置页配置",
-      "translation": "请在设置页配置",
+      "source": "粘贴从 Chrome 扩展页复制的 ID",
+      "translation": "粘贴从 Chrome 扩展页复制的 ID",
       "description": "browser: build; text.",
       "placeholders": {},
       "locations": [
@@ -2164,8 +2308,8 @@
       ]
     },
     "browser.build.text.item6": {
-      "source": "在 Chrome 扩展卡片中复制 ID，到「设置」保存。重新加载后请核对 ID。",
-      "translation": "在 Chrome 扩展卡片中复制 ID，到「设置」保存。重新加载后请核对 ID。",
+      "source": "在 Chrome 扩展卡片中复制 ID，粘贴到下方的扩展配置并保存。",
+      "translation": "在 Chrome 扩展卡片中复制 ID，粘贴到下方的扩展配置并保存。",
       "description": "browser: build; text.",
       "placeholders": {},
       "locations": [
@@ -2201,8 +2345,8 @@
       ]
     },
     "browser.build.title": {
-      "source": "让凭据随手可用",
-      "translation": "让凭据随手可用",
+      "source": "Chrome",
+      "translation": "Chrome",
       "description": "browser: build; title.",
       "placeholders": {},
       "locations": [
@@ -2237,8 +2381,8 @@
       ]
     },
     "browser.build.title.item5": {
-      "source": "扩展配置",
-      "translation": "扩展配置",
+      "source": "Chrome 连接配置",
+      "translation": "Chrome 连接配置",
       "description": "browser: build; title.",
       "placeholders": {},
       "locations": [
@@ -4671,8 +4815,8 @@
       ]
     },
     "diagnostics.repairAgentAndHost.text": {
-      "source": "Agent 已重启。请在「设置」页保存扩展 ID，再到「浏览器连接」更新 Native Host。",
-      "translation": "Agent 已重启。请在「设置」页保存扩展 ID，再到「浏览器连接」更新 Native Host。",
+      "source": "Agent 已重启。请到「浏览器插件」填写 Chrome 扩展 ID，保存并更新连接。",
+      "translation": "Agent 已重启。请到「浏览器插件」填写 Chrome 扩展 ID，保存并更新连接。",
       "description": "diagnostics: repairAgentAndHost; text.",
       "placeholders": {},
       "locations": [
@@ -5640,8 +5784,8 @@
       ]
     },
     "native.install.text": {
-      "source": "请填写 Chrome 扩展 ID（在 chrome://extensions 打开开发者模式后复制）",
-      "translation": "请填写 Chrome 扩展 ID（在 chrome://extensions 打开开发者模式后复制）",
+      "source": "Chrome 扩展 ID 格式无效。ID 必须正好是 32 个字符，且只允许小写字母 a 到 p。请在 chrome://extensions 开启开发者模式，从 CredPivot 卡片复制完整 ID。",
+      "translation": "Chrome 扩展 ID 格式无效。ID 必须正好是 32 个字符，且只允许小写字母 a 到 p。请在 chrome://extensions 开启开发者模式，从 CredPivot 卡片复制完整 ID。",
       "description": "native: install; text.",
       "placeholders": {},
       "locations": [
@@ -5999,8 +6143,8 @@
       ]
     },
     "navigation.browser.description": {
-      "source": "连接 Chrome，安全地保存与填充",
-      "translation": "连接 Chrome，安全地保存与填充",
+      "source": "管理 Chrome 和 Firefox 插件，查看浏览器规则同步设置。",
+      "translation": "管理 Chrome 和 Firefox 插件，查看浏览器规则同步设置。",
       "description": "navigation: labels; text.",
       "placeholders": {},
       "locations": [
@@ -6014,6 +6158,24 @@
       "placeholders": {},
       "locations": [
         "app_navigation.dart"
+      ]
+    },
+    "navigation.browserExtensions.title": {
+      "source": "浏览器插件",
+      "translation": "浏览器插件",
+      "description": "浏览器连接中的插件页签",
+      "placeholders": {},
+      "locations": [
+        "chrome_setup_tab.dart"
+      ]
+    },
+    "navigation.browser.sync": {
+      "source": "同步设置",
+      "translation": "同步设置",
+      "description": "浏览器连接中的同步设置页签",
+      "placeholders": {},
+      "locations": [
+        "chrome_setup_tab.dart"
       ]
     },
     "navigation.credentials.description": {
@@ -6062,8 +6224,8 @@
       ]
     },
     "navigation.security.description": {
-      "source": "管理恢复码、备份与数据迁移",
-      "translation": "管理恢复码、备份与数据迁移",
+      "source": "查看密码、MFA 和凭据使用情况。",
+      "translation": "查看密码、MFA 和凭据使用情况。",
       "description": "navigation: labels; text.",
       "placeholders": {},
       "locations": [
@@ -6116,8 +6278,8 @@
       ]
     },
     "navigation.vault.description": {
-      "source": "管理保险库、主密码与备份",
-      "translation": "管理保险库、主密码与备份",
+      "source": "切换保险库，管理主密码和保险库恢复码。",
+      "translation": "切换保险库，管理主密码和保险库恢复码。",
       "description": "navigation: labels; text.",
       "placeholders": {},
       "locations": [
@@ -8544,8 +8706,8 @@
       ]
     },
     "vault.bootstrap.text.item2": {
-      "source": "浏览器连接初始化未完成，解锁后可在「浏览器连接」页修复。",
-      "translation": "浏览器连接初始化未完成，解锁后可在「浏览器连接」页修复。",
+      "source": "浏览器连接初始化未完成，解锁后可在「浏览器插件」页修复。",
+      "translation": "浏览器连接初始化未完成，解锁后可在「浏览器插件」页修复。",
       "description": "vault: bootstrap; text.",
       "placeholders": {},
       "locations": [

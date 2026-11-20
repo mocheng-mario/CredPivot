@@ -334,9 +334,6 @@ class AgentBridge {
     return raw is Map ? Map<String, dynamic>.from(raw) : {};
   }
 
-  static Future<String> getChromeExtensionId() async =>
-      await _channel.invokeMethod<String>('getChromeExtensionId') ?? '';
-
   static Future<Map<String, dynamic>> chromeHostStatus() async {
     final raw = await _channel.invokeMethod<dynamic>('chromeHostStatus');
     if (raw is Map) {

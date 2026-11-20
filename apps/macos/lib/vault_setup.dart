@@ -5,9 +5,11 @@ import 'theme_color_picker.dart';
 import 'android_diagnostics.dart';
 
 class VaultSetupChoices extends StatelessWidget {
-  const VaultSetupChoices({super.key, required this.onCreate, required this.onWebDav, required this.onRestore, required this.onSkip, this.busy = false});
+  const VaultSetupChoices({super.key, required this.onCreate, required this.onWebDav, required this.onRestore,
+    required this.onSkip, this.busy = false, this.restoreTitle = 'setup.restore', this.restoreHelp = 'setup.restoreHelp'});
   final VoidCallback onCreate, onWebDav, onRestore, onSkip;
   final bool busy;
+  final String restoreTitle, restoreHelp;
   @override
   Widget build(BuildContext context) => Center(child: SingleChildScrollView(padding: const EdgeInsets.all(24), child: ConstrainedBox(
     constraints: const BoxConstraints(maxWidth: 580), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -18,7 +20,7 @@ class VaultSetupChoices extends StatelessWidget {
       for (final option in [
         (Icons.add_rounded, 'setup.create', 'setup.createHelp', onCreate),
         (Icons.cloud_download_outlined, 'setup.webdav', 'setup.webdavHelp', onWebDav),
-        (Icons.restore_rounded, 'setup.restore', 'setup.restoreHelp', onRestore),
+        (Icons.restore_rounded, restoreTitle, restoreHelp, onRestore),
       ]) ...[
         Card(child: ListTile(contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
           leading: Icon(option.$1, color: Theme.of(context).colorScheme.primary), title: LText(option.$2),
@@ -80,21 +82,4 @@ class _UnconfiguredVaultPageState extends State<UnconfiguredVaultPage> {
     const SizedBox(height: 16), OutlinedButton.icon(icon: const Icon(Icons.receipt_long_outlined), label: const LText('android.diagnostics.title'),
       onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AndroidDiagnosticsPage(readOnly: true)))),
   ]);
-}
-
-Future<String?> askInitialBackupPassword(BuildContext context) async {
-  final input = TextEditingController();
-  final form = GlobalKey<FormState>();
-  ModalRoute<String>? route;
-  try {
-    return await showDialog<String>(context: context, builder: (ctx) {
-      route = ModalRoute.of<String>(ctx);
-      return AlertDialog(title: const LText('setup.backupPassword'), content: Form(key: form, child: TextFormField(controller: input, obscureText: true, autofocus: true,
-        autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
-        validator: (value) => (value ?? '').isEmpty ? tr('vault.recoverOvb.passwordRequired') : null,
-        onFieldSubmitted: (value) { if (form.currentState?.validate() == true) Navigator.pop(ctx, value); })),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel')),
-          FilledButton(onPressed: () { if (form.currentState?.validate() == true) Navigator.pop(ctx, input.text); }, child: const LText('common.continue'))]);
-    });
-  } finally { await route?.completed; input.dispose(); }
 }

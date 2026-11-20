@@ -2,7 +2,12 @@ import 'package:flutter/material.dart';
 
 import 'app_ui.dart';
 
-const appPageTitles = ['navigation.vault.title', 'navigation.credentials.title', 'navigation.browser.title', 'navigation.security.title', 'navigation.diagnostics.title', 'navigation.settings.title', 'navigation.shortcuts.title', 'navigation.sync.title', 'partitions.manage'];
+const passwordGeneratorPageIndex = 9;
+const vaultTransferPageIndex = 10;
+
+const appPageTitles = ['navigation.vault.title', 'navigation.credentials.title', 'navigation.browser.title', 'navigation.security.title', 'navigation.diagnostics.title', 'navigation.settings.title', 'navigation.shortcuts.title', 'navigation.sync.title', 'partitions.manage',
+  'vaultTools.build.text.item60', 'vaultTransfer.title',
+];
 const appPageDescriptions = [
   'navigation.vault.description',
   'navigation.credentials.description',
@@ -13,6 +18,8 @@ const appPageDescriptions = [
   'navigation.shortcuts.description',
   'navigation.sync.description',
   'partitions.description',
+  'passwordGenerator.pageHelp',
+  'vaultTransfer.description',
 ];
 
 class AppSidebar extends StatefulWidget {
@@ -107,6 +114,8 @@ class _AppSidebarState extends State<AppSidebar> {
                 title: partition['name'].toString(), active: selectedIndex == 1 && selectedPartitionId == partition['id'],
                 onTap: () => widget.onPartitionSelected(partition['id'].toString()))),
             _item(context, 8, Icons.folder_copy_outlined),
+            _item(context, passwordGeneratorPageIndex, Icons.auto_awesome),
+            _item(context, vaultTransferPageIndex, Icons.import_export_rounded),
             _item(context, 2, Icons.language_rounded),
             _item(context, 7, Icons.cloud_sync_outlined),
             const Padding(

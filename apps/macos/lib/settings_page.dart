@@ -35,7 +35,6 @@ class _SettingsPageState extends State<SettingsPage> {
   final _form = GlobalKey<FormState>();
   final _numbers = <String, TextEditingController>{};
   final _terminal = TextEditingController();
-  final _extensionId = TextEditingController();
   final _trustedGitRepositories = TextEditingController();
   final _search = TextEditingController();
   final _settingsScroll = ScrollController();
@@ -46,8 +45,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Map<String, dynamic> _defaults = {};
   Map<String, dynamic> _login = {};
   String _path = '';
-  String _browserSettingsPath = '', _browserSettingsError = '';
-  Map<String, dynamic> _browserSource = {}, _appSource = {};
+  Map<String, dynamic> _appSource = {};
   String _vaultPath = '';
   String _warning = '';
   String _message = '';
@@ -139,10 +137,6 @@ class _SettingsPageState extends State<SettingsPage> {
       'settings.build.description.item3', 'settings.build.text.item46', 'settings.build.text.item47',
       'settings.ssh.identityAgent', 'settings.build.text.item49', 'settings.build.text.item50',
       'ssh.git.settings', 'ssh.git.integrationHelp', 'ssh.git.bindings', 'terminal_app_path', 'IdentityAgent',
-    ]),
-    'browser': (title: 'settings.build.title.item9', icon: Icons.language_rounded, terms: [
-      'settings.build.description.item4', 'browser.build.text.item9', 'settings.build.text.item51', 'chrome_extension_id',
-      'settings.sync.browser', 'settings.sync.device', 'settings.sync.updated', 'browser-settings.json',
     ]),
     'config': (title: 'settings.build.title.item10', icon: Icons.data_object_rounded, terms: [
       'settings.build.description.item5', 'settings.json',
@@ -285,7 +279,6 @@ class _SettingsPageState extends State<SettingsPage> {
       controller.dispose();
     }
     _terminal.dispose();
-    _extensionId.dispose();
     _trustedGitRepositories.dispose();
     _search.dispose();
     _settingsScroll.dispose();
@@ -313,7 +306,6 @@ class _SettingsPageState extends State<SettingsPage> {
               .toString();
     }
     _terminal.text = settings['terminal_app_path']?.toString() ?? '';
-    _extensionId.text = settings['chrome_extension_id']?.toString() ?? '';
     _trustedGitRepositories.text = (settings['git_ssh_trusted_repositories'] as List? ?? []).join('\n');
     // 未设置保持空值。当成 false 再保存，会在用户改其他设置时注销登录项。
     _draft['launch_at_login'] = settings['launch_at_login'] is bool ? settings['launch_at_login'] : null;
@@ -352,7 +344,7 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final payload = await AgentBridge.fetchAppSettings();
       final login = await AgentBridge.loginItemStatus();
-      await _refreshSources();
+      await _refreshAppSource();
       await _refreshSshStatus();
       if (!mounted) return;
       setState(() {
@@ -374,26 +366,14 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _sourcesChanged() {
     if (!widget.active) return;
-    if (!_busy && !_dirty) { _load(); } else { _refreshSources(); }
+    if (!_busy && !_dirty) { _load(); } else { _refreshAppSource(); }
   }
 
-  Future<void> _refreshSources() async {
-    for (final kind in ['browser', 'macos']) {
-      try {
-        final value = AgentBridge.payloadOf(await AgentBridge.request({'type': 'settings_sync_get', 'kind': kind}));
-        if (!mounted) return;
-        setState(() {
-          final document = Map<String, dynamic>.from(value['document'] as Map? ?? {});
-          if (kind == 'browser') {
-            _browserSource = document;
-            _browserSettingsPath = value['path']?.toString() ?? '';
-            _browserSettingsError = '';
-          } else { _appSource = document; }
-        });
-      } catch (_) {
-        if (mounted && kind == 'browser') setState(() => _browserSettingsError = tr('settings.sync.readFailed'));
-      }
-    }
+  Future<void> _refreshAppSource() async {
+    try {
+      final value = AgentBridge.payloadOf(await AgentBridge.request({'type': 'settings_sync_get', 'kind': 'macos'}));
+      if (mounted) setState(() => _appSource = Map<String, dynamic>.from(value['document'] as Map? ?? {}));
+    } catch (_) { /* 应用设置仍可从设置表单查看。 */ }
   }
 
   Widget _sourceMetadata(Map<String, dynamic> source) {
@@ -405,18 +385,6 @@ class _SettingsPageState extends State<SettingsPage> {
           ? DateTime.fromMillisecondsSinceEpoch(time).toLocal().toString().split('.').first
           : tr('settings.sync.unmodified'))),
     ]);
-  }
-
-  Future<void> _showBrowserSource() async {
-    await _refreshSources();
-    if (!mounted) return;
-    await showDialog<void>(context: context, builder: (context) => AlertDialog(
-      title: const LText('settings.sync.source'),
-      content: SizedBox(width: appEditDialogWidth(context), child: SingleChildScrollView(
-        child: SelectableText(_browserSettingsError.isNotEmpty ? _browserSettingsError :
-          _browserSource.isEmpty ? tr('settings.sync.noBrowser') : const JsonEncoder.withIndent('  ').convert(_browserSource)))),
-      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.close'))],
-    ));
   }
 
   Future<void> _reload() async {
@@ -500,7 +468,6 @@ class _SettingsPageState extends State<SettingsPage> {
         _populate({
           ..._defaults,
           'terminal_app_path': '',
-          'chrome_extension_id': '',
           'launch_at_login': false,
           'vault_directory': _saved['vault_directory'],
         });
@@ -601,11 +568,6 @@ class _SettingsPageState extends State<SettingsPage> {
       }
       next['terminal_app_path'] = _terminal.text.trim();
       next['git_ssh_trusted_repositories'] = trustedRepositories;
-      final extensionId = _extensionId.text.trim();
-      final storedExtensionId = current['settings']['chrome_extension_id'];
-      final storedText = storedExtensionId is String ? storedExtensionId.trim() : '';
-      // 输入框没变时保留原来的空值，避免把“尚未迁移”写成空字符串后删掉浏览器连接。
-      if (extensionId != storedText) next['chrome_extension_id'] = extensionId;
       final result = await AgentBridge.saveAppSettings(next);
       AppPresentation.instance.apply(next);
       await widget.onSaved();
@@ -980,37 +942,6 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ),
                     ]))),
-                _section('browser', AppPanel(
-                    title: tr('settings.build.title.item9'),
-                    subtitle: tr('settings.build.description.item4'),
-                    icon: Icons.language_rounded,
-                    child: appFieldRows([
-                      AppFieldRow(label: tr('browser.build.text.item9'),
-                        help: tr('settings.build.text.item51'),
-                        child: TextFormField(
-                          controller: _extensionId,
-                          decoration: InputDecoration(
-                              hintText: tr('settings.build.text.item51'), hintMaxLines: 2),
-                          onChanged: (_) => setState(() => _dirty = true),
-                          validator: (value) =>
-                              (value ?? '').trim().isEmpty ||
-                                      RegExp(r'^[a-p]{32}$').hasMatch(value!.trim())
-                                  ? null : tr('settings.build.text.item52'),
-                        ),
-                      ),
-                      AppFieldRow(label: tr('settings.sync.browser'), help: tr('settings.sync.browserHelp'),
-                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                          if (_browserSettingsError.isNotEmpty) AppNotice(_browserSettingsError),
-                          if (_browserSource.isEmpty && _browserSettingsError.isEmpty) const LText('settings.sync.noBrowser'),
-                          _sourceMetadata(_browserSource),
-                          if (_browserSettingsPath.isNotEmpty) SelectableText(_browserSettingsPath, style: Theme.of(context).textTheme.bodySmall),
-                          const SizedBox(height: 8),
-                          Wrap(spacing: 8, children: [
-                            OutlinedButton.icon(onPressed: _showBrowserSource, icon: const Icon(Icons.data_object), label: const LText('settings.sync.source')),
-                            IconButton(onPressed: _refreshSources, tooltip: tr('common.refresh'), icon: const Icon(Icons.refresh)),
-                          ]),
-                        ])),
-                    ]))),
                 _section('config', AppPanel(
                     title: tr('settings.build.title.item10'),
                     subtitle: tr('settings.build.description.item5'),
@@ -1019,7 +950,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       SelectableText(_path, style: Theme.of(context).textTheme.bodySmall),
                       _sourceMetadata(_appSource),
                       const LText('settings.sync.appHelp'),
-                      Align(alignment: Alignment.centerLeft, child: IconButton(onPressed: _refreshSources,
+                      Align(alignment: Alignment.centerLeft, child: IconButton(onPressed: _refreshAppSource,
                         tooltip: tr('common.refresh'), icon: const Icon(Icons.refresh))),
                     ]))),
         if (_search.text.trim().isNotEmpty && !_sections.keys.any(_matchesSection))

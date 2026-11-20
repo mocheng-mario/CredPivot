@@ -51,6 +51,7 @@ pub enum AgentRequest {
     SettingsSyncGet { kind: String },
     SettingsSyncApply { kind: String, document: credpivot_core::settings_sync::SettingsDocument },
     BrowserSettingsSync { #[serde(default)] document: Option<credpivot_core::settings_sync::SettingsDocument> },
+    BrowserExtensionId { #[serde(default)] update: Option<String> },
     /// 只清除本机数据。`vault` 保留应用配置，`app` 回到刚安装。两者都不访问远端。
     LocalReset { scope: String },
     PasskeySitesReport { sites: serde_json::Value },
@@ -390,6 +391,7 @@ impl AgentRequest {
             Self::SettingsSyncGet { .. } => "settings_sync_get",
             Self::SettingsSyncApply { .. } => "settings_sync_apply",
             Self::BrowserSettingsSync { .. } => "browser_settings_sync",
+            Self::BrowserExtensionId { .. } => "browser_extension_id",
             Self::LocalReset { .. } => "local_reset",
             Self::PasskeySitesReport { .. } => "passkey_sites_report",
             Self::PasskeySitesGet => "passkey_sites_get",
