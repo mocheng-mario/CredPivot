@@ -4,7 +4,22 @@ const ENABLED_SITES = "passkey_enabled_sites";
 let afterSiteChange = async () => {};
 export function onPasskeySitesChanged(listener) { afterSiteChange = listener; }
 const active = new Map();
+const pendingMfaFills = new Map();
 const PAGE_SCRIPT = "credpivot-passkey-page";
+
+export function trackMfaFill(tabId, origin) {
+  const key = `${tabId}:${origin}`;
+  const pending = pendingMfaFills.get(key) ?? new Set();
+  let finish;
+  const completion = new Promise((resolve) => { finish = resolve; });
+  pending.add(completion);
+  pendingMfaFills.set(key, pending);
+  return () => {
+    pending.delete(completion);
+    if (pending.size === 0) pendingMfaFills.delete(key);
+    finish();
+  };
+}
 
 function rpIdMatchesHost(rpId, host) {
   if (rpId == null || rpId === "") return true;
@@ -122,6 +137,9 @@ export async function handlePasskey(message, sender, sendNative, gateGeneration 
   let expectedGateGeneration;
   try {
     if (!await passkeySiteState(origin) || !supported(message.kind,options,origin)) return {fallback:true};
+    const mfaFills = pendingMfaFills.get(`${request.tabId}:${origin}`);
+    // 网页可能在验证码的 input 事件中发起录入；等填充结果和账号记录写入后再取默认值。
+    if (message.kind === "create" && mfaFills) await Promise.all(mfaFills);
     // 以 Chrome 提供的发送方 URL/documentId 为准，忽略网页自报的 origin。
     while (Date.now() < expires) {
       await checkDocument(request);

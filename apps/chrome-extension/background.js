@@ -4,7 +4,7 @@ import {
   runOtpFillOnTab,
   requestPageContext,
 } from "./fill_flow.js";
-import {handlePasskey, cancelPasskey, passkeySiteState, setPasskeySiteState, syncPasskeyScripts, enablePasskeySiteIfUnset, onPasskeySitesChanged} from "./passkey_background.js";
+import {handlePasskey, cancelPasskey, passkeySiteState, setPasskeySiteState, syncPasskeyScripts, enablePasskeySiteIfUnset, onPasskeySitesChanged, trackMfaFill} from "./passkey_background.js";
 import {addMfa, cancelMfa, cancelMfaIfOriginChanged} from "./mfa_background.js";
 import {readBrowserSettings, writeBrowserSettings, acceptBrowserSettings, siteEnabled, savePromptEnabled, usesSingleConfirmation, addExactDeny, isUnsupportedRegex} from "./browser_settings.js";
 
@@ -567,7 +567,7 @@ async function fillInline(record, id) {
   const result = record.mode === 'login'
     ? await runFillLoginOnTab(record.tabId,sendNative,id,binding)
     : await runFillOtpFromVaultOnTab(record.tabId, sendNative, record.accountId, id,
-      {binding, rememberSelection: rememberSelectedMfa});
+      {binding, rememberSelection: rememberSelectedMfa, trackFill: trackMfaFill});
   if (!result?.ok) throw inlineSafeError(result);
   record.completed = true;
   if (record.mode === 'login') {
@@ -1247,7 +1247,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         const result = await runFillOtpFromVaultOnTab(tabId, sendNative, msg.credential_id, msg.totp_id,
-          {rememberSelection: rememberSelectedMfa});
+          {rememberSelection: rememberSelectedMfa, trackFill: trackMfaFill});
         sendResponse(result);
         return;
       }

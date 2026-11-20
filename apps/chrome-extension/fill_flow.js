@@ -209,7 +209,7 @@ export async function runFillLoginOnTab(tabId, sendNative, selectedId, binding) 
   }
 }
 
-export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, totpId, {binding, rememberSelection} = {}) {
+export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, totpId, {binding, rememberSelection, trackFill} = {}) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab?.url || !tab.url.startsWith("http")) {
     return { ok: false, error: "请在普通 http(s) 网页标签页中使用填充" };
@@ -246,19 +246,14 @@ export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, to
   }
   scrubSecretPayload(codeResp);
 
+  let finishFill;
   try {
     const current = await loadPageContext(tabId, origin, binding);
     if (current.error) return current.error;
     if (current.ctx.documentId !== ctx.documentId || current.ctx.url !== ctx.url) {
       return {ok:false,error:"页面已改变，请重新填充"};
     }
-    let selectionRemembered = true;
-    try {
-      // 填入验证码触发的 input 事件可能立即发起通行密钥注册。
-      await rememberSelection?.(tabId, ctx.origin, request.credential_id, totpId);
-    } catch (_) {
-      selectionRemembered = false;
-    }
+    finishFill = trackFill?.(tabId, ctx.origin);
     const deliver = await chrome.tabs.sendMessage(
       tabId,
       {
@@ -279,11 +274,18 @@ export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, to
         deliver,
       };
     }
+    let selectionRemembered = true;
+    try {
+      await rememberSelection?.(tabId, ctx.origin, request.credential_id, totpId);
+    } catch (_) {
+      selectionRemembered = false;
+    }
     return { ok: true, filled: true, origin: ctx.origin, otp_filled: true, credential_id: request.credential_id,
       totp_id: totpId, selection_remembered: selectionRemembered };
   } catch (e) {
     return { ok: false, error: "投递到页面失败", detail: String(e) };
   } finally {
+    finishFill?.();
     code = "";
   }
 }
