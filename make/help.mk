@@ -50,3 +50,5 @@ help:
 	@echo ""
 	@echo "变量: CARGO_PROFILE=debug|release  FLUTTER=...  CARGO=..."
 	@echo '  MACOS_INSTALL_DIR="$$HOME/Applications" 可改为仅当前用户安装'
+	@echo '  macOS Google Drive 授权变量为 CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID 和可选的 CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET'
+	@echo '  Android 完成包名和签名的 Google OAuth 注册后，设置 CREDPIVOT_GOOGLE_DRIVE_ANDROID_ENABLED=true'

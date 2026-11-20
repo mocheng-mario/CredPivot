@@ -682,7 +682,7 @@ class WebDavSyncPage extends StatelessWidget {
     final password = TextEditingController(text: bootstrap ? stored['password']?.toString() ?? '' : '');
     final dailyHistoryCount = TextEditingController(
         text: ((stored['daily_history_count'] as num?)?.toInt() ?? 5).toString());
-    const services = ['webdav', googleDriveProvider];
+    final services = ['webdav', if (GoogleDriveSync.available) googleDriveProvider];
     const webDavDocs = {
       'custom': 'https://datatracker.ietf.org/doc/html/rfc4918',
       'nutstore': 'https://help.jianguoyun.com/?p=2064',
@@ -690,7 +690,7 @@ class WebDavSyncPage extends StatelessWidget {
       'owncloud': 'https://doc.owncloud.com/server/11.1/classic_ui/files/access_webdav.html',
     };
     const nutstoreAddress = 'https://dav.jianguoyun.com/dav/';
-    var service = current['provider'] == googleDriveProvider ? googleDriveProvider : 'webdav';
+    var service = services.contains(current['provider']) ? current['provider'] as String : 'webdav';
     var provider = current['provider']?.toString() ?? 'custom';
     if (!webDavDocs.containsKey(provider)) provider = 'custom';
     var filledNutstoreAddress = false;

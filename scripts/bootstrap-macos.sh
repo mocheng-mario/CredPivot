@@ -43,6 +43,13 @@ cp "$ROOT/apps/firefox-extension/manifest.json" "$RUNNER/credpivot-firefox-manif
 
 cd "$APP_DIR"
 flutter pub get
-flutter build macos --debug
+build_args=(--debug)
+if [[ -n "${CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID:-}" ]]; then
+  build_args+=("--dart-define=CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID=$CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID")
+  if [[ -n "${CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET:-}" ]]; then
+    build_args+=("--dart-define=CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET=$CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET")
+  fi
+fi
+flutter build macos "${build_args[@]}"
 
 echo "构建完成。开发期签名后若被 Gatekeeper 拦截，可对产物执行: xattr -cr <app path>"

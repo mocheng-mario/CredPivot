@@ -50,8 +50,9 @@ class GoogleDriveSync {
   GoogleDriveSync._();
   static final instance = GoogleDriveSync._();
   static const _channel = MethodChannel('credpivot/agent');
-  static const _clientId = String.fromEnvironment('CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID');
-  static const _clientSecret = String.fromEnvironment('CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET');
+  static final _clientId = const String.fromEnvironment('CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID').trim();
+  static final _clientSecret = const String.fromEnvironment('CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET').trim();
+  static const _androidEnabled = bool.fromEnvironment('CREDPIVOT_GOOGLE_DRIVE_ANDROID_ENABLED');
   static const _scope = 'https://www.googleapis.com/auth/drive.file';
   static const _folderType = 'application/vnd.google-apps.folder';
   static const _maxSnapshot = 64 * 1024 * 1024;
@@ -67,7 +68,7 @@ class GoogleDriveSync {
   String? _latestLocation;
   int _generation = 0;
 
-  static bool get available => Platform.isAndroid || (Platform.isMacOS && _clientId.isNotEmpty);
+  static bool get available => (Platform.isAndroid && _androidEnabled) || (Platform.isMacOS && _clientId.isNotEmpty);
 
   static PlatformException error(String key) => PlatformException(code: key, message: tr(key));
 
@@ -174,7 +175,6 @@ class GoogleDriveSync {
   }
 
   Future<GoogleDriveConnection> _macAuthorize(int generation, String? email) async {
-    if (!available) throw error('sync.googleDrive.buildConfig');
     if (_callback != null) throw error('sync.errors.busy');
     final verifier = _randomString(), state = _randomString();
     final digest = await _hash(utf8.encode(verifier));
@@ -250,6 +250,7 @@ class GoogleDriveSync {
   }
 
   Future<GoogleDriveConnection> authorize({String? email}) async {
+    if (!available) throw error('sync.googleDrive.buildConfig');
     final generation = _generation;
     final session = Platform.isAndroid
         ? GoogleDriveConnection(await _androidToken(email: email, interactive: true),
@@ -291,12 +292,13 @@ class GoogleDriveSync {
   }
 
   Future<void> _renew(int generation, GoogleDriveConnection session, {bool expired = false}) async {
+    if (!available) throw error('sync.googleDrive.buildConfig');
     if (Platform.isAndroid) {
       session.token = await _androidToken(email: session.email, expiredToken: expired ? session.token : null);
       session.expires = DateTime.now().add(const Duration(minutes: 50));
     } else {
       final refresh = session.refreshToken;
-      if (refresh == null || !available) throw error('sync.googleDrive.authorization');
+      if (refresh == null) throw error('sync.googleDrive.authorization');
       final renewed = await _exchange(generation, {'grant_type': 'refresh_token', 'refresh_token': refresh});
       session.token = renewed.token;
       session.expires = renewed.expires;

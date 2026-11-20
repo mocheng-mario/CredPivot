@@ -1,5 +1,19 @@
 .PHONY: macos-bootstrap macos-pub-get macos-ensure-build-stamp macos-write-build-stamp macos-sync-artifacts macos-build macos-build-debug macos-build-release macos-install
 
+export CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID
+export CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET
+
+define build-macos-flutter
+	@set -e; cd "$(MACOS_APP_DIR)"; set -- $(1); \
+	if [ -n "$${CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID:-}" ]; then \
+		set -- "$$@" "--dart-define=CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID=$$CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID"; \
+		if [ -n "$${CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET:-}" ]; then \
+			set -- "$$@" "--dart-define=CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET=$$CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET"; \
+		fi; \
+	fi; \
+	$(FLUTTER) build macos "$$@"
+endef
+
 ## 首次：flutter create + Rust 产物 + debug 构建（等同 scripts/bootstrap-macos.sh）
 macos-bootstrap:
 	$(ROOT)/scripts/bootstrap-macos.sh
@@ -58,11 +72,11 @@ macos-write-build-stamp:
 
 macos-build-debug: macos-write-build-stamp
 	$(MAKE) CARGO_PROFILE=debug macos-sync-artifacts
-	cd $(MACOS_APP_DIR) && $(FLUTTER) build macos --debug
+	$(call build-macos-flutter,--debug)
 
 macos-build-release: macos-write-build-stamp
 	$(MAKE) CARGO_PROFILE=release INSTALL_DEV_ARTIFACTS=0 macos-sync-artifacts
-	cd $(MACOS_APP_DIR) && $(FLUTTER) build macos --release --build-name $(MACOS_BUILD_NAME)
+	$(call build-macos-flutter,--release --build-name $(MACOS_BUILD_NAME))
 	@echo "Release: $(MACOS_APP_DIR)/build/macos/Build/Products/Release/credpivot_macos.app"
 	@echo "构建不会退出当前 App；若正在运行 Debug，请先用 Cmd+Q 退出，再打开上述 Release。"
 	@echo "安装到应用程序：make macos-install；生成拖拽安装包：make release-app"
