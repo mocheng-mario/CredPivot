@@ -95,7 +95,7 @@ fn remove_vault_files(dir: &Path) -> io::Result<()> {
             fs::remove_file(path)?;
         }
     }
-    for name in ["restore-points", "upgrade-backups"] {
+    for name in ["restore-points", "sync-backups", "upgrade-backups"] {
         let path = canon.join(name);
         if path.is_dir() {
             fs::remove_dir_all(path)?;

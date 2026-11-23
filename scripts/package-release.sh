@@ -20,7 +20,7 @@ publish() {
 package_browser() {
   local browser="$1"
   [[ -f "$SOURCE/manifest.json" ]] || { echo "扩展清单不存在" >&2; exit 1; }
-  local ext_version stage archive
+  local ext_version stage archive signed_id expected_id
   stage="$TEMP_DIR/stage-$browser"
   rm -rf "$stage"
   mkdir -p "$stage"
@@ -47,11 +47,29 @@ package_browser() {
       mv "$TEMP_DIR/chrome.zip" "$archive"
       ;;
     firefox)
-      archive="$ROOT/dist/CredPivot-Firefox-$ext_version.xpi"
-      rm -f "$archive" "$archive.sha256"
-      # xpi 根目录必须是 manifest.json，Firefox 才能从文件安装。
-      (cd "$stage" && zip -r -X "$TEMP_DIR/firefox.zip" . -x '*.DS_Store' -x '__MACOSX/*')
-      mv "$TEMP_DIR/firefox.zip" "$archive"
+      if [[ -n "${FIREFOX_SIGNED_XPI:-}" ]]; then
+        [[ -f "$FIREFOX_SIGNED_XPI" ]] || { echo "Firefox 签名 XPI 不存在" >&2; exit 1; }
+        cp -- "$FIREFOX_SIGNED_XPI" "$TEMP_DIR/firefox.xpi"
+        unzip -tq "$TEMP_DIR/firefox.xpi" >/dev/null
+        unzip -p "$TEMP_DIR/firefox.xpi" manifest.json > "$TEMP_DIR/signed-manifest.json"
+        expected_id="$(/usr/bin/plutil -extract browser_specific_settings.gecko.id raw -o - "$stage/manifest.json")"
+        signed_id="$(/usr/bin/plutil -extract browser_specific_settings.gecko.id raw -o - "$TEMP_DIR/signed-manifest.json")"
+        [[ "$signed_id" == "$expected_id" &&
+           "$(/usr/bin/plutil -extract version raw -o - "$TEMP_DIR/signed-manifest.json")" == "$ext_version" ]] ||
+          { echo "Firefox XPI 的扩展 ID 或版本与发布清单不一致" >&2; exit 1; }
+        # 这里只检查签名条目是否存在，签名信任与包内容完整性由 Firefox 校验。
+        unzip -p "$TEMP_DIR/firefox.xpi" META-INF/mozilla.rsa > "$TEMP_DIR/mozilla.rsa" &&
+          [[ -s "$TEMP_DIR/mozilla.rsa" ]] || { echo "Firefox XPI 缺少 Mozilla 签名条目" >&2; exit 1; }
+        archive="$ROOT/dist/CredPivot-Firefox-$ext_version.xpi"
+        rm -f "$archive.sha256"
+        mv "$TEMP_DIR/firefox.xpi" "$archive"
+      else
+        archive="$ROOT/dist/CredPivot-Firefox-$ext_version-unsigned.zip"
+        (cd "$stage" && zip -r -X "$TEMP_DIR/firefox.zip" . -x '*.DS_Store' -x '__MACOSX/*')
+        rm -f "$archive.sha256"
+        mv "$TEMP_DIR/firefox.zip" "$archive"
+        echo "已生成 Firefox 未签名 ZIP。分发 XPI 时请提供 Mozilla 签名产物 FIREFOX_SIGNED_XPI。"
+      fi
       ;;
     *) echo "未知浏览器: $browser" >&2; exit 1 ;;
   esac

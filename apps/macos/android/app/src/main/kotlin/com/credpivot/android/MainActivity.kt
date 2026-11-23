@@ -75,6 +75,7 @@ class MainActivity : FlutterActivity() {
             try {
                 if (generation != epoch.get() || bridgeDestroyed) throw AgentFailure("locked", "保险库会话已结束")
                 NativeAgent.claimUiSession(uiOwner)
+                if (generation != epoch.get() || bridgeDestroyed) throw AgentFailure("locked", "保险库会话已结束")
                 val value = action()
                 main.post {
                     if (generation != epoch.get() || bridgeDestroyed) result.error("locked", "保险库会话已结束，请重新解锁", null)
@@ -569,8 +570,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         bridgeDestroyed = true
         driveAuthorization?.let { finishDriveAuthorization(it, null, "sync.googleDrive.cancelled") }
-        NativeAgent.deactivateUiSession(uiOwner)
-        if (lockAfterPrompt && !isChangingConfigurations) {
+        NativeAgent.deactivateUiSession(uiOwner, lockWhenLast = !isChangingConfigurations)
+        if (!isChangingConfigurations) {
             worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
         }
         verification.cancelAuthentication()

@@ -5,6 +5,9 @@ use rusqlite::{params_from_iter, types::Value as SqlValue};
 use serde_json::Value;
 use std::{fs, path::Path};
 
+// 早期格式 1、模式版本 14 的导出未包含这些表。
+const LATER_LOGICAL_TABLES: &[&str] = &["server_stale_auth", "credential_links", "trashed_credential_links"];
+
 /// 只创建独立新库；输入表名和列名都必须来自本地模式白名单。
 pub fn import_logical_json_to_dir(json: &str, target: &Path, password: &str) -> Result<String> {
     if password.chars().count() < 8 { return Err(CoreError::format("新主密码至少需要 8 个字符")); }
@@ -13,7 +16,12 @@ pub fn import_logical_json_to_dir(json: &str, target: &Path, password: &str) -> 
     if doc["format"] != "credpivot-logical" || doc["version"] != 1
         || doc["schema_version"] != crate::SCHEMA_USER_VERSION { return Err(invalid()); }
     let tables = doc["tables"].as_object().ok_or_else(invalid)?;
-    if tables.len() != LOGICAL_TABLES.len() || LOGICAL_TABLES.iter().any(|t| !tables.get(*t).is_some_and(Value::is_array)) { return Err(invalid()); }
+    let legacy = LATER_LOGICAL_TABLES.iter().all(|table| !tables.contains_key(*table));
+    if tables.iter().any(|(table, rows)| !LOGICAL_TABLES.contains(&table.as_str()) || !rows.is_array())
+        || LOGICAL_TABLES.iter().any(|table| !tables.contains_key(*table) && !(legacy && LATER_LOGICAL_TABLES.contains(table)))
+    {
+        return Err(invalid());
+    }
     crate::ensure_empty_target(target)?;
     let parent = target.parent().ok_or_else(invalid)?;
     let staging = parent.join(format!(".credpivot-import-{}", uuid::Uuid::new_v4()));
@@ -26,21 +34,24 @@ pub fn import_logical_json_to_dir(json: &str, target: &Path, password: &str) -> 
         tx.execute_batch("PRAGMA defer_foreign_keys=ON; INSERT INTO sync_state(key,value) VALUES ('applying','true');")?;
         for table in LOGICAL_TABLES.iter().rev() { tx.execute(&format!("DELETE FROM {table}"), [])?; }
         for &table in LOGICAL_TABLES {
+            let Some(rows) = tables.get(table).and_then(Value::as_array) else { continue };
             let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
             let columns = stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<std::result::Result<Vec<_>, _>>()?;
             let names = columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(",");
             let sql = format!("INSERT INTO {table} ({names}) VALUES ({})", vec!["?"; columns.len()].join(","));
             let mut insert = tx.prepare(&sql)?;
-            for row in tables[table].as_array().ok_or_else(invalid)? {
+            for row in rows {
                 let row = row.as_object().ok_or_else(invalid)?;
-                if row.len() != columns.len() { return Err(invalid()); }
+                if row.keys().any(|column| !columns.contains(column)) { return Err(invalid()); }
                 let values = columns.iter().map(|c| {
-                    Ok(match row.get(c).ok_or_else(invalid)? {
-                        Value::Null => SqlValue::Null,
-                        Value::String(s) => SqlValue::Text(s.clone()),
-                        Value::Number(n) if n.is_i64() => SqlValue::Integer(n.as_i64().ok_or_else(invalid)?),
-                        Value::Number(n) if n.is_f64() => SqlValue::Real(n.as_f64().ok_or_else(invalid)?),
-                        Value::Object(o) if o.len() == 1 => SqlValue::Blob(STANDARD.decode(o.get("base64").and_then(Value::as_str).ok_or_else(invalid)?).map_err(|_| invalid())?),
+                    Ok(match row.get(c) {
+                        None if legacy && table == "recovery_code_items" && c == "mfa_item_id" => SqlValue::Null,
+                        None if legacy && table == "server_login_profiles" && c == "manual_secret" => SqlValue::Text(String::new()),
+                        Some(Value::Null) => SqlValue::Null,
+                        Some(Value::String(s)) => SqlValue::Text(s.clone()),
+                        Some(Value::Number(n)) if n.is_i64() => SqlValue::Integer(n.as_i64().ok_or_else(invalid)?),
+                        Some(Value::Number(n)) if n.is_f64() => SqlValue::Real(n.as_f64().ok_or_else(invalid)?),
+                        Some(Value::Object(o)) if o.len() == 1 => SqlValue::Blob(STANDARD.decode(o.get("base64").and_then(Value::as_str).ok_or_else(invalid)?).map_err(|_| invalid())?),
                         _ => return Err(invalid()),
                     })
                 }).collect::<Result<Vec<_>>>()?;
@@ -49,6 +60,18 @@ pub fn import_logical_json_to_dir(json: &str, target: &Path, password: &str) -> 
         }
         crate::partitions::validate(&tx)?;
         if tx.prepare("PRAGMA foreign_key_check")?.query([])?.next()?.is_some() { return Err(invalid()); }
+        if legacy {
+            // 旧导出缺少账户和 MFA/SSH 的授权关系。保留原引用供重新配置，避免推断授权。
+            let mut profiles = tx.prepare(
+                "SELECT id FROM server_login_profiles WHERE COALESCE(linked_login_id, '') <> ''
+                 AND (COALESCE(linked_totp_id, '') <> '' OR COALESCE(linked_ssh_key_id, '') <> '')",
+            )?;
+            let ids = profiles.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for id in ids {
+                crate::associations::disable_profile(&tx, &id, "旧明文备份缺少账户关联，请重新配置连接")?;
+            }
+        }
         tx.execute("DELETE FROM sync_state WHERE key='applying'", [])?;
         crate::mark_restore_dirty(&tx)?;
         tx.commit()?;

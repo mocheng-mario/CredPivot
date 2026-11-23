@@ -22,7 +22,11 @@ async function setup(onPost) {
         ports.push(port); return port;
       }},
     tabs: {onRemoved: event()},
-    storage: {session: {
+    alarms: {create() {}, onAlarm: event()},
+    storage: {onChanged: event(), local: {
+      // 本测试只模拟 Native Host 请求，站点设置不可用时后台应跳过报告。
+      get: async () => { throw new Error('local storage unavailable'); },
+    }, session: {
       get: async key => key == null ? {...storage} : {[key]: storage[key]},
       set: async values => Object.assign(storage, values),
       remove: async keys => { for (const key of Array.isArray(keys) ? keys : [keys]) delete storage[key]; },
@@ -31,12 +35,17 @@ async function setup(onPost) {
   const context = vm.createContext({chrome, crypto: {randomUUID}, URL, console,
     setTimeout: fn => { const id = ++timerId; timers.set(id, fn); return id; },
     clearTimeout: id => timers.delete(id), setInterval: fn => { intervals.push(fn); return intervals.length; }});
-  const source = await readFile(new URL('../apps/chrome-extension/background.js', import.meta.url), 'utf8');
-  const module = new vm.SourceTextModule(source + '\nexport {sendNative, sendNativeOnce, inflight};', {context});
-  await module.link(specifier => {
-    const names = specifier.includes('fill_flow') ? ['runFillLoginOnTab','runFillOtpFromVaultOnTab','runOtpFillOnTab','requestPageContext'] :
-      ['handlePasskey','cancelPasskey','passkeySiteState','setPasskeySiteState','syncPasskeyScripts'];
-    return new vm.SyntheticModule(names, function() { for (const name of names) this.setExport(name, () => {}); }, {context});
+  const entry = new URL('../apps/chrome-extension/background.js', import.meta.url);
+  const source = await readFile(entry, 'utf8');
+  const module = new vm.SourceTextModule(source + '\nexport {sendNative, sendNativeOnce, inflight};', {context, identifier: entry.href});
+  const imports = new Map();
+  await module.link((specifier, parent) => {
+    const url = new URL(specifier, parent.identifier);
+    if (!imports.has(url.href)) {
+      imports.set(url.href, readFile(url, 'utf8').then(body =>
+        new vm.SourceTextModule(body, {context, identifier: url.href})));
+    }
+    return imports.get(url.href);
   });
   await module.evaluate();
   return {api: module.namespace, ports, timers, intervals, chrome,

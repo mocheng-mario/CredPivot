@@ -135,8 +135,8 @@ fn read_vault_uuid_from_dir(vault_dir: &Path) -> Result<Uuid> {
     Uuid::parse_str(id).map_err(|_| CoreError::format("vault_id uuid"))
 }
 
-/// 一致性副本：checkpoint 后通过 backup API 导出（避免复制 WAL 中的打开态文件）。
-pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>> {
+/// 通过 SQLite backup API 复制库，包含已提交到 WAL 的数据。
+fn backup_database(vault_dir: &Path, vmk: &[u8; 32], target: &Path) -> Result<Connection> {
     let path = db_path(vault_dir);
     let vault_id = read_vault_uuid_from_dir(vault_dir)?;
     let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
@@ -144,8 +144,7 @@ pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>
     src.execute_batch("PRAGMA wal_checkpoint(FULL);")
         .map_err(|e| CoreError::io(e.to_string()))?;
 
-    let tmp = tempfile::NamedTempFile::new().map_err(|e| CoreError::io(e.to_string()))?;
-    let mut dest = Connection::open(tmp.path()).map_err(|e| CoreError::io(e.to_string()))?;
+    let mut dest = Connection::open(target).map_err(|e| CoreError::io(e.to_string()))?;
     apply_cipher_key(&mut dest, &key)?;
     let backup = Backup::new(&src, &mut dest).map_err(|e| CoreError::io(e.to_string()))?;
     backup
@@ -153,6 +152,23 @@ pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>
         .map_err(|e| CoreError::io(e.to_string()))?;
 
     drop(backup);
+    Ok(dest)
+}
+
+pub(crate) fn copy_database_for_migration(
+    source: &Path,
+    target: &Path,
+    vmk: &[u8; 32],
+) -> Result<()> {
+    let dest = backup_database(source, vmk, &db_path(target))?;
+    dest.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
+}
+
+/// 一致性副本，用于不包含本机状态的导出和恢复点。
+pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>> {
+    let tmp = tempfile::NamedTempFile::new().map_err(|e| CoreError::io(e.to_string()))?;
+    let dest = backup_database(vault_dir, vmk, tmp.path())?;
     // 删除后重写副本，避免本机使用痕迹残留在导出数据库的空闲页中。
     dest.execute_batch("PRAGMA secure_delete=ON;")?;
     dest.execute("DELETE FROM local_usage", [])?;

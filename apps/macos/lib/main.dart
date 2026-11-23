@@ -88,9 +88,17 @@ class _VaultHomePageState extends State<VaultHomePage> {
   String _log = tr('vault.build.text');
   String _operationMessage = '';
   String _pendingRecoveryKey = '';
+  String? _pendingRecoveryVaultId;
 
-  void _retainRecoveryKey(String key) {
-    if (mounted) setState(() => _pendingRecoveryKey = key);
+  bool get _hasPendingRecoveryKey =>
+      _pendingRecoveryKey.isNotEmpty &&
+      (_pendingRecoveryVaultId == null || _pendingRecoveryVaultId == _status['vault_id']);
+
+  void _retainRecoveryKey(String key, {String? vaultId}) {
+    if (mounted) setState(() {
+      _pendingRecoveryKey = key;
+      _pendingRecoveryVaultId = key.isEmpty ? null : vaultId ?? (_status['vault_id'] as String?);
+    });
   }
   final _password = TextEditingController();
   final _passwordFocus = FocusNode();
@@ -500,6 +508,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
       final usedTemplate = _createTemplate != null;
       final created = await AgentBridge.vaultCreate(pw, template: _createTemplate);
       final recovery = created.recoveryKey;
+      _retainRecoveryKey(recovery, vaultId: created.vaultId);
       _createTemplate = null;
       if (created.templateFailed) {
         _appendLog(tr('sync.template.applyFailed'));
@@ -519,19 +528,22 @@ class _VaultHomePageState extends State<VaultHomePage> {
         hostNameError = e;
       }
       await _refreshStatus();
-      if (!mounted) return;
-      final session = await AgentBridge.clipboardSession();
-      if (!mounted) return;
-      await showDialog<void>(
+      final session = _status['vault_lock_generation'];
+      if (!mounted || !_unlocked || !_hasPendingRecoveryKey ||
+          (created.lockGeneration != null && created.lockGeneration != session)) {
+        if (hostNameError != null) throw hostNameError;
+        return;
+      }
+      final acknowledged = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const LText('vault.createVault.text.item3'),
           content: SelectableText(recovery),
           actions: [
-            TextButton(
+            if (session is num) TextButton(
               onPressed: () async {
                 try {
-                  await AgentBridge.copyConcealed(recovery, session: session);
+                  await AgentBridge.copyConcealed(recovery, session: session.toInt());
                 } catch (error) { vaultMessage(ctx, error); return; }
                 if (ctx.mounted) {
                   ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: LText('common.copied')));
@@ -539,10 +551,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
               },
               child: const LText('common.copy'),
             ),
-            FilledButton(onPressed: () => Navigator.pop(ctx), child: const LText('vault.createVault.text.item4')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const LText('vault.createVault.text.item4')),
           ],
         ),
       );
+      if (acknowledged == true && _pendingRecoveryKey == recovery) _retainRecoveryKey('');
       if (hostNameError != null) throw hostNameError;
     });
   }
@@ -808,7 +821,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   Widget _transferPage() => VaultTransferPage(
     unlocked: _unlocked,
     busy: _busy,
-    pendingRecoveryKey: _pendingRecoveryKey.isNotEmpty,
+    pendingRecoveryKey: _hasPendingRecoveryKey,
     onRecoveryKey: _retainRecoveryKey,
     onChanged: _refreshStatus,
     onVaultSwitched: () {
@@ -945,7 +958,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
                           )),
                         ),
                       ),
-                    if (_pendingRecoveryKey.isNotEmpty)
+                    if (_hasPendingRecoveryKey)
                       Padding(padding: const EdgeInsets.symmetric(horizontal: 24), child: Card(child: Padding(
                         padding: const EdgeInsets.all(12), child: Column(mainAxisSize: MainAxisSize.min, children: [
                           LText(_unlocked ? 'vaultTools.maintenance.saveKey' : 'vaultTools.maintenance.pendingKey'),
@@ -1276,7 +1289,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
               child: Wrap(spacing: 10, runSpacing: 10, children: [
                 for (final tool in [VaultTransferTool.verifyRecovery, VaultTransferTool.resetRecovery])
                   OutlinedButton(
-                    onPressed: _busy || (_pendingRecoveryKey.isNotEmpty && tool == VaultTransferTool.resetRecovery)
+                    onPressed: _busy || (_hasPendingRecoveryKey && tool == VaultTransferTool.resetRecovery)
                       ? null : () => _run(tr(tool.label), () async {
                         await showVaultTransferTool(context, tool, onRecoveryKey: _retainRecoveryKey);
                         await _refreshStatus();

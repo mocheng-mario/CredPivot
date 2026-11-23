@@ -83,7 +83,8 @@ pub use vault_db::VaultDatabase;
 pub use vault_init::{create_vault_config, NewVaultMaterial};
 pub use vault_pipeline::{
     bootstrap_vault_dir, change_master_password_in_dir, clone_vault_to_empty_dir,
-    ensure_empty_target, export_ovb_from_dir, recover_ovb_to_dir, recover_restore_point_to_dir,
+    copy_vault_for_migration, ensure_empty_target, export_ovb_from_dir, recover_ovb_to_dir,
+    recover_restore_point_to_dir,
     seal_ovb_settings, open_ovb_settings,
     security_rebuild_in_dir, reset_recovery_key_in_dir, RecoveryUnlock,
 };

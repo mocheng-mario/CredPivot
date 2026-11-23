@@ -1,11 +1,11 @@
 use crate::error::{AgentError, Result};
 use credpivot_core::{
-    bootstrap_vault_dir, change_master_password_in_dir, clone_vault_to_empty_dir,
+    bootstrap_vault_dir, change_master_password_in_dir, copy_vault_for_migration,
     create_restore_point_for_risky_op, export_ovb_from_dir, list_restore_points,
     mark_local_restore_verified, mark_ovb_decrypt_verified, mark_ovb_export_verified,
     mark_recovery_key_verified, parse_ovb_with_aad, parse_recovery_display, read_vault_json,
     recover_ovb_to_dir, FORMAT_MAJOR, SlotType,
-    recover_restore_point_to_dir, security_rebuild_in_dir, RecoveryUnlock, VaultDatabase, VMK_LEN,
+    recover_restore_point_to_dir, security_rebuild_in_dir, RecoveryUnlock, SshKeyRecord, VaultDatabase, VMK_LEN,
 };
 use std::path::Path;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -168,11 +168,15 @@ impl VaultSession {
         let rec = db
             .default_ssh()
             .map_err(|e| AgentError::Vault(e.to_string()))?;
+        self.apply_ssh_identity(rec);
+        Ok(())
+    }
+
+    fn apply_ssh_identity(&mut self, rec: Option<SshKeyRecord>) {
         self.ssh_signing_key_id = rec.as_ref().map(|key| key.id.clone());
         self.ssh_signing_key_comment = rec.as_ref().map(|key| key.public_openssh.splitn(3,' ').nth(2).unwrap_or("").to_string()).unwrap_or_default();
         self.ssh_authorization.clear();
         self.ssh_signing_key = rec.map(|key| SigningKey::from_bytes(&key.seed));
-        Ok(())
     }
 
     pub fn vault_exists(&self) -> bool {
@@ -307,7 +311,7 @@ impl VaultSession {
         Ok(())
     }
 
-    pub fn create_vault(&mut self, password: &str) -> Result<String> {
+    pub fn create_vault(&mut self, password: &str) -> Result<(String, String)> {
         if self.vault_dir.exists() {
             let mut empty = true;
             if let Ok(rd) = std::fs::read_dir(&self.vault_dir) {
@@ -334,7 +338,7 @@ impl VaultSession {
         self.unlocked = true;
         self.touch_activity();
         crate::diagnostics::info("vault", "created and unlocked");
-        Ok(material.recovery_display)
+        Ok((material.recovery_display, material.config.vault_id))
     }
 
     pub fn unlock_password(&mut self, password: &str) -> Result<()> {
@@ -945,28 +949,22 @@ impl VaultSession {
             return Err(AgentError::Locked);
         }
         let vmk = self.vmk.as_ref().ok_or_else(|| AgentError::Vault("vmk not available".into()))?;
-        if let Some(db) = self.db.as_ref() {
-            create_restore_point_for_risky_op(&self.vault_dir, &**vmk, db.conn())
-                .map_err(|e| AgentError::Vault(e.to_string()))?;
-        }
-        let previous_dir = self.vault_dir.clone();
-        self.db = None;
-        if let Err(e) = clone_vault_to_empty_dir(&self.vault_dir, Path::new(target_dir), vmk) {
-            self.attach_database()?;
-            return Err(AgentError::Vault(e.to_string()));
-        }
-        self.vault_dir = PathBuf::from(target_dir);
-        if let Err(e) = crate::paths::persist_active_vault_dir(&self.vault_dir) {
-            self.vault_dir = previous_dir;
-            self.attach_database()?;
-            return Err(AgentError::Vault(e.to_string()));
-        }
-        if let Err(e) = self.attach_database() {
-            self.vault_dir = previous_dir;
-            let _ = crate::paths::persist_active_vault_dir(&self.vault_dir);
-            self.attach_database()?;
-            return Err(e);
-        }
+        let db = self.db.as_ref().ok_or_else(|| AgentError::Vault("database not attached".into()))?;
+        create_restore_point_for_risky_op(&self.vault_dir, vmk, db.conn())
+            .map_err(|e| AgentError::Vault(e.to_string()))?;
+        let target_dir = PathBuf::from(target_dir);
+        copy_vault_for_migration(&self.vault_dir, &target_dir, vmk)
+            .map_err(|e| AgentError::Vault(e.to_string()))?;
+        let target_dir = target_dir.canonicalize().map_err(|e| AgentError::Vault(e.to_string()))?;
+        let target_db = VaultDatabase::open(&target_dir, vmk)
+            .map_err(|e| AgentError::Vault(e.to_string()))?;
+        let ssh_identity = target_db.default_ssh().map_err(|e| AgentError::Vault(e.to_string()))?;
+        crate::paths::persist_active_vault_dir(&target_dir)
+            .map_err(|e| AgentError::Vault(e.to_string()))?;
+        // 目标库和默认 SSH 身份均读取成功后，才持久化并切换工作库。
+        self.vault_dir = target_dir;
+        self.db = Some(target_db);
+        self.apply_ssh_identity(ssh_identity);
         Ok(())
     }
 

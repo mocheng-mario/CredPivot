@@ -31,6 +31,41 @@ fn cleanup_failed_target(dir: &Path) {
     }
 }
 
+fn publish_vault_to_empty_dir(
+    target: &Path,
+    prepare: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    // CLI 允许通过 "." 选中当前目录；发布时需要真实目录名。
+    let target_path;
+    let target = if target.file_name().is_none() {
+        target_path = target.canonicalize().map_err(|e| CoreError::io(e.to_string()))?;
+        target_path.as_path()
+    } else {
+        target
+    };
+    ensure_empty_target(target)?;
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| CoreError::io(e.to_string()))?;
+    let temporary = tempfile::Builder::new().prefix(".credpivot-vault-").tempdir_in(parent)
+        .map_err(|e| CoreError::io(e.to_string()))?;
+    let staging = temporary.path().join("vault");
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&staging).map_err(|e| CoreError::io(e.to_string()))?;
+    prepare(&staging)?;
+    sync_rebuilt_directory(&staging)?;
+    ensure_empty_target(target)?;
+    // rename 拒绝覆盖非空目录；失败清理只涉及本次创建的临时目录。
+    fs::rename(&staging, target).map_err(|e| CoreError::io(e.to_string()))?;
+    let _ = fs::File::open(parent).and_then(|file| file.sync_all());
+    Ok(())
+}
+
 /// 在空目录创建 Vault（vault.json + SQLCipher vault.db）。
 pub fn bootstrap_vault_dir(dir: &Path, master_password: &str) -> Result<NewVaultMaterial> {
     ensure_empty_target(dir)?;
@@ -106,24 +141,17 @@ fn unlock_vmk_from_ovb_slots(
     }
 }
 
-/// 从 OVB 恢复到新的空目录：解密 → 校验 → 落盘（失败则删除目标目录）。
+/// 解密和校验成功后才将完整保险库发布到目标目录。
 pub fn recover_ovb_to_dir(ovb_bytes: &[u8], target_dir: &Path, unlock: RecoveryUnlock) -> Result<()> {
-    ensure_empty_target(target_dir)?;
-    let outcome = (|| {
+    publish_vault_to_empty_dir(target_dir, |staging| {
         let (header, aad, ciphertext) = parse_ovb_with_aad(ovb_bytes)?;
         let vmk = unlock_vmk_from_ovb_slots(&header.slots, &header.vault_id, &unlock)?;
         let plain = decrypt_snapshot(&*vmk, &header, &aad, &ciphertext)?;
-        fs::create_dir_all(target_dir).map_err(|e| CoreError::io(e.to_string()))?;
-        unpack_snapshot_to_dir(&plain, target_dir, &vmk)?;
-        let cfg = read_vault_json(target_dir)?;
+        unpack_snapshot_to_dir(&plain, staging, &vmk)?;
+        let cfg = read_vault_json(staging)?;
         cfg.verify_mac(&*vmk)?;
-        local_db::verify_database(target_dir, &*vmk)?;
-        Ok(())
-    })();
-    if outcome.is_err() {
-        cleanup_failed_target(target_dir);
-    }
-    outcome
+        local_db::verify_database(staging, &*vmk)
+    })
 }
 
 /// 改主密码并原子写回 vault.json（M1-4 崩溃恢复入口）。
@@ -150,20 +178,37 @@ pub fn clone_vault_to_empty_dir(
     target_dir: &Path,
     vmk: &Zeroizing<[u8; 32]>,
 ) -> Result<()> {
-    ensure_empty_target(target_dir)?;
-    let outcome = (|| {
+    publish_vault_to_empty_dir(target_dir, |staging| {
         let snapshot = pack_snapshot_from_dir(source_dir, vmk)?;
-        fs::create_dir_all(target_dir).map_err(|e| CoreError::io(e.to_string()))?;
-        unpack_snapshot_to_dir(&snapshot, target_dir, vmk)?;
-        let cfg = read_vault_json(target_dir)?;
+        unpack_snapshot_to_dir(&snapshot, staging, vmk)?;
+        let cfg = read_vault_json(staging)?;
         cfg.verify_mac(&*vmk)?;
-        local_db::verify_database(target_dir, &*vmk)?;
+        local_db::verify_database(staging, &*vmk)
+    })
+}
+
+/// 迁移当前工作库需要保留设备同步状态、使用记录及本地备份。
+pub fn copy_vault_for_migration(
+    source: &Path,
+    target: &Path,
+    vmk: &[u8; 32],
+) -> Result<()> {
+    publish_vault_to_empty_dir(target, |staging| {
+        let source_path = source.canonicalize().map_err(|e| CoreError::io(e.to_string()))?;
+        let staged_path = staging.canonicalize().map_err(|e| CoreError::io(e.to_string()))?;
+        if staged_path.starts_with(source_path) {
+            return Err(CoreError::format("migration target is inside the current vault"));
+        }
+        let config = read_vault_json(source)?;
+        config.verify_mac(vmk)?;
+        write_vault_json_atomic(staging, &config)?;
+        local_db::copy_database_for_migration(source, staging, vmk)?;
+        local_db::verify_database(staging, vmk)?;
+        preserve_restore_points_from_backup(source, staging)?;
+        preserve_sync_backups(source, staging)?;
+        copy_backup_directories(source, staging, "upgrade-backups")?;
         Ok(())
-    })();
-    if outcome.is_err() {
-        cleanup_failed_target(target_dir);
-    }
-    outcome
+    })
 }
 
 /// M3-3：从 `restore-points/<ts>/` 恢复到新的空目录。
@@ -174,32 +219,26 @@ pub fn recover_restore_point_to_dir(
     vmk: &Zeroizing<[u8; 32]>,
     vault_json_source: Option<&Path>,
 ) -> Result<()> {
-    ensure_empty_target(target_dir)?;
     let vault_json = restore_point_dir.join("vault.json");
     let vault_db = restore_point_dir.join(local_db::DB_FILENAME);
     if !vault_json.is_file() || !vault_db.is_file() {
         return Err(CoreError::format("invalid restore point"));
     }
-    let outcome = (|| {
-        fs::create_dir_all(target_dir).map_err(|e| CoreError::io(e.to_string()))?;
+    publish_vault_to_empty_dir(target_dir, |staging| {
         let json_src = vault_json_source
             .filter(|p| p.is_file())
             .unwrap_or(&vault_json);
-        fs::copy(json_src, target_dir.join("vault.json"))
+        fs::copy(json_src, staging.join("vault.json"))
             .map_err(|e| CoreError::io(e.to_string()))?;
-        fs::copy(&vault_db, target_dir.join(local_db::DB_FILENAME))
+        fs::copy(&vault_db, staging.join(local_db::DB_FILENAME))
             .map_err(|e| CoreError::io(e.to_string()))?;
-        let cfg = read_vault_json(target_dir)?;
+        let cfg = read_vault_json(staging)?;
         cfg.verify_mac(&*vmk)?;
-        local_db::verify_database(target_dir, &*vmk)?;
-        let restored = local_db::open_database(target_dir, vmk)?;
+        local_db::verify_database(staging, &*vmk)?;
+        let restored = local_db::open_database(staging, vmk)?;
         crate::sync::disconnect(&restored)?;
         Ok(())
-    })();
-    if outcome.is_err() {
-        cleanup_failed_target(target_dir);
-    }
-    outcome
+    })
 }
 
 /// M3-5：在独立 staging 目录完成 VMK 轮换与配置重写，校验通过后切换；生成新恢复密钥。
@@ -371,17 +410,20 @@ fn sync_rebuilt_directory(directory: &Path) -> Result<()> {
 }
 
 fn preserve_restore_points_from_backup(backup: &Path, active: &Path) -> Result<()> {
-    use crate::restore_point::RESTORE_POINTS_DIR;
-    let src = backup.join(RESTORE_POINTS_DIR);
+    copy_backup_directories(backup, active, crate::restore_point::RESTORE_POINTS_DIR)
+}
+
+fn copy_backup_directories(backup: &Path, active: &Path, name: &str) -> Result<()> {
+    let src = backup.join(name);
     if !src.is_dir() {
         return Ok(());
     }
-    let dst = active.join(RESTORE_POINTS_DIR);
+    let dst = active.join(name);
     std::fs::create_dir_all(&dst).map_err(|e| CoreError::io(e.to_string()))?;
     for entry in std::fs::read_dir(&src).map_err(|e| CoreError::io(e.to_string()))? {
         let entry = entry.map_err(|e| CoreError::io(e.to_string()))?;
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().map_err(|e| CoreError::io(e.to_string()))?.is_dir() {
             continue;
         }
         let name = entry.file_name();

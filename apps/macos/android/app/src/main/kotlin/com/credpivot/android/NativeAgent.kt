@@ -7,8 +7,12 @@ import java.util.concurrent.atomic.AtomicReference
 internal class AgentFailure(val code: String, override val message: String, val details: Any? = null) : Exception(message)
 
 internal object NativeAgent {
-    private val activeUiOwners = AtomicReference<Set<String>>(emptySet())
-    private val requestOwner = ThreadLocal<String>()
+    private class UiOwner(val id: String)
+    private data class UiSessions(val owners: Map<String, UiOwner> = emptyMap(), val lockGeneration: Long = 0)
+
+    private val uiSessions = AtomicReference(UiSessions())
+    private val requestOwner = ThreadLocal<UiOwner>()
+    private var appliedLockGeneration = 0L
     init { System.loadLibrary("credpivot_android") }
     fun initialize(directory: String, temporary: String): Int = initializeWithDeviceName(
         directory, temporary, "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
@@ -20,34 +24,62 @@ internal object NativeAgent {
     private external fun request(body: ByteArray): ByteArray?
 
     // 多窗口下 App 和系统凭据页可能同时可见，共享保险库，但各自保留请求有效期。
-    fun activateUiSession(owner: String) { activeUiOwners.updateAndGet { it + owner } }
+    fun activateUiSession(owner: String) {
+        uiSessions.updateAndGet { state ->
+            if (owner in state.owners) state
+            else state.copy(owners = state.owners + (owner to UiOwner(owner)))
+        }
+    }
 
-    fun deactivateUiSession(owner: String) {
-        activeUiOwners.updateAndGet { it - owner }
+    fun deactivateUiSession(owner: String, lockWhenLast: Boolean = true) {
+        uiSessions.updateAndGet { state ->
+            if (owner !in state.owners) state
+            else {
+                val remaining = state.owners - owner
+                // 保留全部窗口曾退出的事实，即使后台锁执行前已有窗口重新进入。
+                val generation = if (remaining.isEmpty() && lockWhenLast) state.lockGeneration + 1 else state.lockGeneration
+                UiSessions(remaining, generation)
+            }
+        }
     }
 
     /** 绑定当前工作线程，不因切换到另一个 CredPivot 页面主动锁库。 */
     @Synchronized fun claimUiSession(owner: String) {
-        if (owner !in activeUiOwners.get()) throw AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
-        requestOwner.set(owner)
+        val state = uiSessions.get()
+        val session = state.owners[owner] ?: throw uiSessionEnded()
+        applyPendingLock(state.lockGeneration)
+        if (!isActive(session)) throw uiSessionEnded()
+        requestOwner.set(session)
     }
 
     @Synchronized fun lockUiSession(owner: String) {
-        // 旧窗口的退出不能锁定仍在前台使用的 App 或凭据页。
-        if (activeUiOwners.get().isEmpty() && isRunning() == 1) lockAgent()
-        if (requestOwner.get() == owner) requestOwner.remove()
+        try {
+            applyPendingLock(uiSessions.get().lockGeneration)
+        } finally {
+            if (requestOwner.get()?.id == owner) requestOwner.remove()
+        }
     }
 
-    private fun lockAgent() { payload(JSONObject(exchange("{\"type\":\"lock\"}"))) }
+    private fun applyPendingLock(generation: Long) {
+        if (generation == appliedLockGeneration) return
+        if (isRunning() == 1) payload(JSONObject(exchange("{\"type\":\"lock\"}")))
+        appliedLockGeneration = generation
+    }
+
+    private fun isActive(owner: UiOwner) = uiSessions.get().owners[owner.id] === owner
+
+    private fun uiSessionEnded() = AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
 
     @Synchronized fun raw(body: String): String {
-        val owner = requestOwner.get()
-        if (owner == null || owner !in activeUiOwners.get()) throw AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
+        val owner = requestOwner.get() ?: throw uiSessionEnded()
+        val state = uiSessions.get()
+        if (state.owners[owner.id] !== owner) throw uiSessionEnded()
+        applyPendingLock(state.lockGeneration)
+        if (!isActive(owner)) throw uiSessionEnded()
         val response = exchange(body)
-        if (owner !in activeUiOwners.get()) {
-            // 丢弃已退出页面的结果；所有 CredPivot 窗口均退出时再清除保险库授权。
-            lockUiSession(owner)
-            throw AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
+        if (!isActive(owner)) {
+            lockUiSession(owner.id)
+            throw uiSessionEnded()
         }
         return response
     }

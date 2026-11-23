@@ -33,7 +33,8 @@ function selectedAccount() {
 }
 
 function passwordAccounts() {
-  return candidates.filter((row) => row.password_fill_allowed !== false);
+  const rows = captured?.fromPrompt ? captured.accounts : candidates;
+  return rows.filter((row) => row.password_fill_allowed !== false);
 }
 
 function setStatus(message, state = "idle") {
@@ -532,9 +533,9 @@ async function saveCaptured() {
   setBusy(true);
   setStatus("正在保存…", "pending");
   try {
-    await getTargetTab();
+    if (!value.fromPrompt) await getTargetTab();
     const response = value.fromPrompt
-      ? await chrome.runtime.sendMessage({type: "save_prompt_commit", offer_id: value.offerId, update, username, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId})
+      ? await chrome.runtime.sendMessage({type: "save_prompt_commit", tab_id: value.tabId, offer_id: value.offerId, update, username, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId})
       : await chrome.runtime.sendMessage({ type: update ? "update_credential" : "save_credential", tab_id: value.tabId, document_id: value.documentId, username, password: value.password, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId });
     if (!response?.ok) { showError(response); return; }
     const saved = response.payload?.credential;
@@ -560,9 +561,9 @@ async function saveCaptured() {
 async function leaveSavePage() {
   if (busy) return;
   const saved = !$("saveResult").hidden;
-  const offerId = captured?.fromPrompt ? captured.offerId : null;
+  const offer = captured?.fromPrompt ? captured : null;
   clearCapturedForm();
-  if (offerId && !saved) await chrome.runtime.sendMessage({type:"save_prompt_dismiss", offer_id: offerId}).catch(() => {});
+  if (offer && !saved) await chrome.runtime.sendMessage({type:"save_prompt_dismiss", tab_id:offer.tabId, offer_id:offer.offerId}).catch(() => {});
   setSavePage(false);
   if (!saved) {
     setStatus("已取消保存。");
@@ -596,7 +597,7 @@ $("saveBack").addEventListener("click", leaveSavePage);
 $("saveDone").addEventListener("click", leaveSavePage);
 $("saveMute").addEventListener("click", async () => {
   if (busy || !captured?.fromPrompt) return;
-  const response = await chrome.runtime.sendMessage({type:"save_prompt_mute", offer_id: captured.offerId});
+  const response = await chrome.runtime.sendMessage({type:"save_prompt_mute", tab_id:captured.tabId, offer_id:captured.offerId});
   if (!response?.ok) { setStatus(response?.message || "设置失败", "error"); return; }
   clearCapturedForm();
   setSavePage(false);
@@ -605,7 +606,7 @@ $("saveMute").addEventListener("click", async () => {
 window.addEventListener("pagehide", () => {
   disposeGenerator?.();
   if (captured?.fromPrompt && $("saveResult").hidden) {
-    chrome.runtime.sendMessage({type:"save_prompt_dismiss", offer_id: captured.offerId}).catch(() => {});
+    chrome.runtime.sendMessage({type:"save_prompt_dismiss", tab_id:captured.tabId, offer_id:captured.offerId}).catch(() => {});
   }
 });
 
@@ -742,20 +743,20 @@ async function loadHome() {
   }
 }
 async function offerPendingSave() {
-  if (captured || !$("generatorPage").hidden) return;
-  const pending = await chrome.runtime.sendMessage({type:"save_prompt_status"});
+  if (!targetTab?.id || captured || !$("generatorPage").hidden) return;
+  const pending = await chrome.runtime.sendMessage({type:"save_prompt_status", tab_id:targetTab.id, include_candidates:ready});
   const offer = pending?.offer;
   if (!offer || captured || !$("generatorPage").hidden) return;
   if (!ready) {
     setStatus(offer.kind === "update" ? "有一份待更新的密码。请先连接，再确认保存。" : "有一份待保存的密码。请先连接，再确认保存。", "warning");
     return;
   }
-  captured = {offerId: offer.offer_id, origin: offer.origin, username: offer.username || "", password: "", fromPrompt: true, documentId: "prompt", tabId: targetTab?.id};
+  const accounts = pending.candidates ?? [];
+  captured = {offerId: offer.offer_id, origin: offer.origin, username: offer.username || "", password: "", fromPrompt: true, tabId: targetTab.id, accounts};
   if (offer.kind === "update" && offer.credential_id) {
-    if (!candidates.some((row) => row.id === offer.credential_id)) {
-      candidates.push({id: offer.credential_id, username: offer.username || "", current_revision: offer.expected_revision || "", password_fill_allowed: true, display_name: "", partition_name: ""});
+    if (!accounts.some((row) => row.id === offer.credential_id)) {
+      accounts.push({id: offer.credential_id, username: offer.username || "", current_revision: offer.expected_revision || "", password_fill_allowed: true, display_name: "", partition_name: ""});
     }
-    selectedId = offer.credential_id;
     saveMode = "update";
   }
   const listed = await chrome.runtime.sendMessage({type:"list_partitions"});

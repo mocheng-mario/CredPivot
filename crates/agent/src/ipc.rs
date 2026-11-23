@@ -1152,12 +1152,18 @@ async fn handle_request_inner(
             }
             let mut vault = st.vault.lock().await;
             match vault.create_vault(&password) {
-                Ok(recovery_display) => {
+                Ok((recovery_display, vault_id)) => {
                     let template_failed = template.as_ref().is_some_and(|template| template.apply().is_err());
                     if template.is_some() && !template_failed {
                         vault.apply_settings(credpivot_core::effective_app_settings());
                     }
-                    AgentResponse::ok(json!({"created":true,"recovery_key":recovery_display,"template_failed":template_failed}))
+                    AgentResponse::ok(json!({
+                        "created": true,
+                        "recovery_key": recovery_display,
+                        "template_failed": template_failed,
+                        "vault_id": vault_id,
+                        "vault_lock_generation": crate::paths::read_vault_lock_generation(),
+                    }))
                 }
                 Err(e) => AgentResponse::err("vault_create", e.to_string()),
             }

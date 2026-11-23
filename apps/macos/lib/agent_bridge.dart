@@ -258,14 +258,21 @@ class AgentBridge {
     return await _channel.invokeMethod<bool>('authenticateTouchId', reason) ?? false;
   }
 
-  static Future<({String recoveryKey, bool templateFailed})> vaultCreate(String password, {Map<String, dynamic>? template}) async {
+  static Future<({String recoveryKey, bool templateFailed, String? vaultId, int? lockGeneration})> vaultCreate(
+    String password, {Map<String, dynamic>? template}
+  ) async {
     final resp = await request({
       'type': template == null ? 'vault_create' : 'vault_create_from_template',
       'password': password,
       if (template != null) 'template': template,
     });
     final payload = payloadOf(resp);
-    return (recoveryKey: payload['recovery_key'] as String? ?? '', templateFailed: payload['template_failed'] == true);
+    return (
+      recoveryKey: payload['recovery_key'] as String? ?? '',
+      templateFailed: payload['template_failed'] == true,
+      vaultId: payload['vault_id'] as String?,
+      lockGeneration: (payload['vault_lock_generation'] as num?)?.toInt(),
+    );
   }
 
   static Future<Map<String, dynamic>> syncHostInfo() async =>
