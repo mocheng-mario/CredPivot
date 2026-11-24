@@ -103,7 +103,8 @@ fn ensure_app() -> Result<(), String> {
     }
     let info = Command::new("/usr/bin/plutil").args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
         .arg(app.join("Contents/Info.plist")).output().map_err(|_| "无法检查 CredPivot App")?;
-    if !info.status.success() || String::from_utf8_lossy(&info.stdout).trim() != "com.credpivot.macos" {
+    let bundle_id = if credpivot_agent::MACOS_DEBUG_BUILD { "com.credpivot.macos.debug" } else { "com.credpivot.macos" };
+    if !info.status.success() || String::from_utf8_lossy(&info.stdout).trim() != bundle_id {
         return Err("记录的 App 无效，请重新打开 CredPivot App".into());
     }
     eprintln!("正在启动 CredPivot…");

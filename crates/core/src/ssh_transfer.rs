@@ -31,11 +31,13 @@ pub(crate) fn import_key_in_partition(conn: &Connection, partition_id: &str, lab
         .ed25519()
         .ok_or_else(|| CoreError::format("仅支持 Ed25519 私钥"))?;
     let seed = Zeroizing::new(pair.private.to_bytes());
+    let imported_comment = crate::repo_m2::validate_ssh_public_comment(key.comment()).unwrap_or_default();
+    let comment = if imported_comment.is_empty() { label.trim() } else { imported_comment };
     let public = crate::format_ssh_ed25519_openssh(
         ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()
             .as_bytes(),
-        label.trim(),
+        comment,
     );
     // 相同密钥不能重复导入，也不能泄漏已有私钥。
     let existing: i64 = conn.query_row(
@@ -46,7 +48,14 @@ pub(crate) fn import_key_in_partition(conn: &Connection, partition_id: &str, lab
     if existing > 0 {
         return Err(CoreError::format("密钥已存在，请检查凭据列表或回收站"));
     }
-    let rec = crate::repo_m2::insert_ssh_key_in_partition(conn, partition_id, label.trim(), &public, &seed, false, None)?;
+    let details = crate::credential_management::encode_ssh_details(crate::credential_management::ItemDetails {
+        ssh_git_identity: crate::ssh_git::GitCommitIdentity::from_comment(imported_comment),
+        ssh_public_comment_default: imported_comment.is_empty(),
+        ..Default::default()
+    })?;
+    let rec = crate::repo_m2::insert_ssh_key_with_details(
+        conn, partition_id, label.trim(), &public, &seed, false, None, &details,
+    )?;
     Ok(json!({"id":rec.id,"item_id":rec.item_id,"public_openssh":rec.public_openssh}))
 }
 pub fn export_key(conn: &Connection, id: &str, passphrase: &str) -> Result<Value> {

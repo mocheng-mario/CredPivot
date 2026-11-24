@@ -211,7 +211,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
 
 @MainActor private final class CredPivotWebDAV {
   static let shared = CredPivotWebDAV()
-  private let service = "io.credpivot.webdav"
+  private let service = AppDelegate.keychainService("io.credpivot.webdav")
   private var busy = false
   private var transfers: [UUID: WebDAVTransfer] = [:]
   private var generation = 0
@@ -1883,7 +1883,13 @@ final class CredPivotPlatform: NSObject {
     remember.state = .on
     if policy == "git_select" {
       for candidate in candidates {
-        picker.addItem(withTitle: "\(candidate["label"] as? String ?? "SSH") · \(candidate["partition"] as? String ?? "") · \(candidate["fingerprint"] as? String ?? "")")
+        var title = "\(candidate["label"] as? String ?? "SSH") · \(candidate["partition"] as? String ?? "") · \(candidate["fingerprint"] as? String ?? "")"
+        if let identity = candidate["commit_identity"] as? [String: Any],
+           let name = identity["name"] as? String, !name.isEmpty,
+           let email = identity["email"] as? String, !email.isEmpty {
+          title += " · \(name) <\(email)>"
+        }
+        picker.addItem(withTitle: title)
       }
       let accessory = NSStackView(views: [picker, remember])
       accessory.orientation = .vertical; accessory.alignment = .leading; accessory.spacing = 8
@@ -1911,6 +1917,9 @@ final class CredPivotPlatform: NSObject {
       } else if policy == "git_select" {
         alert.messageText = NativePresentation.tr("ssh.git.chooseTitle")
         alert.informativeText = NativePresentation.tr("ssh.git.chooseBody", arguments: ["repository": repository, "source": source])
+        if candidates.contains(where: { $0["commit_identity"] is [String: Any] }) {
+          alert.informativeText += "\n\n" + NativePresentation.tr("ssh.git.identity.remember")
+        }
         if reuseSeconds > 0 {
           alert.informativeText += "\n\n" + NativePresentation.tr("ssh.git.authorization.chooseReuse", arguments: ["minutes": String(reuseSeconds / 60)])
         }
@@ -2181,7 +2190,7 @@ final class CredPivotPlatform: NSObject {
         result(FlutterError(code: "sync.errors.locked", message: nil, details: nil)); return
       }
       var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "io.credpivot.google-drive", kSecAttrAccount as String: location,
+        kSecAttrService as String: AppDelegate.keychainService("io.credpivot.google-drive"), kSecAttrAccount as String: location,
         kSecUseDataProtectionKeychain as String: false]
       let status: OSStatus
       if call.method == "googleDriveReadToken" {
@@ -2223,10 +2232,10 @@ final class CredPivotPlatform: NSObject {
     case "clearLocalSecrets":
       LocalVaultUnlock.clearMaterial()
       let webdav: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "io.credpivot.webdav", kSecUseDataProtectionKeychain as String: false]
+        kSecAttrService as String: AppDelegate.keychainService("io.credpivot.webdav"), kSecUseDataProtectionKeychain as String: false]
       SecItemDelete(webdav as CFDictionary)
       var googleDrive = webdav
-      googleDrive[kSecAttrService as String] = "io.credpivot.google-drive"
+      googleDrive[kSecAttrService as String] = AppDelegate.keychainService("io.credpivot.google-drive")
       SecItemDelete(googleDrive as CFDictionary)
       if call.arguments as? String == "app", #available(macOS 13.0, *) {
         try? SMAppService.mainApp.unregister()
@@ -2693,8 +2702,7 @@ enum ExtensionGateCoordinator {
   }
 
   private static var pendingPath: URL {
-    FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".credpivot/extension_gate.pending")
+    AppDelegate.dataDirectory.appendingPathComponent("extension_gate.pending")
   }
 
   private static func consumePendingIfNeeded() {
@@ -2817,7 +2825,7 @@ enum AppPreferences {
 // MARK: - 本机解锁（Secure Enclave + 登录钥匙串，不依赖共享钥匙串 entitlement）
 
 enum LocalVaultUnlock {
-  private static let service = "com.credpivot.macos.local-unlock.v1"
+  private static let service = AppDelegate.keychainService("com.credpivot.macos.local-unlock.v1")
   private static let materialAccount = "encrypted-vmk"
   private static let policyAccount = "verification-policy"
   private(set) static var setupNotice = ""
@@ -2826,12 +2834,14 @@ enum LocalVaultUnlock {
     let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service, kSecUseDataProtectionKeychain as String: false]
     SecItemDelete(query as CFDictionary)
+    setupNotice = ""
+    // Debug 只清除自己的钥匙串记录，避免扫描 Release 仍在用的硬件密钥。
+    guard !AppDelegate.isDebugBuild else { return }
     // dataRepresentation 只是引用。安全芯片里的密钥要按本应用能访问的 Secure Enclave 项删除。
     let enclave: [String: Any] = [kSecClass as String: kSecClassKey,
       kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
       kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave]
     SecItemDelete(enclave as CFDictionary)
-    setupNotice = ""
   }
 
   static func enroll() {
@@ -3099,6 +3109,7 @@ final class TouchIdGate {
 /// 在本机目录删除之后撤销系统配置。Git 的原值事先记在目录外，删除失败时不会动它。
 enum AppIntegrationReset {
   static func undo() throws {
+    guard !AppDelegate.isDebugBuild else { return }
     try CredPivotGitSsh.applyResetCapture()
     if CredPivotGitSsh.status()["enabled"] as? Bool == true {
       _ = try CredPivotGitSsh.configure(enabled: false)
@@ -3149,10 +3160,7 @@ enum LoginItemRegistrar {
 
 enum ChromeHostInstaller {
   private static let hostName = "com.credpivot.chrome.m0"
-  private static let credPivotDir: URL = {
-    FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".credpivot", isDirectory: true)
-  }()
+  private static var credPivotDir: URL { AppDelegate.dataDirectory }
   // 按内容寻址安装：运行中的旧 Host 不会被原地覆盖，新连接读取新清单即可切换。
   private static var installedHostPath: URL {
     guard let bundled = Bundle.main.path(forResource: "credpivot-native-host", ofType: nil),
@@ -3187,6 +3195,9 @@ enum ChromeHostInstaller {
   }
 
   static func status() -> [String: Any] {
+    if AppDelegate.isDebugBuild {
+      return ["host_name": hostName, "message": NativePresentation.tr("native.debug.sharedIntegration")]
+    }
     let preference = LocalVaultUnlock.request(["type": "browser_extension_id"])
     let stored = preference?["chrome_extension_id"] as? String ?? ""
     let manifestId = manifestExtensionId()
@@ -3414,6 +3425,9 @@ enum ChromeHostInstaller {
   }
 
   static func install(extensionId: String?) -> [String: Any] {
+    guard !AppDelegate.isDebugBuild else {
+      return ["ok": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
+    }
     guard let input = extensionId?.trimmingCharacters(in: .whitespacesAndNewlines) else {
       return ["ok": false, "message": NativePresentation.tr("native.install.text")]
     }
@@ -3455,6 +3469,9 @@ enum ChromeHostInstaller {
   }
 
   static func installFirefoxHost() -> [String: Any] {
+    guard !AppDelegate.isDebugBuild else {
+      return ["ok": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
+    }
     guard let extensionId = firefoxExtensionId() else {
       return ["ok": false, "message": NativePresentation.tr("browser.firefox.idMissing")]
     }
@@ -3517,7 +3534,7 @@ enum ChromeHostInstaller {
 // Git 只接入 core.sshCommand；独立恢复 CLI 仍然单独分发。
 enum CredPivotGitSsh {
   private static let lock = NSRecursiveLock()
-  private static var directory: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".credpivot") }
+  private static var directory: URL { AppDelegate.dataDirectory }
   private static var record: URL { directory.appendingPathComponent("git-ssh-installation.json") }
   static func publicReference(_ id: String) throws -> URL {
     guard UUID(uuidString: id) != nil, LocalVaultUnlock.request(["type": "status"])?["unlocked"] as? Bool == true,
@@ -3554,6 +3571,7 @@ enum CredPivotGitSsh {
       .appendingPathComponent("Library/Application Support/CredPivot/pending-git-restore.json")
   }
   static func captureForReset() throws {
+    guard !AppDelegate.isDebugBuild else { return }
     if FileManager.default.fileExists(atPath: resetCaptureURL.path) { return }
     lock.lock(); defer { lock.unlock() }
     let value = try current(), stored = saved()
@@ -3566,6 +3584,7 @@ enum CredPivotGitSsh {
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: resetCaptureURL.path)
   }
   static func discardResetCapture() {
+    guard !AppDelegate.isDebugBuild else { return }
     try? FileManager.default.removeItem(at: resetCaptureURL)
   }
   static func applyResetCapture() throws {
@@ -3583,6 +3602,9 @@ enum CredPivotGitSsh {
     try? FileManager.default.removeItem(at: url)
   }
   static func status() -> [String: Any] {
+    if AppDelegate.isDebugBuild {
+      return ["enabled": false, "helper_available": false, "error": NativePresentation.tr("native.debug.sharedIntegration")]
+    }
     lock.lock(); defer { lock.unlock() }
     do {
       let value = try current(), stored = saved()
@@ -3592,6 +3614,7 @@ enum CredPivotGitSsh {
     } catch { return ["enabled": false, "error": NativePresentation.tr("ssh.git.configureFailed")] }
   }
   static func configure(enabled: Bool) throws -> [String: Any] {
+    guard !AppDelegate.isDebugBuild else { throw NSError(domain: "GitSSH", code: 8) }
     lock.lock(); defer { lock.unlock() }
     let actual = try current(), stored = saved()
     if !enabled {
@@ -3636,6 +3659,9 @@ enum SshIdentityAgentHelper {
   private static let markerEnd = "# <<< CredPivot M0"
 
   static func status() -> [String: Any] {
+    if AppDelegate.isDebugBuild {
+      return ["ok": false, "configured": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
+    }
     let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
     guard FileManager.default.fileExists(atPath: config.path) else {
       return ["ok": true, "configured": false]
@@ -3655,8 +3681,11 @@ enum SshIdentityAgentHelper {
 
   /// 写入 ~/.ssh/config；返回给 Flutter 展示结果（M0 无静默成功）。
   static func appendSnippet() -> [String: Any] {
+    guard !AppDelegate.isDebugBuild else {
+      return ["ok": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
+    }
     let home = FileManager.default.homeDirectoryForCurrentUser
-    let credDir = home.appendingPathComponent(".credpivot", isDirectory: true)
+    let credDir = AppDelegate.dataDirectory
     try? FileManager.default.createDirectory(at: credDir, withIntermediateDirectories: true)
     let socket = credDir.appendingPathComponent("ssh.sock").path
     let block = """
@@ -3710,6 +3739,9 @@ Host *
 
   /// 从 ~/.ssh/config 移除 CredPivot 标记块（设计文档「一键撤销」）。
   static func removeSnippet() -> [String: Any] {
+    guard !AppDelegate.isDebugBuild else {
+      return ["ok": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
+    }
     let home = FileManager.default.homeDirectoryForCurrentUser
     let config = home.appendingPathComponent(".ssh/config")
     guard FileManager.default.fileExists(atPath: config.path) else {
@@ -3899,8 +3931,7 @@ enum TerminalLauncher {
   }
 
   private static var lastLaunchPlanURL: URL {
-    FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".credpivot/last_terminal_launch.txt", isDirectory: false)
+    AppDelegate.dataDirectory.appendingPathComponent("last_terminal_launch.txt", isDirectory: false)
   }
 
   /// 供用户核对：一键连接实际执行的启动方式（不含真实密码）。
@@ -3945,7 +3976,7 @@ enum TerminalLauncher {
   static func sshShellCommand(host: String, port: Int, user: String, identityFile: String? = nil) -> String {
     var args = ["ssh"]
     if let file = identityFile {
-      args += ["-o", "IdentityAgent=" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".credpivot/ssh.sock").path,
+      args += ["-o", "IdentityAgent=" + AppDelegate.dataDirectory.appendingPathComponent("ssh.sock").path,
         "-o", "IdentitiesOnly=yes", "-o", "ControlPath=none", "-i", file]
     }
     if port != 22 { args += ["-p", String(port)] }
@@ -4021,14 +4052,11 @@ enum TerminalLauncher {
 
   private static func launchScriptURL(sessionId: String?) -> URL {
     let name = sessionId.map { "terminal_launch_\($0).sh" } ?? launchScriptName
-    return FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".credpivot", isDirectory: true)
-      .appendingPathComponent(name)
+    return credPivotRuntimeDir.appendingPathComponent(name)
   }
 
   private static var credPivotRuntimeDir: URL {
-    FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".credpivot", isDirectory: true)
+    AppDelegate.dataDirectory
   }
 
   private static func launchScriptContainsLegacySecrets(_ url: URL) -> Bool {
@@ -4190,7 +4218,7 @@ enum TerminalConnectLauncher {
       throw NSError(domain: "CredPivot", code: 1, userInfo: [NSLocalizedDescriptionKey: NativePresentation.tr("server.terminal.componentMissing")])
     }
     let files = FileManager.default
-    let root = files.homeDirectoryForCurrentUser.appendingPathComponent(".credpivot", isDirectory: true)
+    let root = AppDelegate.dataDirectory
     let data = try Data(contentsOf: source)
     let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     let directory = root.appendingPathComponent("connect/\(digest)", isDirectory: true)
@@ -4213,7 +4241,7 @@ enum TerminalConnectLauncher {
 enum SshAskpassLauncher {
   private static let installedName = "credpivot-askpass"
   private static var credPivotDir: URL {
-    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".credpivot", isDirectory: true)
+    AppDelegate.dataDirectory
   }
 
   private static var installedURL: URL {
@@ -4526,7 +4554,7 @@ enum NativePresentation {
     defer { lock.lock(); messages = updated; lock.unlock() }
     guard let locale = AppPreferences.settings()["language"] as? String, locale != "zh-CN",
           locale.range(of: "^[a-zA-Z0-9_-]{1,64}$", options: .regularExpression) != nil else { return }
-    let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".credpivot/languages/\(locale).json")
+    let path = AppDelegate.dataDirectory.appendingPathComponent("languages/\(locale).json")
     guard let handle = try? FileHandle(forReadingFrom: path) else { return }
     defer { try? handle.close() }
     guard let data = try? handle.read(upToCount: 4 * 1024 * 1024 + 1), data.count <= 4 * 1024 * 1024,

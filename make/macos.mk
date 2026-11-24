@@ -71,14 +71,14 @@ macos-write-build-stamp:
 	echo "build stamp: $$STAMP"
 
 macos-build-debug: macos-write-build-stamp
-	$(MAKE) CARGO_PROFILE=debug macos-sync-artifacts
-	$(call build-macos-flutter,--debug)
+	$(MAKE) CARGO_PROFILE=debug INSTALL_DEV_ARTIFACTS=0 MACOS_RUST_FEATURES="--features credpivot-agent/macos-debug" macos-sync-artifacts
+	$(call build-macos-flutter,--debug --build-name $(MACOS_BUILD_NAME))
+	@echo "Debug: $(MACOS_APP_DIR)/build/macos/Build/Products/Debug/CredPivot Debug.app"
 
 macos-build-release: macos-write-build-stamp
 	$(MAKE) CARGO_PROFILE=release INSTALL_DEV_ARTIFACTS=0 macos-sync-artifacts
 	$(call build-macos-flutter,--release --build-name $(MACOS_BUILD_NAME))
 	@echo "Release: $(MACOS_APP_DIR)/build/macos/Build/Products/Release/credpivot_macos.app"
-	@echo "构建不会退出当前 App；若正在运行 Debug，请先用 Cmd+Q 退出，再打开上述 Release。"
 	@echo "安装到应用程序：make macos-install；生成拖拽安装包：make release-app"
 
 macos-install: macos-build-release

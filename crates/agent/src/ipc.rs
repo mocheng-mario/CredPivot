@@ -1165,6 +1165,8 @@ async fn handle_request_inner(
                         "vault_lock_generation": crate::paths::read_vault_lock_generation(),
                     }))
                 }
+                Err(AgentError::VaultTargetNotEmpty) =>
+                    AgentResponse::err("vault_target_not_empty", "vault.errors.chooseEmptyDirectory"),
                 Err(e) => AgentResponse::err("vault_create", e.to_string()),
             }
         }
@@ -1319,10 +1321,14 @@ async fn handle_request_inner(
                     }
                 }
             }
+            let mut credential = json!(cred);
+            if peer.from_app && refresh_linked_git_identities(&v, linked_ssh_key_ids.as_deref()) {
+                credential["git_identity_update_pending"] = json!(true);
+            }
             AgentResponse::ok(json!({
                 "request_id": request_id,
                 "saved": true,
-                "credential": cred,
+                "credential": credential,
             }))
         }
         AgentRequest::BrowserCredentialPasswordCheck { origin, username, password } => {
@@ -1595,7 +1601,11 @@ async fn handle_request_inner(
                             }
                         }
                     }
-                    AgentResponse::ok(json!({ "updated": true, "item": row }))
+                    let mut item = json!(row);
+                    if peer.from_app && refresh_linked_git_identities(&v, linked_ssh_key_ids.as_deref()) {
+                        item["git_identity_update_pending"] = json!(true);
+                    }
+                    AgentResponse::ok(json!({ "updated": true, "item": item }))
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -1618,12 +1628,49 @@ async fn handle_request_inner(
                 Err(e) => AgentResponse::err("vault", e.to_string()),
             }
         }
+        #[cfg(not(target_os = "android"))]
+        AgentRequest::VaultManage { action: credpivot_core::VaultAction::SshGitForget { scope } } => {
+            let mut v = st.vault.lock().await;
+            if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            v.touch_activity();
+            match crate::git_identity::forget_binding(&v, &scope) {
+                Ok(payload) => {
+                    v.ssh_authorization.clear();
+                    AgentResponse::ok(payload)
+                }
+                Err(e) => AgentResponse::err("vault", e.to_string()),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        AgentRequest::VaultManage { action: credpivot_core::VaultAction::SshGitIdentityPreview { directory } } => {
+            let v = st.vault.lock().await;
+            if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            match crate::git_identity::preview(&v, &directory) {
+                Ok(payload) => AgentResponse::ok(payload),
+                Err(e) => AgentResponse::err("vault", e.to_string()),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        AgentRequest::VaultManage { action: credpivot_core::VaultAction::SshGitIdentityBind {
+            directory, remote, key_id, config_revision, expected_identity,
+        } } => {
+            let mut v = st.vault.lock().await;
+            if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
+            v.touch_activity();
+            match crate::git_identity::bind(&v, &directory, &remote, &key_id, &config_revision, &expected_identity) {
+                Ok(payload) => {
+                    v.ssh_authorization.clear();
+                    AgentResponse::ok(payload)
+                }
+                Err(e) => AgentResponse::err("vault", e.to_string()),
+            }
+        }
         AgentRequest::VaultManage { action } => {
             let mut v = st.vault.lock().await;
             if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
             let revoke_ssh=matches!(&action,credpivot_core::VaultAction::SshGitForget {..} | credpivot_core::VaultAction::SshGitRechoose {..});
             #[cfg(not(target_os = "android"))]
-            if let credpivot_core::VaultAction::SshGitForget {scope} | credpivot_core::VaultAction::SshGitRechoose {scope} = &action {
+            if let credpivot_core::VaultAction::SshGitRechoose {scope} = &action {
                 if let Err(error)=crate::git_ssh::forget_trust(&v,scope) { return AgentResponse::err("vault",error.to_string()); }
             }
             if !action.is_passive() { v.touch_activity(); }
@@ -1643,8 +1690,13 @@ async fn handle_request_inner(
                 None => return AgentResponse::err("locked", "database not attached"),
             };
             match result {
-                Ok(payload) => {
+                Ok(mut payload) => {
                     if revoke_ssh { v.ssh_authorization.clear(); }
+                    #[cfg(not(target_os = "android"))]
+                    if let Some(key_id) = payload["git_identity_changed_for"].as_str() {
+                        let pending = crate::git_identity::refresh_bindings(&v, key_id).unwrap_or(true);
+                        payload["git_identity_update_pending"] = json!(pending);
+                    }
                     if let (Some(key_id), Some(comment)) = (
                         payload["ssh_key_id"].as_str(), payload["ssh_public_comment"].as_str(),
                     ) {
@@ -2267,6 +2319,22 @@ async fn handle_request_inner(
         touch_extension_gate_native_activity(st, peer.browser_session);
     }
     resp
+}
+
+fn refresh_linked_git_identities(vault: &crate::VaultSession, key_ids: Option<&[String]>) -> bool {
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut pending = false;
+        for key_id in key_ids.unwrap_or_default() {
+            pending |= crate::git_identity::refresh_bindings(vault, key_id).unwrap_or(true);
+        }
+        pending
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (vault, key_ids);
+        false
+    }
 }
 
 fn opt_nonempty(s: &str) -> Option<&str> {

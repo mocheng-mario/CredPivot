@@ -101,6 +101,103 @@ class _SshGitRulesFieldState extends State<SshGitRulesField> {
   ]);
 }
 
+Future<bool> _bindGitRepository(
+  BuildContext context,
+  String directory, {
+  String? initialRemote,
+  String? initialKey,
+}) async {
+  final preview = await AgentBridge.manage({'action': 'ssh_git_identity_preview', 'directory': directory});
+  if (!context.mounted) return false;
+  final remotes = (preview['remotes'] as List).cast<String>();
+  final keys = <String, Map<String, dynamic>>{};
+  for (final raw in preview['keys'] as List) {
+    final key = Map<String, dynamic>.from(raw as Map);
+    keys[key['id'] as String] = key;
+  }
+  final current = preview['current'] as Map;
+  final identities = {current['author'], current['committer']}.whereType<String>();
+  String? remote = remotes.contains(initialRemote) ? initialRemote : remotes.length == 1 ? remotes.single : null;
+  String? keyId = keys.containsKey(initialKey) ? initialKey : keys.length == 1 ? keys.keys.single : null;
+  var saving = false;
+  var error = '';
+  final result = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(builder: (ctx, update) {
+      final identity = keys[keyId]?['identity'] as Map?;
+      final name = identity?['name'] as String? ?? '';
+      final email = identity?['email'] as String? ?? '';
+      return PopScope(
+        canPop: !saving,
+        child: AlertDialog(
+          title: const LText('ssh.git.identity.bind'),
+          content: SizedBox(
+            width: appEditDialogWidth(ctx),
+            child: SingleChildScrollView(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(directory),
+                const SizedBox(height: 12),
+                AppFieldRow(
+                  label: tr('ssh.git.identity.remoteLabel'),
+                  child: DropdownButtonFormField<String>(
+                    initialValue: remote, isExpanded: true,
+                    items: [for (final item in remotes) DropdownMenuItem(value: item, child: Text(item))],
+                    onChanged: saving ? null : (value) => update(() => remote = value),
+                  ),
+                ),
+                AppFieldRow(
+                  label: tr('ssh.git.identity.keyLabel'),
+                  child: DropdownButtonFormField<String>(
+                    initialValue: keyId, isExpanded: true,
+                    items: [for (final entry in keys.entries)
+                      DropdownMenuItem(value: entry.key, child: Text(entry.value['label'].toString()))],
+                    onChanged: saving ? null : (value) => update(() => keyId = value),
+                  ),
+                ),
+                const LText('ssh.git.identity.current'),
+                Text(identities.isEmpty ? tr('common.unknown') : identities.join('\n')),
+                const SizedBox(height: 8),
+                const LText('ssh.git.identity.next'),
+                if (keyId != null)
+                  Text(name.isEmpty || email.isEmpty ? tr('ssh.git.identity.unset') : '$name <$email>'),
+                if (preview['shared'] == true) const LText('ssh.git.identity.shared'),
+                if (error.isNotEmpty) LText(error),
+              ]),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: saving ? null : () => Navigator.pop(ctx), child: const LText('common.cancel')),
+            FilledButton(
+              onPressed: saving || remote == null || keyId == null ? null : () async {
+                update(() { saving = true; error = ''; });
+                try {
+                  if (!await requireTouchId(ctx, reason: tr('ssh.git.identity.bind'), confirmed: true) || !ctx.mounted) return;
+                  await AgentBridge.manage({
+                    'action': 'ssh_git_identity_bind',
+                    'directory': directory,
+                    'remote': remote,
+                    'key_id': keyId,
+                    'config_revision': preview['config_revision'],
+                    'expected_identity': identity,
+                  });
+                  if (ctx.mounted) Navigator.pop(ctx, true);
+                } catch (e) {
+                  error = e is AgentException ? e.message.replaceFirst('protocol error: ', '') : 'ssh.git.identity.failed';
+                } finally {
+                  if (ctx.mounted) update(() => saving = false);
+                }
+              },
+              child: const LText('common.continue'),
+            ),
+          ],
+        ),
+      );
+    }),
+  );
+  return result == true;
+}
+
 Future<void> showGitSshSettings(BuildContext context) async {
   if (!Platform.isMacOS) return;
   const channel = MethodChannel('credpivot/agent');
@@ -136,25 +233,56 @@ Future<void> showGitSshSettings(BuildContext context) async {
         const SizedBox(height: 16),
         AppPanel(title: 'ssh.git.bindings', subtitle: 'ssh.git.bindingsHelp', icon: Icons.key_outlined,
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Align(alignment: Alignment.centerLeft, child: OutlinedButton(
+          onPressed: busy ? null : () async {
+            update(() { busy = true; error = ''; });
+            try {
+              final directory = await AgentBridge.pickDirectory();
+              if (directory == null || !ctx.mounted) return;
+              if (await _bindGitRepository(ctx, directory)) {
+                bindings = (await AgentBridge.manage({'action': 'ssh_git_bindings'}))['items'] as List? ?? [];
+              }
+            } catch (e) {
+              error = e is AgentException ? e.message.replaceFirst('protocol error: ', '') : 'ssh.git.identity.failed';
+            } finally {
+              if (ctx.mounted) update(() => busy = false);
+            }
+          },
+          child: const LText('ssh.git.identity.bind'),
+        )),
         for (final raw in bindings) Builder(builder: (_) {
           final binding = Map<String, dynamic>.from(raw as Map);
+          final workspace = binding['workspace']?.toString() ?? '';
+          final isLocal = binding['scope']?.toString().startsWith('git-ssh:local:') == true;
           return ListTile(contentPadding: EdgeInsets.zero, title: Text(binding['remote']?.toString() ?? ''),
             subtitle: Text([binding['label']?.toString() ?? tr('ssh.git.missingKey'),
-              tr(binding['scope']?.toString().startsWith('git-ssh:local:') == true ? 'ssh.git.source.localMemory' : 'ssh.git.source.remoteMemory'),
-              binding['workspace']?.toString() ?? '',
+              tr(isLocal ? 'ssh.git.source.localMemory' : 'ssh.git.source.remoteMemory'),
+              workspace,
               if (binding['reselect'] == true) tr('ssh.git.rechoosePending')].where((v) => v.isNotEmpty).join('\n')),
             trailing: PopupMenuButton<String>(enabled: !busy, onSelected: (action) async {
               update(() { busy = true; error = ''; });
               try {
-                if (!await confirmCredentialDanger(ctx, title: tr(action == 'ssh_git_rechoose' ? 'ssh.git.rechoose' : 'ssh.git.forget'),
-                  message: tr(action == 'ssh_git_rechoose' ? 'ssh.git.rechooseConfirm' : 'ssh.git.forgetConfirm'), confirmLabel: 'common.continue')) return;
-                if (!ctx.mounted || !await requireTouchId(ctx, reason: tr(action == 'ssh_git_rechoose' ? 'ssh.git.rechoose' : 'ssh.git.forget'), confirmed: true)) return;
-                await AgentBridge.manage({'action': action, 'scope': binding['scope']});
+                if (action == 'bind') {
+                  if (!await _bindGitRepository(ctx, workspace,
+                    initialRemote: binding['remote'] as String?, initialKey: binding['key_id'] as String?)) {
+                    return;
+                  }
+                } else {
+                  if (!await confirmCredentialDanger(ctx, title: tr(action == 'ssh_git_rechoose' ? 'ssh.git.rechoose' : 'ssh.git.forget'),
+                    message: tr(action == 'ssh_git_rechoose' ? 'ssh.git.rechooseConfirm' : 'ssh.git.forgetConfirm'), confirmLabel: 'common.continue')) {
+                    return;
+                  }
+                  if (!ctx.mounted || !await requireTouchId(ctx, reason: tr(action == 'ssh_git_rechoose' ? 'ssh.git.rechoose' : 'ssh.git.forget'), confirmed: true)) return;
+                  await AgentBridge.manage({'action': action, 'scope': binding['scope']});
+                }
                 bindings = (await AgentBridge.manage({'action': 'ssh_git_bindings'}))['items'] as List? ?? [];
-              } catch (e) { error = e is AgentException ? e.message : 'common.operationFailed'; }
+              } catch (e) { error = e is AgentException ? e.message.replaceFirst('protocol error: ', '') : 'common.operationFailed'; }
               finally { if (ctx.mounted) update(() => busy = false); }
-            }, itemBuilder: (_) => const [PopupMenuItem(value: 'ssh_git_rechoose', child: LText('ssh.git.rechoose')),
-              PopupMenuItem(value: 'ssh_git_forget', child: LText('ssh.git.forget'))]));
+            }, itemBuilder: (_) => [
+              if (isLocal && workspace.isNotEmpty) const PopupMenuItem(value: 'bind', child: LText('ssh.git.identity.bind')),
+              const PopupMenuItem(value: 'ssh_git_rechoose', child: LText('ssh.git.rechoose')),
+              const PopupMenuItem(value: 'ssh_git_forget', child: LText('ssh.git.forget')),
+            ]));
         }),
         if (bindings.isEmpty) const LText('ssh.git.noBindings'),
         ])),

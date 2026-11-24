@@ -286,6 +286,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
     try {
       await action();
     } on AgentException catch (e) {
+      if (e.code == 'vault_target_not_empty') {
+        _appendLog(tr('vault.errors.chooseEmptyDirectory'));
+        return;
+      }
       final msg = AgentBridge.diagnosticMessage(e);
       _appendLog(tr('vault.errors.operationFailed', args: {'label': label, 'error': msg}));
       if (AgentBridge.isAgentNotStartedError(e)) {

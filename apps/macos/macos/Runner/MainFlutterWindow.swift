@@ -11,6 +11,7 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
 
     super.awakeFromNib()
+    if AppDelegate.isDebugBuild { title = "CredPivot Debug" }
     // 以最初 800×600 的内容区域为基准，最小宽高分别为 80% 和 70%。
     contentMinSize = NSSize(width: 640, height: 420)
     // 使用系统窗口自动保存，后台浏览器验证不会重置用户调整过的尺寸。

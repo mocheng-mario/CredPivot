@@ -288,6 +288,9 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 return Ok(json!({"no_upload":true,"changed":false}));
             }
             let changes = plan.changes_local();
+            #[cfg(not(target_os = "android"))]
+            let git_identity_changes = plan.changed_git_commit_identities()
+                .map_err(|error| apply_error(error, "sync.errors.previewValidation"))?;
             let backup = if plan.initial || changes || switches {
                 Some(
                     sync::backup(
@@ -318,6 +321,12 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                     if plan.password_updated {
                         sync::copy_seen_versions(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), next_db.conn())
                             .map_err(|e| apply_error(e, "sync.errors.applyLocal"))?;
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    if plan.target_config.vault_id == current_config.vault_id {
+                        sync::copy_local_git_bindings(
+                            vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), next_db.conn(),
+                        ).map_err(|error| apply_error(error, "sync.errors.applyLocal"))?;
                     }
                     if let Some(selected) = &vault.ssh_signing_key_id {
                         next_db
@@ -363,13 +372,26 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 }
                 return Err(error);
             }
+            #[cfg(not(target_os = "android"))]
+            let git_identity_update_pending = {
+                let mut pending = false;
+                for (key_id, identity) in git_identity_changes {
+                    pending |= crate::git_identity::refresh_binding_identity(vault, &key_id, identity.as_ref())
+                        .unwrap_or(true);
+                }
+                pending
+            };
+            #[cfg(target_os = "android")]
+            let git_identity_update_pending = false;
             if plan.no_upload {
                 Ok(
-                    json!({"no_upload":true,"changed":changes || switches,"backup_path":backup,"vault_switched":switches}),
+                    json!({"no_upload":true,"changed":changes || switches,"backup_path":backup,"vault_switched":switches,
+                        "git_identity_update_pending":git_identity_update_pending}),
                 )
             } else {
                 Ok(
-                    json!({"head":head,"ovb":STANDARD.encode(archive),"changed":changes || switches,"backup_path":backup,"vault_switched":switches}),
+                    json!({"head":head,"ovb":STANDARD.encode(archive),"changed":changes || switches,"backup_path":backup,"vault_switched":switches,
+                        "git_identity_update_pending":git_identity_update_pending}),
                 )
             }
         }

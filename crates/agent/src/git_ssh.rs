@@ -1,9 +1,10 @@
 use crate::{error::{AgentError,Result}, ssh_agent::{self,GitContext,PendingAuthorization}, vault_session::VaultSession};
+use crate::git_identity::SshBinding;
 use credpivot_core::ssh_git::GitTarget;
 use base64::Engine;
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
-use std::{sync::Arc,time::{Duration,Instant}};
+use std::{process::{Command, Stdio},sync::Arc,time::{Duration,Instant}};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{UnixListener,UnixStream},sync::{Mutex,oneshot}};
 
 pub(crate) const SELECT_PREFIX: &[u8]=b"\x1bcredpivot-git-select\0";
@@ -16,12 +17,16 @@ pub(crate) fn blob_fingerprint(blob: &[u8]) -> String {
 }
 fn scopes(target: &GitTarget) -> Result<(String,String)> {
     let remote=target.identity().map_err(|_|failure())?;
-    Ok((format!("git-ssh:local:{}",hex_digest(format!("{}\0{remote}",target.workspace).as_bytes())),
+    let workspace = crate::git_identity::managed_workspace(target)?;
+    Ok((local_scope(workspace.as_deref().unwrap_or(&target.workspace), &remote),
         format!("git-ssh:remote:{}",hex_digest(remote.as_bytes()))))
 }
-fn hex_digest(data: &[u8]) -> String { Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect() }
+pub(crate) fn local_scope(workspace: &str, remote: &str) -> String {
+    format!("git-ssh:local:{}", hex_digest(format!("{workspace}\0{remote}").as_bytes()))
+}
+pub(crate) fn hex_digest(data: &[u8]) -> String { Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect() }
 
-fn trust_path(v: &VaultSession, identity: &str) -> Result<std::path::PathBuf> {
+pub(crate) fn trust_path(v: &VaultSession, identity: &str) -> Result<std::path::PathBuf> {
     let config=credpivot_core::read_vault_json(&v.vault_dir).map_err(|_|failure())?;
     Ok(crate::paths::runtime_dir().join("git-trust").join(hex_digest(format!("{}\0{identity}",config.vault_id).as_bytes())))
 }
@@ -76,10 +81,6 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
                 let value:Value=serde_json::from_str(&stored).map_err(|_|failure())?;
                 if value["reselect"]==true { reselect=true; break; }
                 if let Some(key)=keys.iter().find(|k|Some(k.id.as_str())==value["key_id"].as_str()) {
-                    if scope==&remote_scope && !target.workspace.is_empty() {
-                        let value=json!({"key_id":key.id,"remote":target.identity().map_err(|_|failure())?,"workspace":target.workspace}).to_string();
-                        db.conn().execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES (?1,?2)",[local_scope.as_str(),value.as_str()]).map_err(|_|failure())?;
-                    }
                     return Ok((key.id.clone(),None,false,GitContext {
                         repository:remote,authorization_scope,authorization_generation:v.ssh_authorization.generation,
                         trusted_repository:false,manually_signed:Default::default(),
@@ -92,9 +93,6 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
             if let Some((id,expected))=trusted_key(&v,&authorization_scope) {
                 if let Some(key)=keys.iter().find(|key|key.id==id) {
                     if fingerprint(&key.public_openssh)?==expected {
-                        let scope=if target.workspace.is_empty() {&remote_scope} else {&local_scope};
-                        let value=json!({"key_id":key.id,"remote":authorization_scope,"workspace":target.workspace}).to_string();
-                        db.conn().execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES (?1,?2)",[scope.as_str(),value.as_str()]).map_err(|_|failure())?;
                         return Ok((key.id.clone(),None,false,GitContext {
                             repository:remote,authorization_scope,authorization_generation:v.ssh_authorization.generation,
                             trusted_repository:false,manually_signed:Default::default(),selection_source:"remote_memory",matched_rule:None,
@@ -114,7 +112,8 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
             let policy=data["details"]["ssh_sign_policy"].as_str().filter(|s|!s.is_empty()).map(str::to_owned)
                 .unwrap_or_else(||credpivot_core::effective_app_settings().ssh_sign_policy);
             let partition:String=db.conn().query_row("SELECT p.name FROM partitions p JOIN items i ON i.partition_id=p.id WHERE i.id=?1",[&key.item_id],|r|r.get(0)).map_err(|_|failure())?;
-            candidates.push(json!({"id":key.id,"label":key.label,"fingerprint":fingerprint(&key.public_openssh)?,"partition":partition,"policy":policy,"score":score,"rule":matched_rule.map(|(rule,_)|rule)}));
+            candidates.push(json!({"id":key.id,"label":key.label,"fingerprint":fingerprint(&key.public_openssh)?,"partition":partition,"policy":policy,"score":score,"rule":matched_rule.map(|(rule,_)|rule),
+                "commit_identity": data["details"]["ssh_git_identity"]}));
         }
         if best>0 && !reselect { candidates.retain(|c|c["score"].as_u64()==Some(best as u64)); }
         if best>0 && !reselect && candidates.len()==1 { return Ok((candidates[0]["id"].as_str().ok_or_else(failure)?.into(),None,false,GitContext {
@@ -178,16 +177,38 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
     if path.as_os_str().len()>=104 { return Err(failure()); }
     let listener=UnixListener::bind(&path)?;
     let result=async {
-        let public={
+        let (public, binding, enforced)={
             let mut v=vault.lock().await;
             if !v.unlocked { return Err(AgentError::Locked); }
             // 锁库或撤销记忆可能发生在选择完成后；不能重新建立已被撤销的授权。
             if v.ssh_authorization.generation!=git.authorization_generation { return Err(failure()); }
             let key=v.db.as_ref().ok_or(AgentError::Locked)?.list_ssh().map_err(|_|failure())?.into_iter().find(|k|k.id==key_id).ok_or_else(failure)?;
+            let temporary = git.selection_source == "manual" && !remember;
+            let binding = match crate::git_identity::prepare_ssh_binding(&v, &target, &key_id, temporary) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    let reply = br#"{"error":"commit_identity"}"#;
+                    stream.write_all(&(reply.len() as u32).to_be_bytes()).await?;
+                    stream.write_all(reply).await?;
+                    return Err(error);
+                }
+            };
             if let Some(policy)=confirmed_policy { v.ssh_authorization.approve_once(key_id.clone(),nonce.clone(),policy); }
-            key.public_openssh
+            let enforced = if matches!(&binding, SshBinding::Unmanaged) {
+                None
+            } else {
+                crate::git_identity::commit_identity(&v, &key_id)?
+            };
+            (key.public_openssh, binding, enforced)
         };
-        let reply=serde_json::to_vec(&json!({"key_id":key_id,"public":public,"socket":path.to_string_lossy()})).map_err(|_|failure())?;
+        let identity_managed = !matches!(&binding, SshBinding::Unmanaged);
+        let binding_ack = matches!(&binding, SshBinding::Pending(_));
+        let mut reply_body = json!({"key_id":key_id,"public":public,"socket":path.to_string_lossy(),"binding_ack":binding_ack});
+        if let Some((name, email)) = enforced.as_ref().and_then(|identity| identity.parts()) {
+            reply_body["commit_name"] = json!(name);
+            reply_body["commit_email"] = json!(email);
+        }
+        let reply=serde_json::to_vec(&reply_body).map_err(|_|failure())?;
         stream.write_all(&(reply.len() as u32).to_be_bytes()).await?; stream.write_all(&reply).await?;
         // 适配器启动 SSH 后回传子进程 PID；同用户的其他进程也不能抢用本次授权。
         let mut child=[0;4];
@@ -195,30 +216,45 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
         let child=u32::from_be_bytes(child);
         if child==0 { return Err(failure()); }
         let mut connections=tokio::task::JoinSet::new();
-        let completion=async { let mut closed=[0;4]; stream.read_exact(&mut closed).await.map(|_|u32::from_be_bytes(closed)==0) };
-        tokio::pin!(completion);
-        let succeeded=loop { tokio::select! {
-            completed=&mut completion=>break completed.unwrap_or(false),
-            accepted=listener.accept()=>{ let (socket,_)=accepted?;
-                if socket.peer_cred().ok().and_then(|v|v.pid()).map(|v|v as u32)!=Some(child) { continue; }
-                let vault=vault.clone(); let key=key_id.clone(); let scope=nonce.clone(); let git=git.clone();
-                connections.spawn(async move { let _=ssh_agent::selected_connection(socket,vault,key,scope,git).await; }); },
-            _=connections.join_next(), if !connections.is_empty()=>{},
-        }};
+        let succeeded = {
+            let completion = async {
+                let mut closed = [0; 4];
+                stream.read_exact(&mut closed).await.map(|_| u32::from_be_bytes(closed) == 0)
+            };
+            tokio::pin!(completion);
+            loop { tokio::select! {
+                completed=&mut completion=>break completed.unwrap_or(false),
+                accepted=listener.accept()=>{ let (socket,_)=accepted?;
+                    if socket.peer_cred().ok().and_then(|v|v.pid()).map(|v|v as u32)!=Some(child) { continue; }
+                    let vault=vault.clone(); let key=key_id.clone(); let scope=nonce.clone(); let git=git.clone();
+                    connections.spawn(async move { let _=ssh_agent::selected_connection(socket,vault,key,scope,git).await; }); },
+                _=connections.join_next(), if !connections.is_empty()=>{},
+            }}
+        };
         connections.abort_all();
         if succeeded {
             let v=vault.lock().await;
             // 传输期间的“忘记/重新选择”仍须生效，旧任务不能在结束时写回已撤销的记忆。
-            if v.unlocked && v.ssh_authorization.generation==git.authorization_generation {
+            let still_authorized = v.unlocked && v.ssh_authorization.generation==git.authorization_generation;
+            if let SshBinding::Pending(pending) = binding {
+                let result = if still_authorized { pending.finish(&v, &key_id) } else { Err(failure()) };
+                stream.write_all(&[u8::from(result.is_err())]).await?;
+                result?;
+            }
+            if still_authorized {
                 if let Some(db)=v.db.as_ref() {
                     let establish_trust=git.manually_signed.load(std::sync::atomic::Ordering::Relaxed)
                         && (git.selection_source!="manual" || remember)
                         && credpivot_core::effective_app_settings().trusts_git_repository(&git.authorization_scope)
                         && ssh_agent::signing_policy(&v,&key_id)?.1=="session";
-                    if (remember || establish_trust) && db.list_ssh().map_err(|_|failure())?.iter().any(|k|k.id==key_id && k.public_openssh==public) {
-                        let (local,remote)=scopes(&target)?; let scope=if target.workspace.is_empty() {remote} else {local};
-                        let value=json!({"key_id":key_id,"remote":target.identity().map_err(|_|failure())?,"workspace":target.workspace}).to_string();
-                        db.conn().execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES (?1,?2)",[scope.as_str(),value.as_str()]).map_err(|_|failure())?;
+                    if (remember || establish_trust || git.selection_source == "remote_memory")
+                        && db.list_ssh().map_err(|_|failure())?.iter().any(|k|k.id==key_id && k.public_openssh==public)
+                    {
+                        if !identity_managed {
+                            let (local,remote)=scopes(&target)?; let scope=if target.workspace.is_empty() {remote} else {local};
+                            let value=json!({"key_id":key_id,"remote":target.identity().map_err(|_|failure())?,"workspace":target.workspace}).to_string();
+                            db.conn().execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES (?1,?2)",[scope.as_str(),value.as_str()]).map_err(|_|failure())?;
+                        }
                         if establish_trust {
                             let path=trust_path(&v,&git.authorization_scope)?;
                             let directory=path.parent().ok_or_else(failure)?;
@@ -265,39 +301,56 @@ pub fn run_adapter() -> std::result::Result<i32,String> {
 }
 
 fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
-    use std::{io::{Read,Write},process::{Command,Stdio}};
+    use std::io::{Read,Write};
     let args:Vec<String>=std::env::args().skip(1).collect();
     // Git 的 -G 探测不能触发任何解锁或选择窗口。
     if args.iter().any(|s|s=="-G") { return Ok(Command::new("/usr/bin/ssh").args(&args).status()?.code().unwrap_or(1)); }
-    let mut index=0;
-    while index<args.len() && args[index].starts_with('-') {
-        let option=&args[index];
-        if ["-p","-l","-o","-F","-i","-J"].contains(&option.as_str()) { index+=2; }
-        else if ["-4","-6","-v","-vv","-vvv","-q","-T"].contains(&option.as_str()) { index+=1; }
-        else { return Err("unsupported Git SSH arguments".into()); }
-    }
+    let index = ssh_options_len(&args).ok_or("unsupported Git SSH arguments")?;
     if index+2!=args.len() { return Err("invalid Git SSH arguments".into()); }
-    let output=Command::new("/usr/bin/ssh").arg("-G").args(&args[..=index]).stdin(Stdio::null()).output()?;
-    if !output.status.success() { return Err("SSH configuration failed".into()); }
-    let config=String::from_utf8(output.stdout)?;
-    let value=|key:&str|->Option<String> { config.lines().find_map(|line|line.strip_prefix(&format!("{key} ")).map(str::to_owned)) };
-    // 尊重用户对该目标禁用 Agent 的配置；原样转交 SSH，不连接 App 或叠加身份。
-    if value("identityagent").is_some_and(|agent|agent.eq_ignore_ascii_case("none")) {
-        return Ok(Command::new("/usr/bin/ssh").args(&args).status()?.code().unwrap_or(1));
-    }
-    let words=shell_words(&args[index+1])?;
-    if words.len()!=2 || !["git-upload-pack","git-receive-pack"].contains(&words[0].as_str()) { return Err("unsupported Git operation".into()); }
+    let config = ssh_probe(&args[..index], &args[index], false)?;
     let repo=Command::new("/usr/bin/git").args(["rev-parse","--absolute-git-dir"]).stderr(Stdio::null()).output()?;
     let workspace=if repo.status.success() {String::from_utf8(repo.stdout)?.trim().to_string()} else {String::new()};
-    let mut target=GitTarget {host:value("hostname").ok_or("host missing")?,port:value("port").ok_or("port missing")?.parse()?,
-        user:value("user").ok_or("user missing")?,path:words[1].clone(),workspace}; target.normalized()?;
+    let parsed = shell_words(&args[index+1]);
+    let path = parsed.as_ref().ok().and_then(|words| words.get(1));
+    let target = path.and_then(|path| resolved_target(&config, path.clone(), workspace.clone()).ok());
+    let mut bound = false;
+    if let Some(path) = path {
+        match crate::git_identity::check_managed_route(&workspace, target.as_ref(), &args[index], path, &args[..index]) {
+            Ok(managed) => bound = managed,
+            Err(_) => {
+                eprintln!("CredPivot: 当前 SSH 远端已不匹配仓库绑定，请重新确认绑定。");
+                return Ok(1);
+            }
+        }
+    }
+    // 已绑定身份的仓库必须由所选密钥认证，其他仓库保留原有 SSH 直连行为。
+    if ssh_value(&config, "identityagent").is_some_and(|agent| agent.eq_ignore_ascii_case("none")) {
+        if bound {
+            eprintln!("CredPivot: 当前 SSH 配置禁用了 Agent，请在「Git 自动选择密钥」中检查绑定。");
+            return Ok(1);
+        }
+        return Ok(Command::new("/usr/bin/ssh").args(&args).status()?.code().unwrap_or(1));
+    }
+    let words = parsed?;
+    if words.len()!=2 || !["git-upload-pack","git-receive-pack"].contains(&words[0].as_str()) { return Err("unsupported Git operation".into()); }
+    let mut target = target.ok_or("invalid Git SSH repository")?;
     if !target.workspace.is_empty() {
         // clone 的 SSH 子进程可能仍在父目录；不要把新仓库选择写到无关父仓库上。
-        let remotes=Command::new("/usr/bin/git").args(["config","--get-regexp",r"^remote\..*\.url$"]).stderr(Stdio::null()).output()?;
-        let expected=target.normalized()?;
-        let belongs=String::from_utf8(remotes.stdout)?.lines().filter_map(|s|s.split_once(' ').map(|(_,url)|url))
-            .filter_map(|s|credpivot_core::ssh_git::normalize_rule(s).ok()).any(|s|s==expected);
-        if !belongs { target.workspace.clear(); }
+        let belongs = crate::git_identity::repository_has_target(&target, &args[..index])?;
+        if !belongs {
+            if bound {
+                eprintln!("CredPivot: 当前 SSH 远端已不匹配仓库绑定，请重新确认绑定。");
+                return Ok(1);
+            }
+            target.workspace.clear();
+        }
+    }
+    if bound && !target.workspace.is_empty() {
+        let check = ssh_probe(&args[..index], &args[index], true)?;
+        if has_additional_identity_file(&check) {
+            eprintln!("CredPivot: SSH 配置叠加了其他 IdentityFile，请在「Git 自动选择密钥」中检查绑定。");
+            return Ok(1);
+        }
     }
     let socket=crate::paths::ssh_agent_socket_path();
     let mut connected=std::os::unix::net::UnixStream::connect(&socket);
@@ -320,6 +373,17 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
     let mut size=[0;4]; control.read_exact(&mut size)?; let size=u32::from_be_bytes(size) as usize;
     if size==0 || size>16384 { return Err("invalid selection response".into()); }
     let mut response=vec![0;size]; control.read_exact(&mut response)?; let response:Value=serde_json::from_slice(&response)?;
+    if response["error"] == "commit_identity" {
+        eprintln!("CredPivot: 当前提交身份与选中的 SSH 密钥不一致，请在「Git 自动选择密钥」中确认绑定。");
+        return Ok(1);
+    }
+    if let (Some(name), Some(email)) = (response["commit_name"].as_str(), response["commit_email"].as_str()) {
+        if !workspace.is_empty() && !commit_identity_applies(&workspace, name, email) {
+            eprintln!("CredPivot: 当前提交身份被环境变量或其他 Git 设置覆盖，与选中的 SSH 密钥不一致。");
+            let _ = control.write_all(&0u32.to_be_bytes());
+            return Ok(1);
+        }
+    }
     let id=response["key_id"].as_str().ok_or("key missing")?;
     uuid::Uuid::parse_str(id)?;
     let directory=crate::paths::runtime_dir().join("ssh-public"); std::fs::create_dir_all(&directory)?;
@@ -351,11 +415,93 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
     let mut child=Command::new("/usr/bin/ssh").args(&ssh_args).spawn()?;
     if let Err(error)=control.write_all(&child.id().to_be_bytes()) { let _=child.kill(); let _=child.wait(); return Err(error.into()); }
     let status=child.wait()?;
-    let _=control.write_all(&(status.code().unwrap_or(1) as u32).to_be_bytes()); drop(control);
-    Ok(status.code().unwrap_or(1))
+    let code = status.code().unwrap_or(1);
+    if control.write_all(&(code as u32).to_be_bytes()).is_err() {
+        eprintln!("CredPivot: SSH 传输已结束，本地提交身份未能确认更新，请检查仓库绑定。");
+        return Ok(code);
+    }
+    if code == 0 && response["binding_ack"] == true {
+        let mut ack = [1];
+        if control.set_read_timeout(Some(Duration::from_secs(10))).is_err()
+            || control.read_exact(&mut ack).is_err() || ack != [0]
+        {
+            eprintln!("CredPivot: SSH 传输已结束，本地提交身份未能确认更新，请检查仓库绑定。");
+        }
+    }
+    Ok(code)
 }
 
-fn shell_words(input: &str) -> std::result::Result<Vec<String>,Box<dyn std::error::Error>> {
+fn commit_identity_applies(workspace: &str, name: &str, email: &str) -> bool {
+    let expected = format!("{name} <{email}>");
+    // 这里继承 Git 传给适配器的环境。Agent 进程看不到终端里的 GIT_AUTHOR_* / GIT_COMMITTER_*。
+    ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].into_iter().all(|variable| {
+        git_ident(workspace, name, email, variable).as_deref() == Some(expected.as_str())
+    })
+}
+
+fn git_ident(workspace: &str, name: &str, email: &str, variable: &str) -> Option<String> {
+    let output = Command::new("/usr/bin/git")
+        .arg("--git-dir").arg(workspace)
+        .arg("-c").arg(format!("user.name={name}"))
+        .arg("-c").arg(format!("user.email={email}"))
+        .args(["var", variable])
+        .output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8(output.stdout).ok()?;
+    let (identity, _) = value.trim_end_matches(['\r', '\n']).rsplit_once("> ")?;
+    Some(format!("{identity}>"))
+}
+
+pub(crate) fn ssh_options_len(args: &[String]) -> Option<usize> {
+    let mut index = 0;
+    while let Some(option) = args.get(index).filter(|arg| arg.starts_with('-')) {
+        index += match option.as_str() {
+            "-p" | "-l" | "-o" | "-F" | "-i" | "-J" if index + 1 < args.len() => 2,
+            "-4" | "-6" | "-v" | "-vv" | "-vvv" | "-q" | "-T" => 1,
+            _ => return None,
+        };
+    }
+    Some(index)
+}
+
+pub(crate) fn ssh_probe(options: &[String], endpoint: &str, check_identity_files: bool) -> Result<String> {
+    let mut command = Command::new("/usr/bin/ssh");
+    command.arg("-G");
+    if check_identity_files {
+        // 配置中的 IdentityFile 会累加。显式 none 可排除 OpenSSH 自带的默认路径。
+        command.args(["-o", "IdentityFile=none"]);
+    }
+    let output = command.args(options).arg("--").arg(endpoint).stdin(Stdio::null()).output()?;
+    if !output.status.success() {
+        return Err(failure());
+    }
+    String::from_utf8(output.stdout).map_err(|_| failure())
+}
+
+pub(crate) fn ssh_value<'a>(config: &'a str, key: &str) -> Option<&'a str> {
+    config.lines().filter_map(|line| line.split_once(' ')).find_map(|(name, value)| {
+        (name == key).then_some(value)
+    })
+}
+
+pub(crate) fn has_additional_identity_file(config: &str) -> bool {
+    config.lines().filter_map(|line| line.strip_prefix("identityfile ")).any(|path| path != "none")
+}
+
+pub(crate) fn resolved_target(config: &str, path: String, workspace: String) -> Result<GitTarget> {
+    let target = GitTarget {
+        host: ssh_value(config, "hostname").ok_or_else(failure)?.into(),
+        port: ssh_value(config, "port").and_then(|value| value.parse().ok()).ok_or_else(failure)?,
+        user: ssh_value(config, "user").ok_or_else(failure)?.into(),
+        path, workspace,
+    };
+    target.normalized().map_err(|_| failure())?;
+    Ok(target)
+}
+
+pub(crate) fn shell_words(input: &str) -> std::result::Result<Vec<String>,Box<dyn std::error::Error>> {
     let mut result=Vec::new(); let mut word=String::new(); let mut quoted=false; let mut escape=false;
     for ch in input.chars() {
         if escape { word.push(ch); escape=false; }

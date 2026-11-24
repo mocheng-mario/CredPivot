@@ -56,17 +56,28 @@ pub(crate) fn authorize_git_ssh_peer(pid: u32) -> Result<()> {
     #[cfg(target_os="macos")]
     {
         let peer=peer_executable_path(pid)?;
-        let executable=std::env::current_exe()?;
-        let bundled=executable.parent().and_then(Path::parent).ok_or_else(||AgentError::PeerDenied("App path unavailable".into()))?
-            .join("Resources/credpivot-git-ssh");
-        let installed=crate::paths::runtime_dir().join("git-ssh");
-        let canonical=fs::canonicalize(&peer)?;
-        let own=canonical.parent().and_then(Path::parent).is_some_and(|p|p==installed.as_path());
-        if (own || paths_same_file(&peer,&bundled)?) && sha256_file(&peer)?==sha256_file(&bundled)? { return Ok(()); }
+        if current_git_ssh_helper(&peer)? { return Ok(()); }
         Err(AgentError::PeerDenied("Git SSH helper is outdated or untrusted".into()))
     }
     #[cfg(not(target_os="macos"))]
     { let _=pid; Err(AgentError::PeerDenied("Git SSH integration requires macOS".into())) }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn current_git_ssh_helper(path: &Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let executable = std::env::current_exe()?;
+        let bundled = executable.parent().and_then(Path::parent)
+            .ok_or_else(|| AgentError::PeerDenied("App path unavailable".into()))?
+            .join("Resources/credpivot-git-ssh");
+        let installed = crate::paths::runtime_dir().join("git-ssh");
+        let canonical = fs::canonicalize(path)?;
+        let own = canonical.parent().and_then(Path::parent).is_some_and(|p| p == installed.as_path());
+        Ok((own || paths_same_file(path, &bundled)?) && sha256_file(path)? == sha256_file(&bundled)?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = path; Ok(false) }
 }
 
 #[cfg(not(target_os = "android"))]

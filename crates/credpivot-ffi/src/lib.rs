@@ -12,6 +12,11 @@ struct FfiState {
 
 static STATE: Mutex<Option<FfiState>> = Mutex::new(None);
 
+#[no_mangle]
+pub extern "C" fn credpivot_macos_debug_build() -> i32 {
+    i32::from(credpivot_agent::MACOS_DEBUG_BUILD)
+}
+
 /// 原生验证阶段日志不经过 Agent 状态锁，否则排队本身会掩盖实际延迟。
 #[no_mangle]
 pub extern "C" fn credpivot_browser_auth_event(stage: u32, elapsed_ms: u64) {

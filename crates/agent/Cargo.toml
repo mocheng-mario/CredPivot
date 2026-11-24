@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+macos-debug = ["credpivot-core/macos-debug"]
+
 [dependencies]
 credpivot-core = { path = "../core" }
 base64 = "0.22"

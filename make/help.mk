@@ -24,7 +24,7 @@ help:
 	@echo "  make macos-pub-get       flutter pub get"
 	@echo "  make macos-sync-artifacts 复制 Rust 产物到 Runner"
 	@echo "  make macos-build         debug 构建（默认）"
-	@echo "  make macos-build-debug   同 macos-build"
+	@echo "  make macos-build-debug   构建 CredPivot Debug.app，可与 Release 并行使用"
 	@echo "  make macos-build-release release 构建"
 	@echo "  make macos-install       release 构建并安装到 /Applications/CredPivot.app（需先退出旧 App）"
 	@echo ""

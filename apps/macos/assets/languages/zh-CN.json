@@ -5693,6 +5693,15 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "native.debug.sharedIntegration": {
+      "source": "请在 Release 版配置浏览器扩展、Git SSH 和系统 SSH Agent 接入。",
+      "translation": "请在 Release 版配置浏览器扩展、Git SSH 和系统 SSH Agent 接入。",
+      "description": "Debug 版的全局接入提示。",
+      "placeholders": {},
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
     "native.describeLaunchPlan.text": {
       "source": "=== CredPivot 终端启动计划 ===",
       "translation": "=== CredPivot 终端启动计划 ===",
@@ -8875,6 +8884,16 @@
       "placeholders": {},
       "locations": [
         "main.dart"
+      ]
+    },
+    "vault.errors.chooseEmptyDirectory": {
+      "source": "请选择空目录",
+      "translation": "请选择空目录",
+      "description": "新建保险库时目标目录非空的提示。",
+      "placeholders": {},
+      "locations": [
+        "main.dart",
+        "main_android.dart"
       ]
     },
     "vault.errors.operationFailed": {
@@ -17847,6 +17866,146 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "ssh.git.identity.name": {
+      "source": "Git 提交姓名",
+      "translation": "Git 提交姓名",
+      "description": "Git 提交姓名",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.git.identity.email": {
+      "source": "Git 提交邮箱",
+      "translation": "Git 提交邮箱",
+      "description": "Git 提交邮箱",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.git.identity.help": {
+      "source": "仓库绑定密钥后，姓名和邮箱都填写时才会应用提交身份。",
+      "translation": "仓库绑定密钥后，姓名和邮箱都填写时才会应用提交身份。",
+      "description": "仓库绑定密钥后，姓名和邮箱都填写时才会应用提交身份。",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.git.identity.bind": {
+      "source": "绑定本地仓库",
+      "translation": "绑定本地仓库",
+      "description": "绑定本地仓库",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.remoteLabel": {
+      "source": "SSH 远端",
+      "translation": "SSH 远端",
+      "description": "SSH 远端",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.keyLabel": {
+      "source": "SSH 密钥",
+      "translation": "SSH 密钥",
+      "description": "SSH 密钥",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.current": {
+      "source": "当前提交身份",
+      "translation": "当前提交身份",
+      "description": "当前提交身份",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.next": {
+      "source": "绑定后使用的提交身份",
+      "translation": "绑定后使用的提交身份",
+      "description": "绑定后使用的提交身份",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.unset": {
+      "source": "此密钥的提交身份未填完整，仓库将使用原有的 Git 身份。",
+      "translation": "此密钥的提交身份未填完整，仓库将使用原有的 Git 身份。",
+      "description": "此密钥的提交身份未填完整，仓库将使用原有的 Git 身份。",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.shared": {
+      "source": "此仓库的 worktree 共享 Git 配置，修改也会影响其他 worktree。",
+      "translation": "此仓库的 worktree 共享 Git 配置，修改也会影响其他 worktree。",
+      "description": "此仓库的 worktree 共享 Git 配置，修改也会影响其他 worktree。",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.overridden": {
+      "source": "提交身份被其他 Git 设置覆盖，绑定未变更。请调整覆盖设置后重试。",
+      "translation": "提交身份被其他 Git 设置覆盖，绑定未变更。请调整覆盖设置后重试。",
+      "description": "提交身份被其他 Git 设置覆盖",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.updatePending": {
+      "source": "资料已保存。部分仓库的提交身份需要在 Git 自动选择密钥中重新确认。",
+      "translation": "资料已保存。部分仓库的提交身份需要在 Git 自动选择密钥中重新确认。",
+      "description": "资料已保存。部分仓库的提交身份需要在 Git 自动选择密钥中重新确认。",
+      "placeholders": {},
+      "locations": ["vault_tools.dart", "credentials_page.dart", "webdav_sync.dart"]
+    },
+    "ssh.git.identity.changed": {
+      "source": "Git 配置或密钥身份已变化，请重新打开绑定确认。",
+      "translation": "Git 配置或密钥身份已变化，请重新打开绑定确认。",
+      "description": "Git 配置或密钥身份已变化，请重新打开绑定确认。",
+      "placeholders": {},
+      "locations": ["git_identity.rs"]
+    },
+    "ssh.git.identity.failed": {
+      "source": "无法应用 Git 提交身份，请检查仓库配置是否可写。",
+      "translation": "无法应用 Git 提交身份，请检查仓库配置是否可写。",
+      "description": "无法应用 Git 提交身份，请检查仓库配置是否可写。",
+      "placeholders": {},
+      "locations": ["git_identity.rs"]
+    },
+    "ssh.git.identity.invalid": {
+      "source": "请输入有效的 Git 提交姓名或邮箱。",
+      "translation": "请输入有效的 Git 提交姓名或邮箱。",
+      "description": "请输入有效的 Git 提交姓名或邮箱。",
+      "placeholders": {},
+      "locations": ["ssh_git.rs"]
+    },
+    "ssh.git.identity.repository": {
+      "source": "请选择一个本地 Git 仓库。",
+      "translation": "请选择一个本地 Git 仓库。",
+      "description": "请选择一个本地 Git 仓库。",
+      "placeholders": {},
+      "locations": ["git_identity.rs"]
+    },
+    "ssh.git.identity.remote": {
+      "source": "所选仓库找不到可由 CredPivot 认证的 SSH 远端，请检查远端、IdentityAgent 和 IdentityFile 设置。",
+      "translation": "所选仓库找不到可由 CredPivot 认证的 SSH 远端，请检查远端、IdentityAgent 和 IdentityFile 设置。",
+      "description": "所选仓库找不到这个可用的 SSH 远端。",
+      "placeholders": {},
+      "locations": ["git_identity.rs"]
+    },
+    "ssh.git.identity.integration": {
+      "source": "此仓库当前未使用 CredPivot 的 Git SSH 适配器，请检查 Git 的 SSH 命令配置。",
+      "translation": "此仓库当前未使用 CredPivot 的 Git SSH 适配器，请检查 Git 的 SSH 命令配置。",
+      "description": "Git SSH 接入错误",
+      "placeholders": {},
+      "locations": ["git_identity.rs"]
+    },
+    "ssh.git.identity.fieldsFull": {
+      "source": "自定义字段已满。请先移除一个字段，再保存 Git 提交身份。",
+      "translation": "自定义字段已满。请先移除一个字段，再保存 Git 提交身份。",
+      "description": "SSH Git 兼容数据需要一个自定义字段。",
+      "placeholders": {},
+      "locations": ["credential_management.rs"]
+    },
+    "ssh.git.identity.remember": {
+      "source": "仓库已绑定提交身份时，记住新密钥也会更新后续提交的身份。",
+      "translation": "仓库已绑定提交身份时，记住新密钥也会更新后续提交的身份。",
+      "description": "仓库已绑定提交身份时，记住新密钥也会更新后续提交的身份。",
+      "placeholders": {},
+      "locations": ["CredPivotPlatform.swift"]
+    },
     "ssh.git.invalidBinding": {
       "source": "Git 密钥选择记忆无效，请在 Git 接入中删除该记录后重试。",
       "translation": "Git 密钥选择记忆无效，请在 Git 接入中删除该记录后重试。",
@@ -18068,8 +18227,8 @@
       ]
     },
     "ssh.git.forgetConfirm": {
-      "source": "删除这条密钥选择记忆。下次连接将重新匹配使用范围，无法唯一匹配时再次选择；不会删除密钥。",
-      "translation": "删除这条密钥选择记忆。下次连接将重新匹配使用范围，无法唯一匹配时再次选择；不会删除密钥。",
+      "source": "删除这条密钥选择记忆。由 CredPivot 写入且未手动改动的提交身份将恢复为绑定前的配置。下次连接会重新匹配密钥。",
+      "translation": "删除这条密钥选择记忆。由 CredPivot 写入且未手动改动的提交身份将恢复为绑定前的配置。下次连接会重新匹配密钥。",
       "description": "Git SSH integration and repository identity selection.",
       "placeholders": {},
       "locations": [

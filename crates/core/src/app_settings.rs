@@ -192,11 +192,17 @@ impl AppSettings {
 
 fn default_simplify_single_confirmation() -> bool { true }
 
-pub fn app_settings_path() -> PathBuf {
+pub const MACOS_DEBUG_BUILD: bool = cfg!(all(target_os = "macos", feature = "macos-debug"));
+
+pub fn app_data_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".credpivot/settings.json")
+        .join(if MACOS_DEBUG_BUILD { ".credpivot-debug" } else { ".credpivot" })
+}
+
+pub fn app_settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
 }
 
 pub fn read_app_settings() -> io::Result<AppSettings> {

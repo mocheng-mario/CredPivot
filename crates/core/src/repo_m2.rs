@@ -494,8 +494,11 @@ pub fn ensure_default_ssh_key(conn: &Connection) -> Result<SshKeyRecord> {
     let signing = SigningKey::generate(&mut OsRng);
     let seed = signing.to_bytes();
     let vk = signing.verifying_key();
-    let public = format_ssh_ed25519_openssh(vk.as_bytes(), "credpivot");
-    insert_ssh_key(conn, "Default", &public, &seed, true, None)
+    let public = format_ssh_ed25519_openssh(vk.as_bytes(), "Default");
+    let details = crate::credential_management::encode_ssh_details(crate::credential_management::ItemDetails {
+        ssh_public_comment_default: true, ..Default::default()
+    })?;
+    insert_ssh_key_with_details(conn, crate::partitions::PERSONAL, "Default", &public, &seed, true, None, &details)
 }
 
 pub fn insert_ssh_key(
@@ -521,7 +524,7 @@ pub fn insert_ssh_key_in_partition(
     insert_ssh_key_with_details(conn,partition_id,label,public_openssh,seed,is_default,group_id,"{}")
 }
 
-fn insert_ssh_key_with_details(
+pub(crate) fn insert_ssh_key_with_details(
     conn: &Connection, partition_id: &str, label: &str, public_openssh: &str,
     seed: &[u8;32], is_default: bool, group_id: Option<&str>, details: &str,
 ) -> Result<SshKeyRecord> {
@@ -768,10 +771,11 @@ pub fn generate_ssh_key_with_options_in_partition(
     let signing = SigningKey::generate(&mut OsRng);
     let seed = zeroize::Zeroizing::new(signing.to_bytes());
     let vk = signing.verifying_key();
-    let public = format_ssh_ed25519_openssh(vk.as_bytes(), if comment.is_empty() { "credpivot" } else { comment });
-    let details=serde_json::to_string(&crate::credential_management::ItemDetails {
-        ssh_sign_policy:sign_policy.into(), ssh_git_rules:crate::ssh_git::normalize_rules(git_rules)?, ..Default::default()
-    }).map_err(|_|CoreError::format("ssh.errors.policy"))?;
+    let public = format_ssh_ed25519_openssh(vk.as_bytes(), if comment.is_empty() { label } else { comment });
+    let details=crate::credential_management::encode_ssh_details(crate::credential_management::ItemDetails {
+        ssh_sign_policy:sign_policy.into(), ssh_git_rules:crate::ssh_git::normalize_rules(git_rules)?,
+        ssh_public_comment_default: comment.is_empty(), ..Default::default()
+    })?;
     // 身份、分组和策略一起提交，不能在策略保存失败后留下已生成的半条记录。
     let rec = insert_ssh_key_with_details(conn, partition_id, label, &public, &seed, set_default, group_id, &details)?;
     Ok(SshKeyListRow {
@@ -790,6 +794,29 @@ pub(crate) fn validate_ssh_public_comment(comment: &str) -> Result<&str> {
         return Err(CoreError::format("ssh.errors.comment"));
     }
     Ok(comment)
+}
+
+pub(crate) fn update_ssh_public_comment(conn: &Connection, item_id: &str, comment: &str) -> Result<String> {
+    let comment = validate_ssh_public_comment(comment)?;
+    let (key_id, public): (String, String) = conn.query_row(
+        "SELECT id,public_openssh FROM ssh_keys WHERE item_id=?1",
+        [item_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut parts = public.splitn(3, ' ');
+    if parts.next() != Some("ssh-ed25519") {
+        return Err(CoreError::format("SSH 公钥格式无效"));
+    }
+    let blob = parts.next()
+        .filter(|blob| !blob.is_empty() && !blob.contains(char::is_whitespace))
+        .ok_or_else(|| CoreError::format("SSH 公钥格式无效"))?;
+    let public = if comment.is_empty() {
+        format!("ssh-ed25519 {blob}")
+    } else {
+        format!("ssh-ed25519 {blob} {comment}")
+    };
+    conn.execute("UPDATE ssh_keys SET public_openssh=?1 WHERE id=?2", params![public, key_id])?;
+    Ok(key_id)
 }
 
 fn ssh_ed25519_wire_blob(key_bytes: &[u8; 32]) -> Vec<u8> {

@@ -548,6 +548,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     lastResult = tr(writesPaused ? 'sync.status.downloadChecked' : result['no_upload'] == true && result['changed'] != true
         ? 'sync.result.upToDate'
         : 'sync.result.completed');
+    if (result['git_identity_update_pending'] == true) {
+      lastResult += '\n${tr('ssh.git.identity.updatePending')}';
+    }
     notifyListeners();
     // 只有已验证并完成确认的远端版本才能作为清理依据；失败上传留到后续成功同步再处理。
     if (epoch == _epoch &&

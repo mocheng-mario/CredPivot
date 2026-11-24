@@ -3,6 +3,16 @@ import FlutterMacOS
 
 @main
 class AppDelegate: FlutterAppDelegate {
+  static let isDebugBuild = Bundle.main.bundleIdentifier == "com.credpivot.macos.debug"
+  static var dataDirectory: URL {
+    FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(isDebugBuild ? ".credpivot-debug" : ".credpivot", isDirectory: true)
+  }
+
+  static func keychainService(_ service: String) -> String {
+    isDebugBuild ? service + ".debug" : service
+  }
+
   static let launchedForBrowser = ProcessInfo.processInfo.arguments.contains("--credpivot-browser-background")
   static let launchedForTerminal = ProcessInfo.processInfo.arguments.contains("--credpivot-terminal-background")
   private var menuBar: MenuBarController?
@@ -23,6 +33,17 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
+    guard CredPivotRustFFI.matchesAppBuild else {
+      let message = "App 与 Rust 组件的构建配置不一致，请使用对应的 Make 目标重新构建。"
+      NSLog("%@", message)
+      if !ProcessInfo.processInfo.arguments.contains("--credpivot-startup-check") {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.runModal()
+      }
+      NSApp.terminate(nil)
+      return
+    }
     // 发包时实际验证 dyld/Flutter 可启动，且不启动 Agent、不触碰用户保险库或集成配置。
     if ProcessInfo.processInfo.arguments.contains("--credpivot-startup-check") {
       mainFlutterWindow?.orderOut(nil)
@@ -43,14 +64,16 @@ class AppDelegate: FlutterAppDelegate {
       platform = CredPivotPlatform(messenger: controller.engine.binaryMessenger)
       let code = CredPivotRustFFI.start()
       if code == 0 {
-        // 只有持有 Agent 单写锁的实例才能更新共享集成，避免第二个 Debug/Release 实例覆盖它。
+        // 只有持有当前构建的 Agent 单写锁的实例才能更新其辅助组件。
         _ = try? SshAskpassLauncher.materializeInstalledBinary()
         _ = try? SshAskpassLauncher.materializeExpectScript()
         _ = try? TerminalConnectLauncher.install()
         TerminalLauncher.purgeTerminalLaunchScripts()
-        _ = ChromeHostInstaller.applyPreference()
+        if !Self.isDebugBuild {
+          _ = ChromeHostInstaller.applyPreference()
+          ExtensionGateCoordinator.start()
+        }
         _ = LoginItemRegistrar.applyPreference()
-        ExtensionGateCoordinator.start()
       }
       if code != 0 {
         NSLog("CredPivot: agent start failed at launch (code \(code))")

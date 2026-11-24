@@ -255,8 +255,9 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
                 final origin = websiteRules.first['uri'].toString().trim();
                 final user = userCtl.text.trim();
                 final displayName = nameCtl.text.trim();
+                final Map<String, dynamic> saved;
                 if (isEdit) {
-                  await AgentBridge.updateLogin(
+                  saved = await AgentBridge.updateLogin(
                     credentialId: existing['id'] as String,
                     expectedRevision: existing['current_revision'] as String,
                     origin: origin,
@@ -272,7 +273,7 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
                     password: passCtl.text.isEmpty ? null : passCtl.text,
                   );
                 } else {
-                  await AgentBridge.createLogin(
+                  saved = await AgentBridge.createLogin(
                     partitionId: partition,
                     origin: origin,
                     websiteRules: websiteRules,
@@ -288,6 +289,11 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
                   );
                 }
                 if (ctx.mounted && !closing) {
+                  if (saved['git_identity_update_pending'] == true) {
+                    ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+                      const SnackBar(content: LText('ssh.git.identity.updatePending')),
+                    );
+                  }
                   closing = true;
                   Navigator.pop(ctx, true);
                 }

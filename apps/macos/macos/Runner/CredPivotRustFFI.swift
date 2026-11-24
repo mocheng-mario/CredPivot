@@ -1,6 +1,9 @@
 import Foundation
 import Darwin
 
+@_silgen_name("credpivot_macos_debug_build")
+private func credpivot_macos_debug_build() -> Int32
+
 @_silgen_name("credpivot_agent_start")
 private func credpivot_agent_start() -> Int32
 
@@ -30,6 +33,8 @@ private func credpivot_webdav_concurrent_probe(_ first: Int32, _ second: Int32, 
                                                _ readback: Int32, _ matched: UInt32, _ passed: UInt32)
 
 enum CredPivotRustFFI {
+  static var matchesAppBuild: Bool { (credpivot_macos_debug_build() == 1) == AppDelegate.isDebugBuild }
+
   private static let webDAVLogQueue = DispatchQueue(label: "credpivot.webdav.log", qos: .utility)
   static func logWebDAVConcurrentProbe(_ first: Int, _ second: Int, _ firstMs: UInt64, _ secondMs: UInt64,
                                      readbackStatus: Int, matched: Bool, passed: Bool) {

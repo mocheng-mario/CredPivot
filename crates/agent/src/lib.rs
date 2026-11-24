@@ -12,6 +12,8 @@ mod peer_auth;
 mod protocol;
 mod runtime;
 mod session_guard;
+#[cfg(not(target_os = "android"))]
+mod git_identity;
 mod single_writer;
 mod ssh_agent;
 #[cfg(not(target_os = "android"))]
@@ -23,6 +25,7 @@ mod vault_bundle;
 mod sync;
 
 pub use client::{call_agent, call_in_process};
+pub use credpivot_core::MACOS_DEBUG_BUILD;
 pub use diagnostics::{init as init_diagnostics, log_file_path, tail_lines as diagnostic_log_tail};
 pub use error::{AgentError, Result};
 pub use ipc::{handle_request, load_extension_gate_into_state, IpcState, RequestPeerContext};

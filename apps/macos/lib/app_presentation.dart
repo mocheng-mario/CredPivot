@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'agent_bridge.dart';
@@ -41,7 +42,7 @@ class AppPresentation extends ChangeNotifier with WidgetsBindingObserver {
           ? ThemeMode.light
           : ThemeMode.system;
   String get directory =>
-      '${homeDirectory ?? Platform.environment['HOME'] ?? Directory.systemTemp.path}/.credpivot/languages';
+      '${homeDirectory ?? Platform.environment['HOME'] ?? Directory.systemTemp.path}/${Platform.isMacOS && kDebugMode ? '.credpivot-debug' : '.credpivot'}/languages';
 
   /// 首帧之前读取内置目录，避免启动/解锁期间把内部 key 显示给用户。
   Future<void> loadCatalog() async {

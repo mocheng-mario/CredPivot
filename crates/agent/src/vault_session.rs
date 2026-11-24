@@ -4,7 +4,7 @@ use credpivot_core::{
     create_restore_point_for_risky_op, export_ovb_from_dir, list_restore_points,
     mark_local_restore_verified, mark_ovb_decrypt_verified, mark_ovb_export_verified,
     mark_recovery_key_verified, parse_ovb_with_aad, parse_recovery_display, read_vault_json,
-    recover_ovb_to_dir, FORMAT_MAJOR, SlotType,
+    recover_ovb_to_dir, CoreError, FORMAT_MAJOR, SlotType,
     recover_restore_point_to_dir, security_rebuild_in_dir, RecoveryUnlock, SshKeyRecord, VaultDatabase, VMK_LEN,
 };
 use std::path::Path;
@@ -312,17 +312,10 @@ impl VaultSession {
     }
 
     pub fn create_vault(&mut self, password: &str) -> Result<(String, String)> {
-        if self.vault_dir.exists() {
-            let mut empty = true;
-            if let Ok(rd) = std::fs::read_dir(&self.vault_dir) {
-                empty = !rd.into_iter().any(|e| e.is_ok());
-            }
-            if !empty && self.vault_exists() {
-                return Err(AgentError::Vault("vault already exists".into()));
-            }
-        }
-        let material = bootstrap_vault_dir(&self.vault_dir, password)
-            .map_err(|e| AgentError::Vault(e.to_string()))?;
+        let material = bootstrap_vault_dir(&self.vault_dir, password).map_err(|error| match error {
+            CoreError::TargetDirectoryNotEmpty => AgentError::VaultTargetNotEmpty,
+            error => AgentError::Vault(error.to_string()),
+        })?;
         self.vmk = Some(material.vmk);
         // 默认密钥只在新建保险库时生成，读取或重新解锁不能复活已删除的密钥。
         if let Err(e) = self.attach_database().and_then(|_| {
@@ -580,9 +573,15 @@ impl VaultSession {
 
     pub fn ssh_public_key_openssh(&self) -> String {
         let Some(key) = &self.ssh_signing_key else { return String::new(); };
+        let public = self.db.as_ref().zip(self.ssh_signing_key_id.as_ref())
+            .and_then(|(db, key_id)| db.conn().query_row(
+                "SELECT public_openssh FROM ssh_keys WHERE id=?1", [key_id], |row| row.get::<_, String>(0),
+            ).ok());
+        let comment = public.as_deref().map(|value| value.splitn(3, ' ').nth(2).unwrap_or(""))
+            .unwrap_or(&self.ssh_signing_key_comment);
         let vk: VerifyingKey = key.verifying_key();
         let bytes = vk.to_bytes();
-        credpivot_core::format_ssh_ed25519_openssh(&bytes, &self.ssh_signing_key_comment)
+        credpivot_core::format_ssh_ed25519_openssh(&bytes, comment)
     }
 
     pub fn save_credential(

@@ -315,6 +315,11 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
   late final notes =
       TextEditingController(text: details['notes']?.toString() ?? '');
   late final gitRules = TextEditingController(text: (details['ssh_git_rules'] as List? ?? []).join('\n'));
+  late final gitIdentity = details['ssh_git_identity'] as Map? ?? const {};
+  late final initialGitName = gitIdentity['name'] as String? ?? '';
+  late final initialGitEmail = gitIdentity['email'] as String? ?? '';
+  late final gitName = TextEditingController(text: initialGitName);
+  late final gitEmail = TextEditingController(text: initialGitEmail);
   late final tags =
       TextEditingController(text: (details['tags'] as List? ?? []).join(', '));
   late final category =
@@ -334,7 +339,7 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
   String message = '';
   bool closing = false, confirmingDiscard = false;
   late final String initialSnapshot;
-  String snapshot() => jsonEncode([title.text,sshComment.text,notes.text,tags.text,category.text,history.text,reminder.text,fields,activeSince,details['favorite'],details['mfa_state'],details['ssh_sign_policy'],groupId,gitRules.text]);
+  String snapshot() => jsonEncode([title.text,sshComment.text,notes.text,tags.text,category.text,history.text,reminder.text,fields,activeSince,details['favorite'],details['mfa_state'],details['ssh_sign_policy'],groupId,gitRules.text,gitName.text,gitEmail.text]);
   @override
   void initState() { super.initState(); initialSnapshot = snapshot(); }
   Future<void> cancel() async {
@@ -347,7 +352,7 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
   }
   @override
   void dispose() {
-    for (final c in [title, sshComment, notes, tags, category, history, reminder, gitRules]) {
+    for (final c in [title, sshComment, notes, tags, category, history, reminder, gitRules, gitName, gitEmail]) {
       c.dispose();
     }
     super.dispose();
@@ -366,7 +371,7 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
     try {
       if (!await confirmVaultAction(context, tr('vaultTools.save.text'), isLogin ? tr('vaultTools.save.text.item2') : tr('vaultTools.save.text.item3'))) return;
       if (!mounted) return;
-      await vaultAction(
+      final result = await vaultAction(
           context,
           {
             'action': 'item_details_save',
@@ -382,6 +387,12 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
               ...details,
               'notes': notes.text,
               'ssh_git_rules': sshGitRules(gitRules),
+              if (isSshKey && (gitName.text != initialGitName || gitEmail.text != initialGitEmail))
+                'ssh_git_identity': {
+                  ...gitIdentity,
+                  if (gitName.text != initialGitName) 'name': gitName.text,
+                  if (gitEmail.text != initialGitEmail) 'email': gitEmail.text,
+                },
               'tags': tags.text
                   .split(RegExp('[,，]'))
                   .map((v) => v.trim())
@@ -396,6 +407,11 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
           },
           confirmed: true);
       AgentBridge.notifyVaultChanged();
+      if (mounted && result['git_identity_update_pending'] == true) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: LText('ssh.git.identity.updatePending')),
+        );
+      }
       if (mounted) { closing = true; Navigator.pop(context); }
     } catch (e) {
       if (mounted) {
@@ -494,7 +510,18 @@ class _ItemDetailsDialogState extends State<_ItemDetailsDialog> {
                       decoration: InputDecoration(),
                       items: const [DropdownMenuItem(value:'',child:LText('vaultTools.build.text.item18')),DropdownMenuItem(value:'session',child:LText('settings.build.text.item19')),DropdownMenuItem(value:'confirm',child:LText('settings.build.text.item20')),DropdownMenuItem(value:'biometric',child:LText('settings.build.text.item21'))],
                       onChanged: busy ? null : (v) => setState(() => details['ssh_sign_policy'] = v))),
-                    if (widget.row['kind'] == 'ssh_key') SshGitRulesField(controller: gitRules, enabled: !busy),
+                    if (isSshKey) ...[
+                      AppFieldRow(
+                        label: tr('ssh.git.identity.name'),
+                        help: tr('ssh.git.identity.help'),
+                        child: TextField(controller: gitName, enabled: !busy),
+                      ),
+                      AppFieldRow(
+                        label: tr('ssh.git.identity.email'),
+                        child: TextField(controller: gitEmail, enabled: !busy, keyboardType: TextInputType.emailAddress),
+                      ),
+                      SshGitRulesField(controller: gitRules, enabled: !busy),
+                    ],
                     if (isLogin) ...[
                     const Divider(),
                     LText('vaultTools.build.text.item19', style: Theme.of(context).textTheme.titleMedium),

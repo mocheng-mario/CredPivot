@@ -34,7 +34,7 @@ mod vault_pipeline;
 pub use atomic_config::{
     read_vault_json, recover_pending_next, write_file_atomic, write_vault_json_atomic,
 };
-pub use app_settings::{app_settings_path, backup_app_settings, effective_app_settings, read_app_settings, write_app_settings, AppSettings};
+pub use app_settings::{app_data_dir, app_settings_path, backup_app_settings, effective_app_settings, read_app_settings, write_app_settings, AppSettings, MACOS_DEBUG_BUILD};
 pub use backup_status::{
     mark_local_restore_verified, mark_ovb_decrypt_verified, mark_ovb_export_verified,
     mark_recovery_key_verified, read_backup_status, BackupVerificationStatus,

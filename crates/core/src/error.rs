@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum CoreError {
     #[error("invalid format: {0}")]
     Format(String),
+    #[error("invalid format: target directory not empty")]
+    TargetDirectoryNotEmpty,
     #[error("authentication failed")]
     Auth,
     #[error("limit exceeded: {0}")]

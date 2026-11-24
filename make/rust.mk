@@ -11,13 +11,13 @@ rust-agent:
 	cd $(ROOT) && $(CARGO) build $(CARGO_BUILD_FLAGS) -p credpivot-agent
 
 rust-host:
-	cd $(ROOT) && $(CARGO) build $(CARGO_BUILD_FLAGS) -p credpivot-native-host
+	cd $(ROOT) && $(CARGO) build $(CARGO_BUILD_FLAGS) $(MACOS_RUST_FEATURES) -p credpivot-native-host
 
 rust-askpass:
-	cd $(ROOT) && $(CARGO) build $(CARGO_BUILD_FLAGS) -p credpivot-askpass
+	cd $(ROOT) && $(CARGO) build $(CARGO_BUILD_FLAGS) $(MACOS_RUST_FEATURES) -p credpivot-askpass
 
 rust-ffi:
-	cd $(ROOT) && $(CARGO) build $(CARGO_BUILD_FLAGS) -p credpivot-ffi
+	cd $(ROOT) && $(CARGO) build $(CARGO_BUILD_FLAGS) $(MACOS_RUST_FEATURES) -p credpivot-ffi
 
 rust-check:
 	cd $(ROOT) && $(CARGO) check --workspace

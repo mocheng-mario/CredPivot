@@ -324,6 +324,48 @@ impl std::fmt::Debug for Plan {
     }
 }
 
+impl Plan {
+    pub fn changed_git_commit_identities(&self) -> Result<Vec<(String, Option<crate::ssh_git::GitCommitIdentity>)>> {
+        use crate::ssh_git::GitCommitIdentity;
+
+        fn identities(document: &Document) -> Result<BTreeMap<String, GitCommitIdentity>> {
+            let mut identities = BTreeMap::new();
+            for record in document.records.values() {
+                let Some(key) = record.tables.get("ssh_keys").and_then(|rows| rows.first()) else { continue; };
+                let Some(item) = record.tables.get("items").and_then(|rows| rows.first()) else { continue; };
+                if item["trashed"].as_i64() != Some(0) { continue; }
+                let text = item["details_json"].as_str().ok_or_else(invalid)?;
+                let identity = crate::credential_management::decode_ssh_details(text)?.ssh_git_identity
+                    .map(GitCommitIdentity::normalized).transpose()?;
+                if let Some(identity) = identity.filter(|value| value.parts().is_some()) {
+                    identities.insert(key["id"].as_str().ok_or_else(invalid)?.into(), identity);
+                }
+            }
+            Ok(identities)
+        }
+
+        let previous = identities(&self.local)?;
+        let current = identities(&self.result)?;
+        let ids = previous.keys().chain(current.keys()).collect::<BTreeSet<_>>();
+        Ok(ids.into_iter().filter_map(|id| {
+            let identity = current.get(id);
+            (previous.get(id) != identity).then(|| ((*id).clone(), identity.cloned()))
+        }).collect())
+    }
+}
+
+pub fn copy_local_git_bindings(from: &Connection, to: &Connection) -> Result<()> {
+    let entries = rows(from, "SELECT key,value FROM sync_state WHERE key LIKE 'git-ssh:local:%'", [])?;
+    let tx = to.unchecked_transaction()?;
+    for entry in entries {
+        let key = entry["key"].as_str().ok_or_else(invalid)?;
+        let value = entry["value"].as_str().ok_or_else(invalid)?;
+        tx.execute("INSERT OR REPLACE INTO sync_state(key,value) VALUES (?1,?2)", [key, value])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn invalid() -> CoreError {
     CoreError::format("sync.errors.format")
 }
@@ -488,6 +530,27 @@ pub fn disconnect(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn normalize_legacy_ssh_item(row: &mut Value) -> Result<()> {
+    if row["kind"] != "ssh_key" { return Ok(()); }
+    let text = row["details_json"].as_str().ok_or_else(invalid)?;
+    let raw: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    // 转换开发版保存的顶层字段，发布时沿用旧客户端可读取的格式。
+    if raw.get("ssh_git_identity").is_some() || raw.get("ssh_public_comment_default").is_some() {
+        let details = crate::credential_management::decode_ssh_details(text)?;
+        row["details_json"] = json!(crate::credential_management::encode_ssh_details(details)?);
+    }
+    Ok(())
+}
+
+fn normalize_legacy_ssh_details(document: &mut Document) -> Result<()> {
+    for record in document.records.values_mut() {
+        for row in record.tables.get_mut("items").into_iter().flatten() {
+            normalize_legacy_ssh_item(row)?;
+        }
+    }
+    Ok(())
+}
+
 /// 固定白名单表和关系，不能将远端 JSON 中的名称拼入 SQL。
 pub fn capture(conn: &Connection) -> Result<Document> {
     let tx = conn.unchecked_transaction()?;
@@ -505,8 +568,9 @@ pub fn capture(conn: &Connection) -> Result<Document> {
             },
         );
     }
-    for item in rows(&tx, "SELECT * FROM items ORDER BY id", [])? {
+    for mut item in rows(&tx, "SELECT * FROM items ORDER BY id", [])? {
         let id = item["id"].as_str().ok_or_else(invalid)?.to_string();
+        normalize_legacy_ssh_item(&mut item)?;
         let mut tables = BTreeMap::from([("items".into(), vec![item])]);
         for table in &TABLES[3..] {
             let sql = match *table {
@@ -1503,6 +1567,7 @@ impl Plan {
                 }
             }
         }
+        normalize_legacy_ssh_details(&mut self.result)?;
         validate_document(&self.result)?;
         self.no_upload = self.download_only || (self.remote_head.is_some()
             && same_document(&self.result, &self.remote)
@@ -1523,6 +1588,8 @@ impl Plan {
         let generation = self.generation.clone();
         let revision = Uuid::new_v4().to_string();
         let parent = self.remote_head.as_ref().map(|h| h.revision.clone());
+        let mut document = self.result.clone();
+        normalize_legacy_ssh_details(&mut document)?;
         let envelope = Envelope {
             format: FORMAT.into(),
             version: 2,
@@ -1531,7 +1598,7 @@ impl Plan {
             revision: revision.clone(),
             parent: parent.clone(),
             vault_json: crate::serialize_config(&self.target_config)?,
-            document: self.result.clone(),
+            document,
             host_name: self.host_name.clone(),
         };
         let plain = Zeroizing::new(encoded(&envelope)?);
@@ -1794,10 +1861,14 @@ pub fn validate_document(doc: &Document) -> Result<()> {
                         }
                     }
                     if table == "items" {
-                        let details: crate::credential_management::ItemDetails =
-                            serde_json::from_str(row["details_json"].as_str().ok_or_else(invalid)?)
-                                .map_err(|_| CoreError::format("sync.errors.invalidDetails"))?;
+                        let text = row["details_json"].as_str().ok_or_else(invalid)?;
+                        let details: crate::credential_management::ItemDetails = if row["kind"] == "ssh_key" {
+                            crate::credential_management::decode_ssh_details(text)
+                        } else {
+                            serde_json::from_str(text).map_err(|_| invalid())
+                        }.map_err(|_| CoreError::format("sync.errors.invalidDetails"))?;
                         crate::ssh_git::normalize_rules(&details.ssh_git_rules)?;
+                        if let Some(identity) = details.ssh_git_identity { identity.normalized()?; }
                         crate::website_rules::validate_website_rules(&details.uris)
                             .map_err(|_| CoreError::format("sync.errors.invalidWebsiteRules"))?;
                     }

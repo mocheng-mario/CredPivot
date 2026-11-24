@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -160,7 +161,8 @@ class _DiagnosticsTabState extends State<DiagnosticsTab> {
 
   @override
   Widget build(BuildContext context) {
-    final path = _logPath.isEmpty ? '~/.credpivot/logs/' : _logPath;
+    final debugMac = defaultTargetPlatform == TargetPlatform.macOS && kDebugMode;
+    final path = _logPath.isEmpty ? (debugMac ? '~/.credpivot-debug/logs/' : '~/.credpivot/logs/') : _logPath;
     final filteredLogText = _filteredLogText;
     return ListView(
       padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),

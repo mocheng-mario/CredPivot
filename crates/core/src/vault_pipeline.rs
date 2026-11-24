@@ -19,8 +19,9 @@ pub fn ensure_empty_target(dir: &Path) -> Result<()> {
         return Ok(());
     }
     let mut entries = fs::read_dir(dir).map_err(|e| CoreError::io(e.to_string()))?;
-    if entries.next().is_some() {
-        return Err(CoreError::format("target directory not empty"));
+    let first_entry = entries.next().transpose().map_err(|e| CoreError::io(e.to_string()))?;
+    if first_entry.is_some() {
+        return Err(CoreError::TargetDirectoryNotEmpty);
     }
     Ok(())
 }

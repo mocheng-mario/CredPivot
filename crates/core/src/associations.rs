@@ -225,25 +225,72 @@ pub(crate) fn replace_ssh_keys(conn: &Connection, account_item: &str, key_ids: &
         if trashed != 0 || partition != account_partition {
             return Err(CoreError::format("关联的 SSH 密钥必须位于同一分区"));
         }
-        targets.push(item);
+        targets.push((id, item));
     }
     let previous = ssh_key_ids(conn, account_item)?;
-    let login_id: Option<String> = conn
-        .query_row("SELECT id FROM login_credentials WHERE item_id=?1", [account_item], |row| row.get(0))
+    let login: Option<(String, String, String)> = conn
+        .query_row("SELECT id,username,display_name FROM login_credentials WHERE item_id=?1", [account_item],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
     conn.execute("DELETE FROM credential_links WHERE account_item_id=?1 AND kind='ssh_key'", [account_item])?;
     let now = crate::repo::now_ms();
-    for item in &targets {
+    for (id, item) in targets {
         conn.execute(
             "INSERT INTO credential_links (account_item_id, target_item_id, kind, created_at_ms) VALUES (?1, ?2, 'ssh_key', ?3)",
             params![account_item, item, now],
         )?;
+        if !previous.contains(id) {
+            if let Some((_, username, display_name)) = &login {
+                prefill_ssh_key(conn, &item, username.trim(), display_name.trim(), now)?;
+            }
+        }
     }
-    if let Some(login_id) = login_id {
+    if let Some((login_id, _, _)) = login {
         for id in previous.iter().filter(|id| !seen.contains(*id)) {
             disable_associated_selection(conn, &login_id, "linked_ssh_key_id", id, "所选 SSH 密钥已不再属于该账户")?;
         }
     }
+    Ok(())
+}
+
+fn prefill_ssh_key(conn: &Connection, item_id: &str, username: &str, display_name: &str, now: i64) -> Result<()> {
+    use crate::ssh_git::GitCommitIdentity;
+    let mut details = crate::credential_management::details_for(conn, item_id)?;
+    if details.custom_fields.len() >= 100 {
+        return Ok(());
+    }
+    // 只填第一次还空着的 Git 字段。None 才能接受关联账户；用户清空后的空字符串保持不动。
+    let mut identity = details.ssh_git_identity.clone().unwrap_or_default();
+    if identity.name.is_none() && GitCommitIdentity::is_name(display_name) {
+        identity.name = Some(display_name.into());
+    }
+    if identity.email.is_none() && GitCommitIdentity::is_email(username) {
+        identity.email = Some(username.into());
+    }
+    let identity_changed = identity != details.ssh_git_identity.clone().unwrap_or_default();
+    // 公钥备注仍是创建时的占位值时，关联账户的用户名优先于密钥名称。已经保存过的备注不改。
+    let set_comment = details.ssh_public_comment_default && !username.is_empty()
+        && crate::repo_m2::validate_ssh_public_comment(username).is_ok();
+    if !set_comment && !identity_changed {
+        return Ok(());
+    }
+    if set_comment {
+        crate::repo_m2::update_ssh_public_comment(conn, item_id, username)?;
+        details.ssh_public_comment_default = false;
+    }
+    if identity.name.is_some() || identity.email.is_some() {
+        details.ssh_git_identity = Some(identity);
+    }
+    let revision = crate::repo::new_revision();
+    let encoded = crate::credential_management::encode_ssh_details(details)?;
+    conn.execute(
+        "UPDATE items SET details_json=?1,current_revision=?2,updated_at_ms=?3 WHERE id=?4",
+        params![encoded, revision, now, item_id],
+    )?;
+    conn.execute(
+        "UPDATE ssh_keys SET current_revision=?1,updated_at_ms=?2 WHERE item_id=?3",
+        params![revision, now, item_id],
+    )?;
     Ok(())
 }
 

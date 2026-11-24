@@ -33,6 +33,14 @@ pub enum VaultAction {
     SshGitTrustCandidates,
     SshGitTrustNormalize { repositories: Vec<String> },
     SshGitBindings,
+    SshGitIdentityPreview { directory: String },
+    SshGitIdentityBind {
+        directory: String,
+        remote: String,
+        key_id: String,
+        config_revision: String,
+        expected_identity: Option<crate::ssh_git::GitCommitIdentity>,
+    },
     SshGitForget { scope: String },
     SshGitRechoose { scope: String },
     GeneratePassword {
@@ -192,7 +200,7 @@ impl VaultAction {
                 | Self::DuplicateLogins { .. }
                 | Self::PartitionCreate { .. } | Self::PartitionRename { .. } | Self::PartitionReorder { .. }
                 | Self::GroupRename { .. }
-                | Self::SshGitRulesTest { .. } | Self::SshGitBindings
+                | Self::SshGitRulesTest { .. } | Self::SshGitBindings | Self::SshGitIdentityPreview { .. }
                 | Self::SshGitTrustCandidates | Self::SshGitTrustNormalize { .. }
                 | Self::LoginWebsiteRules { .. }
                 | Self::WebsiteRulesTest { .. }
@@ -234,6 +242,10 @@ pub struct ItemDetails {
     pub ssh_sign_policy: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ssh_git_rules: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_git_identity: Option<crate::ssh_git::GitCommitIdentity>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ssh_public_comment_default: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomField {
@@ -258,6 +270,48 @@ fn parse<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
 }
 fn encode(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| CoreError::format("数据无法序列化"))
+}
+
+const SSH_GIT_FIELD: &str = "credpivot.ssh.git.v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSshGit {
+    identity: Option<crate::ssh_git::GitCommitIdentity>,
+    comment_default: bool,
+}
+
+fn ssh_git_field(field: &CustomField) -> Option<StoredSshGit> {
+    (field.name == SSH_GIT_FIELD && field.secret)
+        .then(|| serde_json::from_str(&field.value).ok())
+        .flatten()
+}
+
+// 两个字段只用于新版界面。磁盘格式沿用旧版可识别的自定义字段。
+pub(crate) fn decode_ssh_details(text: &str) -> Result<ItemDetails> {
+    let mut details: ItemDetails = parse(text)?;
+    if let Some(index) = details.custom_fields.iter().position(|field| ssh_git_field(field).is_some()) {
+        if let Some(stored) = ssh_git_field(&details.custom_fields.remove(index)) {
+            details.ssh_git_identity = details.ssh_git_identity.or(stored.identity);
+            details.ssh_public_comment_default |= stored.comment_default;
+        }
+    }
+    Ok(details)
+}
+
+pub(crate) fn encode_ssh_details(mut details: ItemDetails) -> Result<String> {
+    let stored = StoredSshGit {
+        identity: details.ssh_git_identity.take(),
+        comment_default: std::mem::take(&mut details.ssh_public_comment_default),
+    };
+    if stored.identity.is_some() || stored.comment_default {
+        details.custom_fields.push(CustomField {
+            name: SSH_GIT_FIELD.into(),
+            value: encode(&stored)?,
+            secret: true,
+        });
+    }
+    encode(&details)
 }
 pub(crate) fn rows(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(sql)?;
@@ -300,11 +354,10 @@ fn check_revision(actual: &str, expected: &str) -> Result<()> {
     }
 }
 pub(crate) fn details_for(conn: &Connection, item: &str) -> Result<ItemDetails> {
-    let text: String =
-        conn.query_row("SELECT details_json FROM items WHERE id=?1", [item], |r| {
-            r.get(0)
-        })?;
-    parse(&text)
+    let (kind, text): (String, String) = conn.query_row(
+        "SELECT kind,details_json FROM items WHERE id=?1", [item], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if kind == "ssh_key" { decode_ssh_details(&text) } else { parse(&text) }
 }
 
 pub(crate) fn history_limit(conn: &Connection, credential: &str) -> Result<usize> {
@@ -680,6 +733,7 @@ pub fn manage_credentials(conn: &Connection, action: VaultAction) -> Result<Valu
             }
             Ok(json!({"items":result}))
         }
+        SshGitIdentityPreview { .. } | SshGitIdentityBind { .. } => Err(CoreError::format("ssh.git.identity.failed")),
         SshGitForget {scope} => {
             if !scope.starts_with("git-ssh:") || scope.len()>160 { return Err(CoreError::format("ssh.git.invalidBinding")); }
             conn.execute("DELETE FROM sync_state WHERE key=?1",[scope])?;
@@ -938,6 +992,21 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             }
             details.pending_mfa_uris = stored.pending_mfa_uris;
             details.ssh_git_rules = crate::ssh_git::normalize_rules(&details.ssh_git_rules)?;
+            details.ssh_git_identity = if kind == "ssh_key" {
+                match details.ssh_git_identity.take() {
+                    Some(identity) => Some(identity.normalized()?),
+                    None => stored.ssh_git_identity.clone(),
+                }
+            } else {
+                None
+            };
+            details.ssh_public_comment_default = kind == "ssh_key"
+                && stored.ssh_public_comment_default && ssh_public_comment.is_none();
+            if details.custom_fields.len() >= 100
+                && (details.ssh_git_identity.is_some() || details.ssh_public_comment_default)
+            {
+                return Err(CoreError::format("ssh.git.identity.fieldsFull"));
+            }
             if !matches!(details.ssh_sign_policy.as_str(), "" | "session" | "confirm" | "biometric")
                 || details.notes.len() > 1_000_000
                 || details.otp_extra_parameters.len() > 32
@@ -985,29 +1054,19 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
                 )?;
             }
             let mut result = json!({"updated":true});
-            if let Some(comment) = ssh_public_comment {
-                if kind != "ssh_key" {
-                    return Err(CoreError::format("ssh.errors.comment"));
-                }
-                let comment = crate::repo_m2::validate_ssh_public_comment(&comment)?;
-                let (key_id, public): (String, String) = tx.query_row(
-                    "SELECT id,public_openssh FROM ssh_keys WHERE item_id=?1",
-                    [&item_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+            if kind == "ssh_key" && details.ssh_git_identity != stored.ssh_git_identity {
+                let key_id: String = tx.query_row(
+                    "SELECT id FROM ssh_keys WHERE item_id=?1", [&item_id], |row| row.get(0),
                 )?;
-                let mut parts = public.splitn(3, ' ');
-                if parts.next() != Some("ssh-ed25519") {
-                    return Err(CoreError::format("SSH 公钥格式无效"));
-                }
-                let blob = parts.next()
-                    .filter(|blob| !blob.is_empty() && !blob.contains(char::is_whitespace))
-                    .ok_or_else(|| CoreError::format("SSH 公钥格式无效"))?;
-                let mut public = format!("ssh-ed25519 {blob}");
-                if !comment.is_empty() {
-                    public.push(' ');
-                    public.push_str(comment);
-                }
-                tx.execute("UPDATE ssh_keys SET public_openssh=?1 WHERE id=?2", params![public, key_id])?;
+                result["git_identity_changed_for"] = json!(key_id);
+            }
+            if ssh_public_comment.is_some() && kind != "ssh_key" {
+                return Err(CoreError::format("ssh.errors.comment"));
+            }
+            // 编辑资料只保存用户这次提交的备注。Git 邮箱和密钥名称不能回头改已保存的公钥备注。
+            if let Some(comment) = ssh_public_comment {
+                let comment = crate::repo_m2::validate_ssh_public_comment(&comment)?;
+                let key_id = crate::repo_m2::update_ssh_public_comment(&tx, &item_id, comment)?;
                 result["ssh_key_id"] = json!(key_id);
                 result["ssh_public_comment"] = json!(comment);
             }
@@ -1018,9 +1077,10 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
                 }
             }
             let revision = new_revision();
+            let encoded = if kind == "ssh_key" { encode_ssh_details(details)? } else { encode(&details)? };
             tx.execute(
                 "UPDATE items SET details_json=?1,current_revision=?2,updated_at_ms=?3 WHERE id=?4",
-                params![encode(&details)?, revision, now_ms(), item_id],
+                params![encoded, revision, now_ms(), item_id],
             )?;
             if let Some(group) = group_id {
                 let group=group.trim();

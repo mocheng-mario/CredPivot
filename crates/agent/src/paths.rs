@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Default runtime paths under `~/.credpivot` (0700). Socket path kept short for AF_UNIX limits.
+/// Socket paths must stay short for AF_UNIX limits.
 pub fn runtime_dir() -> PathBuf {
-    dirs_home().join(".credpivot")
+    credpivot_core::app_data_dir()
 }
 
 pub fn agent_socket_path() -> PathBuf {
@@ -91,9 +91,12 @@ pub fn persist_active_vault_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 pub fn vault_data_dir() -> PathBuf {
-    std::env::var_os("CREDPIVOT_VAULT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| read_persisted_vault_dir().unwrap_or_else(|| runtime_dir().join("vault")))
+    if !crate::MACOS_DEBUG_BUILD {
+        if let Some(dir) = std::env::var_os("CREDPIVOT_VAULT_DIR") {
+            return PathBuf::from(dir);
+        }
+    }
+    read_persisted_vault_dir().unwrap_or_else(|| runtime_dir().join("vault"))
 }
 
 /// 每次 Vault 锁定递增；App 轮询以同步空闲锁等 UI。
