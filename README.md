@@ -1,6 +1,6 @@
 # CredPivot
 
-离线优先的 macOS / Android 凭据管理器，macOS 可配合 Chrome 扩展使用。当前 App 为 **0.1.0-beta.5+6**，仍需真实设备和网站兼容性验收。
+离线优先的 macOS / Android 凭据管理器，macOS 可配合 Chrome 和 Firefox 扩展使用。发布前请按验收清单验证真实设备和网站。
 
 ## 支持范围
 
@@ -10,8 +10,8 @@
 - 分区、分组与折叠、回收站、应用内快捷键、深浅色及语言包导入导出。
 - 实时搜索、按模块记忆排序、固定批量操作栏、Shift 连选、批量恢复及携带选择的分区迁移。
 - 重复网站账密对比与确认合并，合并前生成恢复点，原记录进入回收站。
-- 本地加密备份、恢复密钥、独立恢复 CLI；WebDAV 加密同步与冲突预览。
-- Chrome 顶层页面的手动保存/更新与填充；通行密钥为逐站启用的预览功能。
+- 本地加密备份、恢复密钥、独立恢复 CLI；WebDAV 和 Google Drive 加密同步与冲突预览。Google Drive 入口需要在构建时启用。
+- Chrome 和 Firefox 顶层页面的手动保存、更新与填充；通行密钥为逐站启用的预览功能。
 
 S3 只有占位入口；HOTP、其他 SSH 私钥算法和 Chrome iframe 登录填充尚不支持。内置语言为简体中文。Chrome 通行密钥目前限制为顶层 HTTPS、同主机 RP ID 和 ES256，条件式自动填充仍由浏览器处理。
 
@@ -19,13 +19,15 @@ S3 只有占位入口；HOTP、其他 SSH 私钥算法和 Chrome iframe 登录�
 
 发布产物分别提供，**CLI 不在 App 包内**：
 
-1. `CredPivot-<版本>-macos-<架构>.zip`：解压后将 App 放入 Applications 再运行。无付费开发者证书的 Beta 为本地签名包，未公证；首次打开可能需要在系统安全设置中明确允许。
+1. `CredPivot-<版本>-macos-<架构>.dmg`：打开镜像并将 CredPivot 拖入 Applications。Beta 本地签名包首次打开时可能需要在系统安全设置中明确允许。
 2. `CredPivot-Chrome-<插件版本>.zip`：解压，在 `chrome://extensions` 开启开发者模式并加载目录。在 App 的浏览器设置填写扩展 ID、更新 Native Host，然后在插件重试连接。移动 App 后应重新更新 Host。
-3. `credpivot-cli-<版本>-macos-<架构>.tar.gz`：独立恢复工具，无须先安装 App。解压后可直接执行；恢复目标必须是空目录。
+3. `CredPivot-Firefox-<插件版本>.xpi`：使用 Mozilla 签名的产物安装，再从 App 浏览器设置安装 Firefox Native Host。未提供签名包时，构建生成 `CredPivot-Firefox-<插件版本>-unsigned.zip`，解压后可在 `about:debugging` 下通过 `manifest.json` 临时加载。
+4. `credpivot-cli-<版本>-macos-<架构>.tar.gz`：独立恢复工具，无须先安装 App。解压后可直接执行；恢复目标必须是空目录。
+5. Android 使用正式签名的 `app-release.apk`，由 `make android-build-release` 单独构建。
 
-每个归档附带 `.sha256`。在归档所在目录执行 `shasum -a 256 -c <归档名>.sha256` 校验传输完整性；校验和不能代替发行方身份验证。
+macOS、CLI 和浏览器扩展打包时生成 `.sha256`。在产物所在目录执行 `shasum -a 256 -c <产物名>.sha256` 校验传输完整性。
 
-App 版本以 `apps/macos/pubspec.yaml` 为准，当前为 `0.1.0-beta.5+6`；Rust Agent、Native Host 与 CLI 的包版本为 `0.1.0-beta.5`，配套 Chrome 扩展为 `0.9.16`。App 诊断页集中展示版本、构建标识、协议、Schema 和 Native Host 安装状态；插件弹窗显示浏览器实际加载的插件版本及本机组件版本，版本不一致时提供更新步骤。不同组件不要求版本号相同。当前没有应用自动更新器，升级采用手动替换。
+App 版本见 `apps/macos/pubspec.yaml`，Rust Agent、Native Host 与 CLI 的包版本见根目录 `Cargo.toml`，Chrome 和 Firefox 的扩展版本见各自的 `manifest.json`。App 诊断页展示实际运行的版本、构建标识、协议、Schema 和 Native Host 安装状态。插件弹窗显示浏览器加载的插件及本机组件版本，并在需要时提供更新步骤。升级采用手动替换。
 
 ## 开始使用与备份
 
@@ -58,11 +60,11 @@ make macos-build-debug
 make release-app
 make release-cli
 make release-extension
-# 或一次生成三个独立下载项
+# 一次生成 macOS、CLI 和浏览器扩展产物
 make release
 ```
 
-产物与校验和输出到 `dist/`，只生成本地文件，不上传。Release 构建不覆盖开发机 `~/.credpivot` 中已安装的辅助程序；Debug 默认保留开发期同步行为，可用 `INSTALL_DEV_ARTIFACTS=0` 关闭。
+打包产物与校验和输出到 `dist/`。macOS Debug 和 Release 构建均使用 App 包内的辅助程序构建产物。Android Release 需要 `apps/macos/android/key.properties`，APK 输出到 `apps/macos/build/app/outputs/flutter-apk/`。
 
 `CREDPIVOT_DEV_SKIP_PEER_CHECK=1` 仅在 Debug 中跳过本机 IPC 对端路径、签名及摘要校验；不会直接解锁保险库。Release 忽略该开关。不要向普通用户推荐启用它。
 
