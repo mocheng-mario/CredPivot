@@ -1751,8 +1751,10 @@ async fn handle_request_inner(
                 None => return AgentResponse::err("locked", "database not attached"),
             };
             match result {
-                Ok(mut payload) => {
+                Ok(payload) => {
                     if revoke_ssh { v.ssh_authorization.clear(); }
+                    #[cfg(not(target_os = "android"))]
+                    let mut payload = payload;
                     #[cfg(not(target_os = "android"))]
                     if let Some(key_id) = payload["git_identity_changed_for"].as_str() {
                         let pending = crate::git_identity::refresh_bindings(&v, key_id).unwrap_or(true);

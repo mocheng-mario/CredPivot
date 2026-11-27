@@ -25,6 +25,7 @@ fn installed_git_helper_runtime_dir() -> Option<PathBuf> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn git_helper_runtime_dir() -> std::io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
