@@ -29,6 +29,11 @@ pub async fn call_in_process(
     req: AgentRequest,
 ) -> AgentResponse {
     expire_idle_session(state).await;
+    // 日志扫描不能占着进程内 IPC 锁，否则验证、状态和授权确认都要排队。
+    #[cfg(not(target_os = "android"))]
+    if req.is_ssh_auth_log() {
+        return crate::ipc::ssh_auth_log_response(state, true).await;
+    }
     let mut st = state.lock().await;
     handle_request(&mut st, req, RequestPeerContext { from_app: true, ..Default::default() }).await
 }

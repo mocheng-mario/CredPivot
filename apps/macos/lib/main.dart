@@ -1100,7 +1100,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
       case 2:
         return BrowserConnectionPage(active: _pageIndex == 2, busy: _busy);
       case 3:
-        return const SecurityCenterTab();
+        return SecurityCenterTab(key: ValueKey(_status['vault_id']));
       case passwordGeneratorPageIndex:
         return const PasswordGeneratorPage();
       case vaultTransferPageIndex:

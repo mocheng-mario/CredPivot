@@ -129,21 +129,28 @@ pub extern "C" fn credpivot_agent_request_json(request_json: *const c_char) -> *
         }
         CStr::from_ptr(request_json).to_string_lossy()
     };
-    let result = with_state(|st| {
-        let agent = st
-            .agent
-            .as_ref()
-            .ok_or_else(|| "agent_not_started".to_string())?;
+    let result = (|| {
         let req: AgentRequest =
             serde_json::from_str(&req_str).map_err(|_| {
                 credpivot_agent::diagnostics::warn("ffi", "invalid request JSON");
                 "bad json: invalid request".to_string()
             })?;
-        let resp = st
-            .runtime
-            .block_on(call_in_process(&agent.state, req));
-        serde_json::to_string(&resp).map_err(|e| e.to_string())
-    });
+        #[cfg(not(target_os = "android"))]
+        if req.is_ssh_auth_log() {
+            // 日志扫描期间允许其他 FFI 调用继续，Agent 会在返回前复查保险库状态。
+            let (runtime, state) = with_state(|st| {
+                let agent = st.agent.as_ref().ok_or_else(|| "agent_not_started".to_string())?;
+                Ok((st.runtime.handle().clone(), agent.state.clone()))
+            })?;
+            let response = runtime.block_on(call_in_process(&state, req));
+            return serde_json::to_string(&response).map_err(|e| e.to_string());
+        }
+        with_state(|st| {
+            let agent = st.agent.as_ref().ok_or_else(|| "agent_not_started".to_string())?;
+            let response = st.runtime.block_on(call_in_process(&agent.state, req));
+            serde_json::to_string(&response).map_err(|e| e.to_string())
+        })
+    })();
     match result {
         Ok(json) => CString::new(json).map(CString::into_raw).unwrap_or(std::ptr::null_mut()),
         Err(e) => json_err(&e),

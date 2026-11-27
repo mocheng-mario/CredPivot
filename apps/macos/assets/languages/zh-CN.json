@@ -10155,6 +10155,62 @@
         "vault_tools.dart"
       ]
     },
+    "ssh.authLog.refresh": {
+      "source": "刷新授权记录",
+      "translation": "刷新授权记录",
+      "description": "刷新 SSH 授权记录",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.authLog.title": {
+      "source": "SSH 授权记录",
+      "translation": "SSH 授权记录",
+      "description": "安全中心中的 SSH 授权记录",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.authLog.subtitle": {
+      "source": "保留最近 7 天，记录发起目录、密钥、远端和操作。同一天写满后会继续记到下一个文件。",
+      "translation": "保留最近 7 天，记录发起目录、密钥、远端和操作。同一天写满后会继续记到下一个文件。",
+      "description": "SSH 授权记录说明",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.authLog.empty": {
+      "source": "最近 7 天没有 SSH 授权记录。",
+      "translation": "最近 7 天没有 SSH 授权记录。",
+      "description": "SSH 授权记录为空",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.authLog.failed": {
+      "source": "无法读取 SSH 授权记录。",
+      "translation": "无法读取 SSH 授权记录。",
+      "description": "SSH 授权记录读取失败",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.authLog.command": {
+      "source": "命令",
+      "translation": "命令",
+      "description": "SSH 授权记录中的 Git 命令",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.authLog.repository": {
+      "source": "仓库",
+      "translation": "仓库",
+      "description": "SSH 授权记录中的仓库",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
+    "ssh.authLog.directory": {
+      "source": "目录",
+      "translation": "目录",
+      "description": "SSH 授权记录中的发起目录",
+      "placeholders": {},
+      "locations": ["vault_tools.dart"]
+    },
     "vaultTools.copy.message": {
       "source": "验证码即将过期，等待下一周期…",
       "translation": "验证码即将过期，等待下一周期…",

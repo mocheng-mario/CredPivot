@@ -230,6 +230,11 @@ async fn handle_ipc_connection(
     };
 
     expire_idle_session(&state).await;
+    #[cfg(not(target_os = "android"))]
+    if req.is_ssh_auth_log() {
+        let resp = ssh_auth_log_response(&state, peer.from_app).await;
+        return write_ipc_response(stream, resp).await;
+    }
     let resp = {
         let mut st = state.lock().await;
         handle_request(&mut st, req, peer).await
@@ -273,6 +278,48 @@ async fn peer_context_for_pid(
     {
         let _ = peer_pid;
         Ok(RequestPeerContext::default())
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn ssh_auth_log_response(state: &Arc<Mutex<IpcState>>, from_app: bool) -> AgentResponse {
+    if !from_app {
+        return AgentResponse::err("forbidden", "ssh authorization log is App-only");
+    }
+    let vault = {
+        let st = state.lock().await;
+        if st.shutting_down {
+            return AgentResponse::err("shutting_down", "agent is shutting down");
+        }
+        st.vault.clone()
+    };
+    read_ssh_auth_log(&vault).await
+}
+
+#[cfg(not(target_os = "android"))]
+async fn read_ssh_auth_log(vault: &Mutex<VaultSession>) -> AgentResponse {
+    let (vault_id, lock_generation) = {
+        let v = vault.lock().await;
+        let Some(db) = v.db.as_ref().filter(|_| v.unlocked) else {
+            return AgentResponse::err("locked", "vault locked");
+        };
+        (db.vault_id(), crate::paths::read_vault_lock_generation())
+    };
+    let records = tokio::task::spawn_blocking(move || crate::ssh_auth_log::list(vault_id)).await;
+    let v = vault.lock().await;
+    if !v.unlocked {
+        return AgentResponse::err("locked", "vault locked");
+    }
+    if v.db.as_ref().map(|db| db.vault_id()) != Some(vault_id)
+        || crate::paths::read_vault_lock_generation() != lock_generation
+    {
+        return AgentResponse::err("conflict", "vault changed");
+    }
+    drop(v);
+    match records {
+        Ok(Ok(items)) => AgentResponse::ok(json!({"items": items})),
+        Ok(Err(error)) => AgentResponse::err("vault", error.to_string()),
+        Err(error) => AgentResponse::err("vault", error.to_string()),
     }
 }
 
@@ -1645,6 +1692,12 @@ async fn handle_request_inner(
                 Ok(payload) => AgentResponse::ok(payload),
                 Err(e) => AgentResponse::err("vault", e.to_string()),
             }
+        }
+        #[cfg(not(target_os = "android"))]
+        AgentRequest::VaultManage { action: credpivot_core::VaultAction::SshAuthLog } => {
+            // 套接字和进程内入口在加锁前读日志。这里只服务已经持有 IpcState 的直接调用。
+            if !peer.from_app { return AgentResponse::err("forbidden", "ssh authorization log is App-only"); }
+            read_ssh_auth_log(&st.vault).await
         }
         #[cfg(not(target_os = "android"))]
         AgentRequest::VaultManage { action: credpivot_core::VaultAction::SshGitIdentityPreview { directory } } => {

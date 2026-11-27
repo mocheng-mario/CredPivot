@@ -103,11 +103,11 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   @objc func quitApp() {
-    _ = CredPivotRustFFI.stop()
     NSApp.terminate(nil)
   }
 
   override func applicationWillTerminate(_ notification: Notification) {
+    _ = CredPivotRustFFI.stop()
     ConcealedPasteboard.clearIfOwned()
     super.applicationWillTerminate(notification)
   }

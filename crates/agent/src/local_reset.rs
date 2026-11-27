@@ -31,6 +31,12 @@ pub fn reset_app(active: &Path) -> io::Result<()> {
     if outside {
         remove_vault_files(&current)?;
     }
+    #[cfg(not(target_os = "android"))]
+    {
+        // 等待在写的日志，丢弃已排队但未写入的记录，避免重建刚删除的运行目录。
+        return crate::ssh_auth_log::reset_runtime(|| remove_runtime(&runtime));
+    }
+    #[cfg(target_os = "android")]
     remove_runtime(&runtime)
 }
 

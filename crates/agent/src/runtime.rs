@@ -21,6 +21,8 @@ pub struct AgentRuntime {
     ipc_task: JoinHandle<()>,
     #[cfg(not(target_os = "android"))]
     ssh_task: JoinHandle<()>,
+    #[cfg(not(target_os = "android"))]
+    ssh_auth_log_task: JoinHandle<()>,
     restore_task: JoinHandle<()>,
     idle_task: JoinHandle<()>,
 }
@@ -114,6 +116,18 @@ impl AgentRuntime {
             }
         });
 
+        #[cfg(not(target_os = "android"))]
+        let ssh_auth_log_task = tokio::spawn(async {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if !matches!(tokio::task::spawn_blocking(crate::ssh_auth_log::prune_expired).await, Ok(Ok(()))) {
+                    crate::diagnostics::warn("ssh_auth", "expired authorization records were not removed");
+                }
+            }
+        });
+
         crate::diagnostics::info("agent", "runtime started");
         Ok(Self {
             _lock: lock,
@@ -122,6 +136,8 @@ impl AgentRuntime {
             ipc_task,
             #[cfg(not(target_os = "android"))]
             ssh_task,
+            #[cfg(not(target_os = "android"))]
+            ssh_auth_log_task,
             restore_task,
             idle_task,
         })
@@ -139,11 +155,14 @@ impl AgentRuntime {
         {
             self.ipc_task.abort();
             self.ssh_task.abort();
-            let _ = tokio::join!(self.ipc_task, self.ssh_task);
+            self.ssh_auth_log_task.abort();
+            let _ = tokio::join!(self.ipc_task, self.ssh_task, self.ssh_auth_log_task);
         }
         self.restore_task.abort();
         self.idle_task.abort();
         let _ = tokio::join!(self.restore_task, self.idle_task);
+        #[cfg(not(target_os = "android"))]
+        crate::ssh_auth_log::drain().await;
         crate::diagnostics::info("agent", "runtime stopped");
     }
 }

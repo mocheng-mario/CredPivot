@@ -357,6 +357,11 @@ pub enum AgentRequest {
 }
 
 impl AgentRequest {
+    #[cfg(not(target_os = "android"))]
+    pub fn is_ssh_auth_log(&self) -> bool {
+        matches!(self, Self::VaultManage { action: credpivot_core::VaultAction::SshAuthLog })
+    }
+
     /// 仅记录固定操作名，不序列化含密码、令牌或导入内容的请求。
     pub fn operation(&self) -> &'static str {
         match self {

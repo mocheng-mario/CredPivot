@@ -1109,7 +1109,7 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
             return Ok((key.id.clone(), None, false, GitContext {
                 repository: remote, authorization_scope, authorization_generation: v.ssh_authorization.generation,
                 ssh_path: path_hash, ssh_alias: alias.map(str::to_owned),
-                trusted_repository: false, manually_signed: Default::default(), signed: Default::default(),
+                trusted_repository: false, manually_signed: Default::default(), signed: Default::default(), audit: None,
                 selection_source: source, matched_rule: None,
             }));
         }
@@ -1123,7 +1123,7 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
             return Ok((key.id.clone(), None, false, GitContext {
                 repository: remote, authorization_scope, authorization_generation: v.ssh_authorization.generation,
                 ssh_path: path_hash, ssh_alias: alias.map(str::to_owned),
-                trusted_repository: false, manually_signed: Default::default(), signed: Default::default(),
+                trusted_repository: false, manually_signed: Default::default(), signed: Default::default(), audit: None,
                 selection_source: "remote_memory", matched_rule: None,
             }));
         }
@@ -1146,7 +1146,7 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
             id:id.clone(),key_label:String::new(),fingerprint:String::new(),caller:"Git SSH".into(),policy:"git_select".into(),
             git:Some(GitContext {repository:remote.clone(),authorization_scope:authorization_scope.clone(),authorization_generation:generation,
                 ssh_path:path_hash.clone(),ssh_alias:alias.map(str::to_owned),
-                trusted_repository:false,manually_signed:Default::default(),signed:Default::default(),
+                trusted_repository:false,manually_signed:Default::default(),signed:Default::default(),audit:None,
                 selection_source:"reselect",matched_rule:None}),
             candidates:candidates.clone(),created:Instant::now(),reply,
             reuse_seconds:Some(credpivot_core::effective_app_settings().git_ssh_auth_seconds),
@@ -1171,7 +1171,7 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
     Ok((key.id,Some(candidate["policy"].as_str().ok_or_else(failure)?.into()),true,GitContext {
         repository:remote,authorization_scope,authorization_generation:generation,selection_source:"manual",matched_rule:candidate["rule"].as_str().map(str::to_owned),
         ssh_path:path_hash,ssh_alias:alias.map(str::to_owned),
-        trusted_repository:false,manually_signed:Default::default(),signed:Default::default(),
+        trusted_repository:false,manually_signed:Default::default(),signed:Default::default(),audit:None,
     }))
 }
 
@@ -1193,6 +1193,8 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
     let request: Value = serde_json::from_slice(body).map_err(|_|failure())?;
     let auto = request["allow_automatic_identity"] == true && git_checkout::enabled();
     let signature_ack = request["signature_ack"] == true;
+    let origin_directory = request["origin_directory"].as_str().unwrap_or("").to_owned();
+    let operation = request["operation"].as_str().unwrap_or("").to_owned();
     let remembered_database: Option<(u64, u64)> = serde_json::from_value(request["remembered_database"].clone())
         .map_err(|_| failure())?;
     let remembered_scope = request["remembered_scope"].as_str().map(str::to_owned);
@@ -1218,13 +1220,13 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
     if !vault.lock().await.unlocked {
         let git=GitContext {repository:target.normalized().map_err(|_|failure())?,authorization_scope:target.identity().map_err(|_|failure())?,
             ssh_path:path_hash,ssh_alias:alias.clone(),
-            trusted_repository,manually_signed:Default::default(),signed:Default::default(),
+            trusted_repository,manually_signed:Default::default(),signed:Default::default(),audit:None,
             authorization_generation:0,selection_source:"pending",matched_rule:None};
         if ssh_agent::authorize_unlock(stream, &vault, "CredPivot Git SSH", Some(&git)).await.is_none() {
             return selection_reply(stream, json!({"error": AUTHORIZATION_FAILED})).await;
         }
     }
-    let (key_id, confirmed_policy, remember, git) = match choose(
+    let (key_id, confirmed_policy, remember, mut git) = match choose(
         stream, &vault, &target, remembered_database, remembered_scope.as_deref(), require_local, alias.as_deref(),
         routing_workspace.as_deref(),
     ).await {
@@ -1234,6 +1236,7 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
         }
         Err(error) => return Err(error),
     };
+    git.audit = Some(ssh_agent::GitAudit { origin_directory, operation });
     let directory=crate::paths::runtime_dir().join("git-sockets"); std::fs::create_dir_all(&directory)?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&directory,std::fs::Permissions::from_mode(0o700))?; }
     let nonce=uuid::Uuid::new_v4().simple().to_string();
@@ -1446,6 +1449,15 @@ pub fn run_adapter() -> std::result::Result<i32,String> {
         return Ok(system_ssh(&args, &config, inherited_sandbox));
     }
     adapter().map_err(|_| "CredPivot Git SSH 连接失败或已取消。请确认 App 已启动、保险库可解锁，以及 Git 接入与密钥使用范围配置正确。".into())
+}
+
+fn origin_directory() -> String {
+    std::env::current_dir()
+        .ok()
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .filter(|path| path.len() <= 4096 && !path.chars().any(char::is_control))
+        .unwrap_or_default()
 }
 
 fn git_remote_command(input: &str) -> Option<(&str, String)> {
@@ -2209,9 +2221,11 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
         eprintln!("CredPivot: 当前 SSH 配置禁用了 Agent，请在「Git 自动选择密钥」中检查绑定。");
         return Ok(1);
     }
-    if !matches!(command, "git-upload-pack" | "git-receive-pack") {
-        return Err("unsupported Git operation".into());
-    }
+    let operation = match command {
+        "git-upload-pack" => "fetch",
+        "git-receive-pack" => "push",
+        _ => return Err("unsupported Git operation".into()),
+    };
     let transport = PreparedSshTransport::prepare(&original_args, &args, index, &config, &target, &runtime)?;
     let socket = runtime.join("ssh.sock");
     let Ok(mut control) = std::os::unix::net::UnixStream::connect(&socket) else {
@@ -2235,6 +2249,8 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
             &target.workspace, &args[index], &path, &args[..index],
         )?);
     }
+    selection["origin_directory"] = json!(origin_directory());
+    selection["operation"] = json!(operation);
     let mut request=SELECT_PREFIX.to_vec(); request.extend(serde_json::to_vec(&selection)?);
     control.write_all(&(request.len() as u32).to_be_bytes())?; control.write_all(&request)?;
     let mut size=[0;4]; control.read_exact(&mut size)?; let size=u32::from_be_bytes(size) as usize;

@@ -1427,6 +1427,12 @@ class SecurityCenterTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListView(
     padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
-    children: const [CredentialSecurityReport()],
+    children: [
+      const CredentialSecurityReport(),
+      if (defaultTargetPlatform != TargetPlatform.android) ...const [
+        SizedBox(height: 16),
+        SshAuthLogPanel(),
+      ],
+    ],
   );
 }

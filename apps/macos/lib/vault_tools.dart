@@ -25,6 +25,7 @@ Future<Map<String, dynamic>> vaultAction(
     'totp_status',
     'item_search',
     'security_report',
+    'ssh_auth_log',
     'trash_list',
     'note_create'
   }.contains(action['action']);
@@ -1745,6 +1746,47 @@ Future<bool> showRecoveryCodesEditor(BuildContext context) async {
   finally { service.dispose(); codes.dispose(); }
 }
 
+class _SecurityCenterPanel extends StatelessWidget {
+  const _SecurityCenterPanel({
+    required this.title,
+    required this.subtitle,
+    required this.icon,
+    required this.refreshTooltip,
+    required this.onRefresh,
+    required this.child,
+  });
+
+  final String title;
+  final String subtitle;
+  final IconData icon;
+  final String refreshTooltip;
+  final VoidCallback? onRefresh;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => AppPanel(
+    child: ExpansionTile(
+      initiallyExpanded: false,
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(top: 16),
+      shape: const Border(),
+      collapsedShape: const Border(),
+      leading: Icon(icon, size: 19, color: AppColors.primary),
+      title: Row(children: [
+        Expanded(child: LText(title, style: Theme.of(context).textTheme.titleMedium)),
+        IconButton(
+          onPressed: onRefresh,
+          tooltip: tr(refreshTooltip),
+          icon: const Icon(Icons.refresh_rounded),
+        ),
+      ]),
+      subtitle: LText(subtitle, style: Theme.of(context).textTheme.bodySmall),
+      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [child],
+    ),
+  );
+}
+
 class CredentialSecurityReport extends StatefulWidget {
   const CredentialSecurityReport({super.key});
   @override
@@ -1782,39 +1824,200 @@ class _CredentialSecurityReportState extends State<CredentialSecurityReport> {
         counts.update(reason, (count) => count + 1, ifAbsent: () => 1);
       }
     }
-    return AppPanel(title: tr('vaultTools.build.title'), icon: Icons.security_outlined,
-    subtitle: tr('vaultTools.build.description.item2'),
-    trailing: IconButton(onPressed: loading ? null : load, tooltip: tr('vaultTools.build.text.item67'), icon: const Icon(Icons.refresh_rounded)),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Align(alignment: Alignment.centerLeft, child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 280),
-        child: DropdownButtonFormField<String>(
-          initialValue: filter,
-          isExpanded: true,
-          decoration: InputDecoration(labelText: tr('securityReport.filter'), isDense: true),
-          items: [for (final entry in labels.entries)
-            DropdownMenuItem(value: entry.key,
-              child: Text('${tr(entry.value)} · ${counts[entry.key] ?? 0}', overflow: TextOverflow.ellipsis))],
-          onChanged: (value) { if (value != null) setState(() => filter = value); },
+    return _SecurityCenterPanel(
+      title: 'vaultTools.build.title',
+      subtitle: 'vaultTools.build.description.item2',
+      icon: Icons.security_outlined,
+      refreshTooltip: 'vaultTools.build.text.item67',
+      onRefresh: loading ? null : load,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 280),
+            child: DropdownButtonFormField<String>(
+              initialValue: filter,
+              isExpanded: true,
+              decoration: InputDecoration(labelText: tr('securityReport.filter'), isDense: true),
+              items: [
+                for (final entry in labels.entries)
+                  DropdownMenuItem(
+                    value: entry.key,
+                    child: Text('${tr(entry.value)} · ${counts[entry.key] ?? 0}', overflow: TextOverflow.ellipsis),
+                  ),
+              ],
+              onChanged: (value) { if (value != null) setState(() => filter = value); },
+            ),
+          ),
         ),
-      )),
-      const SizedBox(height: 12),
-      if (loading) const LinearProgressIndicator(),
-      if (error.isNotEmpty) AppNotice(error),
-      if (!loading && error.isEmpty && visible.isEmpty)
-        const LText('vaultTools.build.text.item68'),
-      ConstrainedBox(constraints: const BoxConstraints(maxHeight: 360), child: ListView(shrinkWrap: true, primary: false, children: [
-        for (final row in visible) ListTile(
-          contentPadding: EdgeInsets.zero, title: Text(row['title']?.toString() ?? ''),
-          subtitle: Text([row['partition_name'], (row['reasons'] as List).map((value) => tr(labels[value] ?? value.toString())).join(' · ')].where((v) => v != null && v != '').join(' · ')),
-          onTap: () => openCredentialActions(context,row),
-          trailing: PopupMenuButton<String>(tooltip: tr('vaultTools.build.text.item47'), onSelected: (action) => openCredentialActions(context,row,action:action),
-            itemBuilder: (_) => const [
-              PopupMenuItem(value:'edit',child:LText('vaultTools.build.text.item48')),
-              PopupMenuItem(value:'history',child:LText('vaultTools.build.text.item4')),
-              PopupMenuItem(value:'details',child:LText('vaultTools.build.text.item49')),
-            ])),
-      ])),
-    ]));
+        const SizedBox(height: 12),
+        if (loading) const LinearProgressIndicator(),
+        if (error.isNotEmpty) AppNotice(error),
+        if (!loading && error.isEmpty && visible.isEmpty)
+          const LText('vaultTools.build.text.item68'),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 360),
+          child: ListView.separated(
+            shrinkWrap: true,
+            primary: false,
+            itemCount: visible.length,
+            separatorBuilder: (context, index) => const Divider(),
+            itemBuilder: (_, index) {
+              final row = visible[index];
+              final reasons = (row['reasons'] as List)
+                  .map((value) => tr(labels[value] ?? value.toString()))
+                  .join(' · ');
+              final description = [row['partition_name'], reasons]
+                  .where((value) => value != null && value != '')
+                  .join(' · ');
+              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(row['title']?.toString() ?? '', maxLines: 1, overflow: TextOverflow.ellipsis),
+                if (description.isNotEmpty)
+                  Text(description, style: TextStyle(fontSize: 12, height: 1.4, color: AppColors.muted)),
+                const SizedBox(height: 4),
+                Wrap(spacing: 4, children: [
+                  TextButton(
+                    onPressed: () => openCredentialActions(context, row, action: 'edit'),
+                    child: const LText('vaultTools.build.text.item48'),
+                  ),
+                  TextButton(
+                    onPressed: () => openCredentialActions(context, row, action: 'history'),
+                    child: const LText('vaultTools.build.text.item4'),
+                  ),
+                  TextButton(
+                    onPressed: () => openCredentialActions(context, row, action: 'details'),
+                    child: const LText('vaultTools.build.text.item49'),
+                  ),
+                ]),
+              ]);
+            },
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+class SshAuthLogPanel extends StatefulWidget {
+  const SshAuthLogPanel({super.key});
+  @override
+  State<SshAuthLogPanel> createState() => _SshAuthLogPanelState();
+}
+
+class _SshAuthLogPanelState extends State<SshAuthLogPanel> {
+  List<Map<String, dynamic>> rows = [];
+  String error = '';
+  bool loading = false;
+  int generation = 0;
+
+  @override
+  void initState() { super.initState(); load(); }
+
+  Future<void> load() async {
+    final version = ++generation;
+    if (!mounted) return;
+    setState(() { loading = true; error = ''; });
+    try {
+      final result = await AgentBridge.manage({'action': 'ssh_auth_log'});
+      if (!mounted || version != generation) return;
+      final items = result['items'] as List? ?? [];
+      setState(() => rows = items.map((item) => Map<String, dynamic>.from(item as Map)).toList());
+    } catch (e) {
+      if (mounted && version == generation) {
+        setState(() => error = e is AgentException ? e.message : tr('ssh.authLog.failed'));
+      }
+    } finally {
+      if (mounted && version == generation) setState(() => loading = false);
+    }
+  }
+
+  String when(Object? value) {
+    final ms = value is int ? value : int.tryParse('$value');
+    if (ms == null) return '';
+    final time = DateTime.fromMillisecondsSinceEpoch(ms);
+    String two(int number) => number.toString().padLeft(2, '0');
+    final clock = '${two(time.hour)}:${two(time.minute)}';
+    final today = DateTime.now();
+    if (time.year == today.year && time.month == today.month && time.day == today.day) return clock;
+    return '${two(time.month)}-${two(time.day)} $clock';
+  }
+
+  String command(Object? value) {
+    return switch (value?.toString()) {
+      'fetch' => 'git fetch',
+      'push' => 'git push',
+      'ssh' => 'SSH',
+      _ => '',
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _SecurityCenterPanel(
+      title: 'ssh.authLog.title',
+      subtitle: 'ssh.authLog.subtitle',
+      icon: Icons.history_rounded,
+      refreshTooltip: 'ssh.authLog.refresh',
+      onRefresh: loading ? null : load,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (loading) const LinearProgressIndicator(),
+        if (error.isNotEmpty) AppNotice(error),
+        if (!loading && error.isEmpty && rows.isEmpty) const LText('ssh.authLog.empty'),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 360),
+          child: ListView.separated(
+            shrinkWrap: true,
+            primary: false,
+            itemCount: rows.length,
+            separatorBuilder: (context, index) => const Divider(),
+            itemBuilder: (_, index) {
+              final row = rows[index];
+              return _SshAuthRecord(
+                row: row,
+                when: when(row['at_ms']),
+                command: command(row['operation']),
+              );
+            },
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+class _SshAuthRecord extends StatelessWidget {
+  const _SshAuthRecord({required this.row, required this.when, required this.command});
+
+  final Map<String, dynamic> row;
+  final String when;
+  final String command;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = row['key_label']?.toString() ?? '';
+    final id = row['key_id']?.toString() ?? '';
+    final title = label.isNotEmpty ? label : (id.isNotEmpty ? id : tr('ssh.git.missingKey'));
+    final fields = [
+      (tr('ssh.authLog.command'), command),
+      (tr('ssh.authLog.repository'), row['remote']?.toString() ?? ''),
+      (tr('ssh.authLog.directory'), row['directory']?.toString() ?? ''),
+    ].where((field) => field.$2.isNotEmpty);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Expanded(child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+        if (when.isNotEmpty) ...[
+          const SizedBox(width: 12),
+          Text(when, style: TextStyle(fontSize: 12, color: AppColors.muted)),
+        ],
+      ]),
+      for (final field in fields)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            SizedBox(width: 48, child: Text('${field.$1}：', style: TextStyle(fontSize: 12, height: 1.4, color: AppColors.muted))),
+            Expanded(child: SelectableText(field.$2, style: const TextStyle(fontSize: 13, height: 1.4))),
+          ]),
+        ),
+    ]);
   }
 }

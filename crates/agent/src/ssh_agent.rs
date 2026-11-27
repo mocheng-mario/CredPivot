@@ -1,6 +1,8 @@
 #[cfg(not(target_os = "android"))]
 use crate::error::{AgentError, Result};
 #[cfg(not(target_os = "android"))]
+use crate::ssh_auth_log::{self, SignedAuthorization};
+#[cfg(not(target_os = "android"))]
 use crate::vault_session::VaultSession;
 #[cfg(not(target_os = "android"))]
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -61,9 +63,19 @@ pub(crate) struct GitContext {
     #[serde(skip)]
     #[cfg(not(target_os = "android"))]
     pub signed: Arc<std::sync::atomic::AtomicBool>,
+    #[serde(skip)]
+    #[cfg(not(target_os = "android"))]
+    pub audit: Option<GitAudit>,
     pub selection_source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_rule: Option<String>,
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Debug, Clone)]
+pub(crate) struct GitAudit {
+    pub origin_directory: String,
+    pub operation: String,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -154,8 +166,11 @@ pub(crate) fn signing_policy(v: &VaultSession, id: &str) -> Result<(String, Stri
 }
 
 #[cfg(not(target_os = "android"))]
-async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<VaultSession>>, msg: &[u8], caller: &str, scope: &str, selected: Option<&str>, git: Option<&GitContext>) -> Result<Vec<u8>> {
-    let refused = || Ok(failure_packet());
+type SignReply = (Vec<u8>, Option<SignedAuthorization>);
+
+#[cfg(not(target_os = "android"))]
+async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<VaultSession>>, msg: &[u8], caller: &str, scope: &str, selected: Option<&str>, git: Option<&GitContext>) -> Result<SignReply> {
+    let refused = || Ok((failure_packet(), None));
     let (id, key_id, expected_key, policy, generation, receiver) = {
         let mut v = vault.lock().await;
         if session_denied(&mut v)
@@ -169,8 +184,8 @@ async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<
         let git_reuse_seconds=if git.is_some() && policy=="session" {credpivot_core::effective_app_settings().git_ssh_auth_seconds} else {0};
         v.ssh_authorization.expire();
         if v.ssh_authorization.approved_once.remove(&(key_id.clone(),scope.into())).is_some_and(|(_,saved)|saved==policy) {
-            let result=sign_request(&v,msg,&key_id)?;
-            if result.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE) {
+            let result=sign_request(&v,msg,&key_id,git)?;
+            if result.0.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE) {
                 if let Some(git)=git { git.manually_signed.store(true,std::sync::atomic::Ordering::Relaxed); }
                 if policy=="session" {
                     grant_session_authorization(&mut v,&key_id,scope,git);
@@ -183,15 +198,15 @@ async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<
                     id == key_id && fingerprint == crate::git_ssh::blob_fingerprint(&blob)
                 })
         }) {
-            v.touch_activity(); return sign_request(&v,msg,&key_id);
+            v.touch_activity(); return sign_request(&v,msg,&key_id,git);
         }
         if git_reuse_seconds>0 && git.is_some_and(|g|!g.authorization_scope.is_empty()
             && v.ssh_authorization.git_grants.contains_key(&(key_id.clone(),g.authorization_scope.clone(),g.ssh_path.clone()))) {
-            v.touch_activity(); return sign_request(&v,msg,&key_id);
+            v.touch_activity(); return sign_request(&v,msg,&key_id,git);
         }
         if policy == "session" && v.ssh_authorization.grants.contains_key(&(key_id.clone(),scope.into())) {
             v.touch_activity();
-            return sign_request(&v,msg,&key_id);
+            return sign_request(&v,msg,&key_id,git);
         }
         if v.ssh_authorization.pending.len() >= 8 { return refused(); }
         let (reply, receiver) = oneshot::channel();
@@ -218,8 +233,8 @@ async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<
     if !approved || session_denied(&mut v) || v.ssh_authorization.generation != generation
         || requested_identity(&v,msg,selected)?.as_ref() != Some(&(key_id.clone(),expected_key))
         || signing_policy(&v,&key_id)?.1 != policy { return refused(); }
-    let result = sign_request(&v,msg,&key_id)?;
-    if result.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE) {
+    let result = sign_request(&v,msg,&key_id,git)?;
+    if result.0.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE) {
         if let Some(git)=git { git.manually_signed.store(true,std::sync::atomic::Ordering::Relaxed); }
         if policy == "session" {
             grant_session_authorization(&mut v,&key_id,scope,git);
@@ -343,15 +358,21 @@ async fn normal_connection_with_scope(stream: &mut tokio::net::UnixStream, vault
     }).unwrap_or_else(||"本地 SSH 进程".into());
     loop {
         let msg=if let Some(first)=first.take() { first } else { match read_message(stream).await? {Some(msg)=>msg,None=>break} };
-        let response=match msg[0] {
-            SSH_AGENTC_REQUEST_IDENTITIES=>authorized_identities(stream,&vault,&caller,selected.as_deref(),git.as_ref()).await?,
+        let (response, audit)=match msg[0] {
+            SSH_AGENTC_REQUEST_IDENTITIES=>(authorized_identities(stream,&vault,&caller,selected.as_deref(),git.as_ref()).await?,None),
             SSH_AGENTC_SIGN_REQUEST=>authorized_sign(stream,&vault,&msg,&caller,&connection,selected.as_deref(),git.as_ref()).await?,
-            _=>failure_packet(),
+            _=>(failure_packet(),None),
         };
+        // 签名完成后提交独立日志任务。控制连接关闭不会取消已经排队的写入。
+        let log_write = audit.map(|record| tokio::task::spawn_blocking(move || ssh_auth_log::record(record)));
         if let Some(git) = git.as_ref().filter(|_| response.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE)) {
             git.signed.store(true, std::sync::atomic::Ordering::Release);
         }
-        stream.write_all(&response).await?;
+        let written = stream.write_all(&response).await;
+        if let Some(log_write) = log_write {
+            let _ = log_write.await;
+        }
+        written?;
     }
     Ok(())
 }
@@ -442,16 +463,33 @@ fn sign_data<'a>(msg: &'a [u8], expected: &[u8]) -> Result<Option<&'a [u8]>> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn sign_request(vault: &VaultSession, msg: &[u8], key_id: &str) -> Result<Vec<u8>> {
+fn sign_request(vault: &VaultSession, msg: &[u8], key_id: &str, git: Option<&GitContext>) -> Result<SignReply> {
     let db=vault.db.as_ref().ok_or(AgentError::Locked)?;
     let mut record=db.load_ssh_key(key_id).map_err(|_|AgentError::Protocol("SSH identity unavailable".into()))?;
     let key=SigningKey::from_bytes(&record.seed); record.seed.zeroize();
-    let Some(data)=sign_data(msg,&ed25519_key_blob(&key.verifying_key()))? else { return Ok(failure_packet()); };
+    let Some(data)=sign_data(msg,&ed25519_key_blob(&key.verifying_key()))? else { return Ok((failure_packet(), None)); };
     let sig=key.sign(data);
+    let (directory, remote, operation) = git.and_then(|git| {
+        git.audit.as_ref().map(|audit| {
+            (audit.origin_directory.as_str(), git.authorization_scope.as_str(), audit.operation.as_str())
+        })
+    }).unwrap_or(("", "", "ssh"));
+    let audit = SignedAuthorization {
+        // 停机开始时会先锁库，已生成的签名须在释放保险库锁之前登记待写日志。
+        pending_write: ssh_auth_log::track_write(),
+        at: std::time::SystemTime::now(),
+        generation: ssh_auth_log::generation(),
+        vault_id: db.vault_id(),
+        directory: directory.to_owned(),
+        key_id: record.id,
+        key_label: record.label,
+        remote: remote.to_owned(),
+        operation: operation.to_owned(),
+    };
     let sig_blob=ssh_ed25519_signature_blob(&sig.to_bytes());
     let mut body=vec![SSH_AGENT_SIGN_RESPONSE];
     body.extend_from_slice(&(sig_blob.len() as u32).to_be_bytes()); body.extend_from_slice(&sig_blob);
-    Ok(frame(&body))
+    Ok((frame(&body), Some(audit)))
 }
 
 #[cfg(not(target_os = "android"))]

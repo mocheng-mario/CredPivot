@@ -2298,7 +2298,9 @@ final class CredPivotPlatform: NSObject {
         requestObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       }
       let requestType = requestObject?["type"] as? String ?? ""
-      if ["status", "sync_status", "app_settings_get", "browser_mfa_pending"].contains(requestType) {
+      let action = (requestObject?["action"] as? [String: Any])?["action"] as? String
+      if ["status", "sync_status", "app_settings_get", "browser_mfa_pending"].contains(requestType) ||
+         (requestType == "vault_manage" && action == "ssh_auth_log") {
         let notice = LocalVaultUnlock.setupNotice
         // 后台入口的解锁由对应请求协调，避免 Flutter 启动时再弹一次验证。
         let backgroundLaunch = AppDelegate.launchedForBrowser || AppDelegate.launchedForTerminal

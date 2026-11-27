@@ -113,6 +113,7 @@ pub enum VaultAction {
         query: String,
     },
     SecurityReport,
+    SshAuthLog,
     TotpUpdate {
         #[serde(default)]
         resolve_pending_rules: bool,
@@ -208,6 +209,7 @@ impl VaultAction {
                 | Self::TotpStatus { .. }
                 | Self::ItemSearch { .. }
                 | Self::SecurityReport
+                | Self::SshAuthLog
                 | Self::TrashList
                 | Self::NoteCreate { .. }
                 | Self::MfaRecoveryStatus { .. }
@@ -1147,6 +1149,7 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             changed = false;
             security_report(&tx)?
         }
+        SshAuthLog => return Err(CoreError::format("ssh.auth.unavailable")),
         TotpUpdate {
             id,
             expected_revision,
