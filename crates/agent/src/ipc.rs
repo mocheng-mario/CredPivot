@@ -79,15 +79,20 @@ fn extension_gate_pending_request(st: &IpcState, allow_expired: bool) -> Option<
     (st.extension_gate_pending_session == Some(session)).then_some((session, request))
 }
 
-fn request_extension_gate(st: &mut IpcState, session: uuid::Uuid, request: uuid::Uuid) -> std::io::Result<bool> {
+fn request_extension_gate(st: &mut IpcState, session: uuid::Uuid, request: uuid::Uuid, manual: bool) -> std::io::Result<bool> {
     // 系统验证只处理一个请求；相同请求可重入，其他请求必须等待，不能替换正在显示的弹窗。
     if let Some(pending) = extension_gate_pending_request(st, false) {
         return Ok(pending == (session, request));
     }
     crate::paths::ensure_runtime_dir()?;
     // 请求标识防止迟到的取消或验证结果影响同一浏览器刚发起的新请求。
-    std::fs::write(crate::paths::extension_gate_pending_path(),
-        json!({"session_id":session.to_string(),"request_id":request.to_string(),"created_ms":now_ms()}).to_string())?;
+    let pending = json!({
+        "session_id": session.to_string(),
+        "request_id": request.to_string(),
+        "created_ms": now_ms(),
+        "manual": manual,
+    });
+    std::fs::write(crate::paths::extension_gate_pending_path(), pending.to_string())?;
     st.extension_gate_pending_session = Some(session);
     Ok(true)
 }
@@ -485,7 +490,7 @@ async fn handle_request_inner(
             // 读取列表、轮询和取密失败都不能重新唤起指纹；只有显式连接或新建通行密钥请求可以。
             if let AgentRequest::PasskeyBegin { request_id, .. } = &req {
                 if let (Some(session), Ok(request)) = (peer.browser_session, uuid::Uuid::parse_str(request_id)) {
-                    match request_extension_gate(st, session, request) {
+                    match request_extension_gate(st, session, request, false) {
                         Ok(true) => {}
                         Ok(false) => return AgentResponse::err("extension_gate_busy", "已有浏览器验证请求正在处理中，请完成或取消后重试"),
                         Err(_) => return AgentResponse::err("auth_request_failed", "无法建立浏览器验证请求，请重试"),
@@ -1037,7 +1042,7 @@ async fn handle_request_inner(
             }
         }
         AgentRequest::PasskeySitesGet => AgentResponse::ok(crate::passkey_sites::snapshot()),
-        AgentRequest::ExtensionConnect { request_id } => {
+        AgentRequest::ExtensionConnect { request_id, manual } => {
             let Ok(request) = uuid::Uuid::parse_str(&request_id) else {
                 return AgentResponse::err("invalid_request", "browser verification request is invalid");
             };
@@ -1047,7 +1052,7 @@ async fn handle_request_inner(
             drop(v);
             if !gate {
                 if let Some(session) = peer.browser_session {
-                    match request_extension_gate(st, session, request) {
+                    match request_extension_gate(st, session, request, manual) {
                         Ok(true) => {}
                         Ok(false) => return AgentResponse::err("extension_gate_busy", "已有浏览器验证请求正在处理中，请完成或取消后重试"),
                         Err(_) => return AgentResponse::err("auth_request_failed", "无法建立浏览器验证请求，请重试"),

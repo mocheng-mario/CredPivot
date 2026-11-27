@@ -149,6 +149,7 @@ fn map_extension_to_agent(
     match action {
         "handshake" | "extension.connect" => Ok(AgentRequest::ExtensionConnect {
             request_id: envelope["request_id"].as_str().unwrap_or("").into(),
+            manual: envelope["manual"].as_bool() == Some(true),
         }),
         "extension.cancel" => Ok(AgentRequest::ExtensionGateCancel {
             request_id: envelope["gate_request_id"].as_str().unwrap_or("").into(),

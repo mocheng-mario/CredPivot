@@ -15,6 +15,7 @@ pub struct AppSettings {
     pub device_name: String,
     pub vault_idle_seconds: u64,
     pub auto_unlock_on_wake: bool,
+    pub automatic_touch_id_cancel_limit: u32,
     /// 只有一个可选项时跳过再次选择和确认。目前仅通行证登录使用。
     #[serde(default = "default_simplify_single_confirmation")]
     pub simplify_single_confirmation: bool,
@@ -60,6 +61,7 @@ impl Default for AppSettings {
             device_name: String::new(),
             vault_idle_seconds: 300,
             auto_unlock_on_wake: true,
+            automatic_touch_id_cancel_limit: 3,
             simplify_single_confirmation: default_simplify_single_confirmation(),
             sensitive_auth_seconds: 120,
             browser_idle_seconds: 300,
@@ -138,6 +140,7 @@ impl AppSettings {
             && crate::settings_sync::valid_metadata(self.updated_at_ms, &self.device_name)
             && (60..=1800).contains(&self.vault_idle_seconds)
             && self.vault_idle_seconds % 60 == 0
+            && (1..=20).contains(&self.automatic_touch_id_cancel_limit)
             && self.sensitive_auth_seconds <= 300
             && self.git_ssh_auth_seconds <= 1800
             && self.git_ssh_auth_seconds % 60 == 0

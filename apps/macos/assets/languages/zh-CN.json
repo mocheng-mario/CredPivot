@@ -3309,6 +3309,13 @@
         "settings_page.dart"
       ]
     },
+    "common.units.times": {
+      "source": "次",
+      "translation": "次",
+      "description": "Unit for a number of attempts.",
+      "placeholders": {},
+      "locations": ["settings_page.dart"]
+    },
     "common.unknown": {
       "source": "未知",
       "translation": "未知",
@@ -14961,13 +14968,27 @@
       ]
     },
     "settings.security.autoUnlockOnWakeHelp": {
-      "source": "从后台返回或重新显示窗口时，若保险库已锁定，优先发起指纹验证；需要主密码时聚焦输入框。取消后不会反复弹出。此设置不影响启动时验证。",
-      "translation": "从后台返回或重新显示窗口时，若保险库已锁定，优先发起指纹验证；需要主密码时聚焦输入框。取消后不会反复弹出。此设置不影响启动时验证。",
-      "description": "Explain foreground unlock verification, cancellation behavior, and the separate startup policy.",
+      "source": "从后台返回或重新显示窗口时，若保险库已锁定，优先发起指纹验证；需要主密码时聚焦输入框。此开关只控制唤醒时验证。",
+      "translation": "从后台返回或重新显示窗口时，若保险库已锁定，优先发起指纹验证；需要主密码时聚焦输入框。此开关只控制唤醒时验证。",
+      "description": "Explain foreground unlock verification and the separate startup policy.",
       "placeholders": {},
       "locations": [
         "settings_page.dart"
       ]
+    },
+    "settings.security.touchIdCancelLimit": {
+      "source": "自动指纹授权取消上限",
+      "translation": "自动指纹授权取消上限",
+      "description": "Maximum number of automatic Touch ID prompts the user can cancel before prompts are paused.",
+      "placeholders": {},
+      "locations": ["settings_page.dart"]
+    },
+    "settings.security.touchIdCancelLimitHelp": {
+      "source": "应用内连续取消达到上限后暂停自动授权提示，手动验证成功或重启应用后恢复。浏览器扩展的自动验证取消一次即暂停，需在扩展里手动连接后恢复。",
+      "translation": "应用内连续取消达到上限后暂停自动授权提示，手动验证成功或重启应用后恢复。浏览器扩展的自动验证取消一次即暂停，需在扩展里手动连接后恢复。",
+      "description": "Explain when automatic authorization prompts pause and resume.",
+      "placeholders": {},
+      "locations": ["settings_page.dart"]
     },
     "settings.language.packActions": {
       "source": "语言包",

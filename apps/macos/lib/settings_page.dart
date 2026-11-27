@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -60,6 +61,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _dirty = false;
   bool get _busy => widget.busy || _loading || _saving ||
       _restoringDefaults || _updatingSsh || _choosingGitTrust;
+  bool get _supportsTouchIdCancelLimit => defaultTargetPlatform == TargetPlatform.macOS;
   bool get _loginNeedsApply =>
       _login['supported'] == true &&
       _draft['launch_at_login'] is bool &&
@@ -80,6 +82,15 @@ class _SettingsPageState extends State<SettingsPage> {
     'log_backup_count',
     'password_history_limit',
     'password_reminder_days',
+  ];
+  static const _touchIdCancelLimitKey = 'automatic_touch_id_cancel_limit';
+  static const _touchIdCancelLimitTerms = [
+    _touchIdCancelLimitKey, 'settings.security.touchIdCancelLimit', 'settings.security.touchIdCancelLimitHelp',
+  ];
+
+  Iterable<String> get _visibleNumericKeys => [
+    ..._numericKeys,
+    if (_supportsTouchIdCancelLimit) _touchIdCancelLimitKey,
   ];
 
   static const _accentPresets = {
@@ -148,7 +159,11 @@ class _SettingsPageState extends State<SettingsPage> {
     final query = _search.text.trim().toLowerCase();
     if (query.isEmpty) return true;
     final section = _sections[id]!;
-    final text = [id, tr(section.title), for (final term in section.terms) ...[term, tr(term)]].join(' ').toLowerCase();
+    final terms = [
+      ...section.terms,
+      if (id == 'security' && _supportsTouchIdCancelLimit) ..._touchIdCancelLimitTerms,
+    ];
+    final text = [id, tr(section.title), for (final term in terms) ...[term, tr(term)]].join(' ').toLowerCase();
     return query.split(RegExp(r'\s+')).every(text.contains);
   }
 
@@ -253,7 +268,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    for (final key in _numericKeys) {
+    for (final key in _visibleNumericKeys) {
       _numbers[key] = TextEditingController();
     }
     _load();
@@ -297,7 +312,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _populate(Map<String, dynamic> settings) {
     _draft = Map<String, dynamic>.from(settings);
-    for (final key in _numericKeys) {
+    if (!_supportsTouchIdCancelLimit) _draft.remove(_touchIdCancelLimitKey);
+    for (final key in _visibleNumericKeys) {
       final value = (settings[key] as num).toInt();
       _numbers[key]!.text =
           (key == 'vault_idle_seconds' || key == 'browser_idle_seconds' || key == 'git_ssh_auth_seconds'
@@ -560,7 +576,7 @@ class _SettingsPageState extends State<SettingsPage> {
       for (final entry in _draft.entries) {
         if (!entry.key.startsWith('shortcut_') && entry.key != 'updated_at_ms' && entry.key != 'device_name') next[entry.key] = entry.value;
       }
-      for (final key in _numericKeys) {
+      for (final key in _visibleNumericKeys) {
         final value = int.parse(_numbers[key]!.text);
         next[key] = key == 'vault_idle_seconds' || key == 'browser_idle_seconds' || key == 'git_ssh_auth_seconds'
             ? value * 60
@@ -693,6 +709,9 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         ),
                       ),
+                      if (_supportsTouchIdCancelLimit)
+                        _number(_touchIdCancelLimitKey, tr('settings.security.touchIdCancelLimit'),
+                            tr('settings.security.touchIdCancelLimitHelp'), tr('common.units.times'), 1, 20),
                       _number('vault_idle_seconds', tr('settings.build.text.item6'),
                           tr('settings.build.text.item7'), tr('common.units.minutes'), 1, 30),
                       _number('sensitive_auth_seconds', tr('settings.build.text.item8'),

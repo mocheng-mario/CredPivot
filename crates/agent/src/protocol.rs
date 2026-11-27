@@ -59,7 +59,11 @@ pub enum AgentRequest {
     /// 浏览器会话由扩展的 session storage 持有，不能跨浏览器启动复用。
     BrowserRequest { session_id: String, request: Box<AgentRequest> },
     /// 扩展「连接」：必须由 App 对当前浏览器会话完成指纹/主密码验证。
-    ExtensionConnect { request_id: String },
+    ExtensionConnect {
+        request_id: String,
+        #[serde(default)]
+        manual: bool,
+    },
     /// 只撤销对应的待验证请求，不撤销已经授予的浏览器授权。
     ExtensionGateCancel { request_id: String },
     /// App 完成当前会话的身份验证后授予 Chrome 扩展短时访问（秒）。

@@ -156,7 +156,7 @@ export async function handlePasskey(message, sender, sendNative, gateGeneration 
         } else {
           if (state.payload?.extension_gate_pending !== true) {
             return {error:{name:"NotAllowedError",message:state.payload?.extension_gate_pending === false
-              ? "验证已取消，请重新发起通行密钥操作" : "请更新 App，或先在插件面板完成验证后重试"}};
+              ? "验证已取消，请先在扩展中点击「连接与验证」，再重试通行密钥操作" : "请更新 App，或先在插件面板完成验证后重试"}};
           }
           await new Promise((resolve) => setTimeout(resolve,500));
           continue;

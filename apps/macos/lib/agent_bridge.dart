@@ -249,7 +249,7 @@ class AgentBridge {
   }
 
   static Future<bool> unlockWithTouchId({bool automatic = false}) async {
-    final method = Platform.isAndroid && automatic ? 'unlockTouchIdAutomatically' : 'unlockTouchId';
+    final method = automatic ? 'unlockTouchIdAutomatically' : 'unlockTouchId';
     return await _channel.invokeMethod<bool>(method) ?? false;
   }
 
@@ -327,8 +327,8 @@ class AgentBridge {
   static Future<Map<String, dynamic>> fetchAppSettings() async =>
       payloadOf(await request({'type': 'app_settings_get'}));
 
-  static Future<bool> isMainWindowForeground() async =>
-      await _channel.invokeMethod<bool>('isMainWindowForeground') == true;
+  static Future<bool> isMainWindowForeground({bool forAutomaticUnlock = false}) async =>
+      await _channel.invokeMethod<bool>('isMainWindowForeground', forAutomaticUnlock) == true;
 
   static Future<String?> backupAppSettings() async =>
       payloadOf(await request({'type': 'app_settings_backup'}))['path'] as String?;

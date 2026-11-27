@@ -408,7 +408,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
           if (mounted && !_unlocked) _passwordFocus.requestFocus();
         });
       } else {
-        await _unlockTouchId();
+        await _unlockTouchId(automatic: true);
       }
     }
   }
@@ -422,7 +422,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
       if (values is! Map || values['auto_unlock_on_wake'] != true) return;
       await _refreshStatus();
       // 设置和状态查询期间可能已切到后台，不能因此在其他应用前弹出验证。
-      final foreground = await AgentBridge.isMainWindowForeground();
+      final foreground = await AgentBridge.isMainWindowForeground(forAutomaticUnlock: true);
       if (!mounted || _busy || !foreground || !_vaultExists || _unlocked) return;
       setState(() {
         _showMasterPassword = false;
@@ -433,7 +433,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
           if (mounted && !_unlocked) _passwordFocus.requestFocus();
         });
       } else {
-        await _unlockTouchId();
+        await _unlockTouchId(automatic: true);
       }
     } catch (_) {
       // 自动验证不可用时保留手动解锁入口，不放宽现有的解锁策略。
@@ -619,11 +619,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
     }
   }
 
-  Future<void> _unlockTouchId() async {
+  Future<void> _unlockTouchId({bool automatic = false}) async {
     if (_busy) return;
     setState(() => _unlockMessage = '');
     await _run('Touch ID', () async {
-      final ok = await AgentBridge.unlockWithTouchId()
+      final ok = await AgentBridge.unlockWithTouchId(automatic: automatic)
           .timeout(const Duration(seconds: 120), onTimeout: () => false);
       if (!ok) {
         if (!mounted) return;

@@ -255,7 +255,8 @@ async function requestBrowserVerification(requestId, automatic = false, validate
     verificationWatch = watch;
     if (validate) await validate();
     if (cancelledVerifications.has(requestId)) return {ok:false,code:'extension_gate_cancelled'};
-    const response = await sendNative({action:'handshake',protocol_version:PROTOCOL_VERSION,request_id:requestId});
+    const response = await sendNative({action:'handshake',protocol_version:PROTOCOL_VERSION,
+      request_id:requestId,manual:!automatic});
     if (response?.ok) {
       await chrome.storage.session.remove(AUTO_VERIFICATION_BLOCKED);
       verificationWatch = null;

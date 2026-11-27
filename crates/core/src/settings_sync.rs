@@ -8,6 +8,7 @@ use std::{fs, io, path::PathBuf};
 const LOCAL_FIELDS: &[&str] = &[
     "updated_at_ms", "device_name", "vault_directory", "terminal_app_path",
     "chrome_extension_id", "webdav", "google_drive", "sync_host_names", "launch_at_login",
+    "automatic_touch_id_cancel_limit",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

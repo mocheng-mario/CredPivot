@@ -1720,9 +1720,15 @@ final class CredPivotPlatform: NSObject {
   }
 
   func notifyAppForeground() {
-    guard isMainWindowForeground, !TouchIdGate.isAuthenticating, NSApp.modalWindow == nil else { return }
+    guard isMainWindowForeground, TouchIdGate.automaticPromptsAllowed,
+          !TouchIdGate.isAuthenticating, NSApp.modalWindow == nil else { return }
     foregroundUnlockArmed = false
     channel.invokeMethod("onAppForeground", arguments: nil)
+  }
+
+  private func applyInteractionSettings(_ settings: [String: Any] = AppPreferences.settings()) {
+    shortcutController?.apply(settings)
+    TouchIdGate.applyAutomaticPromptSettings(settings)
   }
 
   private func startInteractionServices() {
@@ -1735,7 +1741,7 @@ final class CredPivotPlatform: NSObject {
         self?.channel.invokeMethod("onShortcut", arguments: action)
       }
     }
-    shortcutController?.apply(AppPreferences.settings())
+    applyInteractionSettings()
     sshAuthorizationTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
       guard let self = self, !self.pollingAuthorizations, !self.showingSshAuthorization,
             !self.showingPasskeyAuthorization, !TouchIdGate.isAuthenticating, NSApp.modalWindow == nil else { return }
@@ -1792,14 +1798,14 @@ final class CredPivotPlatform: NSObject {
         }
       }
     }
-    func authenticate(_ reason: String, completion: @escaping (Bool) -> Void) {
+    func authenticate(_ reason: String, automatic: Bool = false, completion: @escaping (Bool) -> Void) {
       DispatchQueue.global(qos: .userInitiated).async {
         let status = LocalVaultUnlock.request(["type": "status"])
         DispatchQueue.main.async {
           guard !finished else { return }
           guard let status, !TouchIdGate.isAuthenticating, NSApp.modalWindow == nil else { finish(false); return }
           authEpoch = TouchIdGate.authenticationEpoch &+ 1
-          TouchIdGate.shared.authenticateSensitiveOperation(reason: reason, preparedStatus: status) { ok in
+          TouchIdGate.shared.authenticateSensitiveOperation(reason: reason, preparedStatus: status, automatic: automatic) { ok in
             authEpoch = nil
             guard !finished else { return }
             completion(ok)
@@ -1807,22 +1813,27 @@ final class CredPivotPlatform: NSObject {
         }
       }
     }
-    func confirm(_ details: [String: Any]) {
-      guard !finished, details["needs_unlock"] as? Bool == false else { finish(false); return }
+    func confirmPrompt(title: String, message: String = "") -> Bool {
       let prompt = NSAlert()
       alert = prompt
-      prompt.messageText = NativePresentation.tr("server.terminal.confirmTitle")
-      prompt.informativeText = NativePresentation.tr("server.terminal.confirmBody", arguments: [
-        "label": details["label"] as? String ?? "", "host": details["host"] as? String ?? "",
-        "port": String(describing: details["port"] ?? 22), "user": details["user"] as? String ?? "",
-      ])
+      prompt.messageText = title
+      prompt.informativeText = message
       prompt.addButton(withTitle: NativePresentation.tr("common.continue"))
       prompt.addButton(withTitle: NativePresentation.tr("common.cancel"))
       NSApp.activate(ignoringOtherApps: true)
       let accepted = prompt.runModal() == .alertFirstButtonReturn
       alert = nil
-      guard !finished else { return }
-      guard accepted else { finish(false); return }
+      return accepted && !finished
+    }
+    func confirm(_ details: [String: Any]) {
+      guard !finished, details["needs_unlock"] as? Bool == false else { finish(false); return }
+      let message = NativePresentation.tr("server.terminal.confirmBody", arguments: [
+        "label": details["label"] as? String ?? "", "host": details["host"] as? String ?? "",
+        "port": String(describing: details["port"] ?? 22), "user": details["user"] as? String ?? "",
+      ])
+      guard confirmPrompt(title: NativePresentation.tr("server.terminal.confirmTitle"), message: message) else {
+        finish(false); return
+      }
       authenticate(NativePresentation.tr("server.terminal.verifyReason")) { finish($0) }
     }
     // 终端退出或请求超时后，关闭本次确认与验证，不留下迟到的授权。
@@ -1847,7 +1858,10 @@ final class CredPivotPlatform: NSObject {
     RunLoop.main.add(monitor, forMode: .common)
     RunLoop.main.add(monitor, forMode: .modalPanel)
     if request["needs_unlock"] as? Bool == true {
-      authenticate(NativePresentation.tr("server.terminal.unlockReason")) { ok in
+      let reason = NativePresentation.tr("server.terminal.unlockReason")
+      let automatic = TouchIdGate.automaticPromptsAllowed
+      guard automatic || confirmPrompt(title: reason) else { finish(false); return }
+      authenticate(reason, automatic: automatic) { ok in
         guard ok else { finish(false); return }
         DispatchQueue.global(qos: .userInitiated).async {
           let pending = LocalVaultUnlock.request(["type": "terminal_connect_pending"])?["requests"] as? [[String: Any]] ?? []
@@ -1867,10 +1881,10 @@ final class CredPivotPlatform: NSObject {
     NSApp.activate(ignoringOtherApps: true)
     let alert = NSAlert()
     let policy = request["policy"] as? String ?? "confirm"
-    if policy == "unlock", request["trusted_repository"] as? Bool == true {
+    if policy == "unlock", request["trusted_repository"] as? Bool == true, TouchIdGate.automaticPromptsAllowed {
       let repository = request["repository"] as? String ?? ""
       TouchIdGate.shared.authenticateSensitiveOperation(
-        reason: NativePresentation.tr("ssh.git.trust.unlockReason", arguments: ["repository": repository])
+        reason: NativePresentation.tr("ssh.git.trust.unlockReason", arguments: ["repository": repository]), automatic: true
       ) { [weak self] ok in
         _ = LocalVaultUnlock.request(["type": "ssh_authorization_resolve", "request_id": id, "approved": ok])
         self?.showingSshAuthorization = false
@@ -1960,9 +1974,12 @@ final class CredPivotPlatform: NSObject {
       self?.showingSshAuthorization = false
     }
     if policy == "biometric" || (policy == "git_select" && selected["policy"] as? String == "biometric") {
-      TouchIdGate.shared.authenticateForExtensionGate(reason: NativePresentation.tr("ssh.authorization.biometricReason"), completion: complete)
+      TouchIdGate.shared.authenticateForExtensionGate(
+        reason: NativePresentation.tr("ssh.authorization.biometricReason"), automatic: false, completion: complete)
     } else {
-      TouchIdGate.shared.authenticateSensitiveOperation(reason: policy == "unlock" ? NativePresentation.tr("ssh.authorization.unlockReason") : NativePresentation.tr("ssh.authorization.reason"), completion: complete)
+      TouchIdGate.shared.authenticateSensitiveOperation(
+        reason: NativePresentation.tr(policy == "unlock" ? "ssh.authorization.unlockReason" : "ssh.authorization.reason"),
+        completion: complete)
     }
   }
 
@@ -2092,7 +2109,8 @@ final class CredPivotPlatform: NSObject {
     guard decision == .alertFirstButtonReturn else { complete(false); return }
     // WebAuthn 的 UV 标志对应本次真实验证，不借用浏览器会话或敏感操作宽限期。
     TouchIdGate.shared.authenticateForExtensionGate(
-      reason: NativePresentation.tr(create ? NativePresentation.tr("passkey.authorization.createReason") : NativePresentation.tr("passkey.authorization.loginReason")), completion: complete)
+      reason: NativePresentation.tr(create ? NativePresentation.tr("passkey.authorization.createReason") : NativePresentation.tr("passkey.authorization.loginReason")),
+      automatic: false, completion: complete)
   }
 
   private func passkeyAccountLabel(_ username: String, _ displayName: String) -> String {
@@ -2135,7 +2153,9 @@ final class CredPivotPlatform: NSObject {
         DispatchQueue.main.async { result(snapshot) }
       }
     case "isMainWindowForeground":
-      result(isMainWindowForeground && !TouchIdGate.isAuthenticating && NSApp.modalWindow == nil)
+      let forAutomaticUnlock = call.arguments as? Bool == true
+      result(isMainWindowForeground && !TouchIdGate.isAuthenticating && NSApp.modalWindow == nil &&
+             (!forAutomaticUnlock || TouchIdGate.automaticPromptsAllowed))
     case "syncHostInfo":
       DispatchQueue.global(qos: .userInitiated).async {
         let status = LocalVaultUnlock.request(["type": "status"]) ?? [:]
@@ -2247,11 +2267,11 @@ final class CredPivotPlatform: NSObject {
       Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.test.cancelled"); result(nil) }
     case "startAgent":
       let code = CredPivotRustFFI.start()
-      if code == 0 { NativePresentation.reload(); shortcutController?.apply(AppPreferences.settings()) }
+      if code == 0 { NativePresentation.reload(); applyInteractionSettings() }
       result(code == 0 ? nil : FlutterError(code: "agent", message: "start failed", details: code))
     case "restartAgent":
       let code = CredPivotRustFFI.restart()
-      if code == 0 { NativePresentation.reload(); shortcutController?.apply(AppPreferences.settings()) }
+      if code == 0 { NativePresentation.reload(); applyInteractionSettings() }
       result(code == 0)
     case "agentIsRunning":
       result(CredPivotRustFFI.isRunning())
@@ -2311,7 +2331,7 @@ final class CredPivotPlatform: NSObject {
               if requestType == "vault_export_bundle" { _ = LocalVaultUnlock.persist(enroll: false) }
               if requestType == "vault_import_bundle" {
                 NativePresentation.reload()
-                self.shortcutController?.apply(AppPreferences.settings())
+                self.applyInteractionSettings()
               }
             }
             result(response)
@@ -2330,12 +2350,12 @@ final class CredPivotPlatform: NSObject {
           LocalVaultUnlock.enroll()
           if request["type"] as? String == "vault_create_from_template" {
             NativePresentation.reload()
-            shortcutController?.apply(AppPreferences.settings())
+            applyInteractionSettings()
           }
         case "sync_bootstrap_finish":
           if request["template"] is [String: Any] {
             NativePresentation.reload()
-            shortcutController?.apply(AppPreferences.settings())
+            applyInteractionSettings()
           }
         case "vault_change_password", "vault_reset_recovery_key":
           Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.errors.localChanged") }
@@ -2357,7 +2377,7 @@ final class CredPivotPlatform: NSObject {
             Task { @MainActor in try? CredPivotWebDAV.shared.forgetPasswords() }
           }
           NativePresentation.reload()
-          shortcutController?.apply(next)
+          applyInteractionSettings(next)
           // 显式保存时也重试应用系统偏好，避免上次注册失败后只能反复切换开关。
           if let notice = LoginItemRegistrar.applyPreference() { notices.append(notice) }
           if let data = response.data(using: .utf8),
@@ -2390,8 +2410,8 @@ final class CredPivotPlatform: NSObject {
           result(ok)
         }
       }
-    case "unlockTouchId":
-      LocalVaultUnlock.unlockBiometric { ok in result(ok) }
+    case "unlockTouchId", "unlockTouchIdAutomatically":
+      LocalVaultUnlock.unlockBiometric(automatic: call.method == "unlockTouchIdAutomatically") { ok in result(ok) }
     case "registerLoginItem":
       let enabled = (call.arguments as? Bool) ?? true
       LoginItemRegistrar.setEnabled(enabled, result: result)
@@ -2726,10 +2746,12 @@ enum ExtensionGateCoordinator {
           let requestId = request["request_id"] as? String, UUID(uuidString: requestId) != nil,
           requestId != handledRequest else { return }
     let age = Date().timeIntervalSince1970 * 1000 - ((request["created_ms"] as? NSNumber)?.doubleValue ?? 0)
+    let manual = request["manual"] as? Bool == true
     let startedAt = ProcessInfo.processInfo.systemUptime
     CredPivotRustFFI.logBrowserAuth(1, since: startedAt)
-    // 已有验证/模态窗口时直接结束本次请求，不排队到用户忘记此次点击后再突然弹出。
-    if TouchIdGate.isAuthenticating || NSApp.modalWindow != nil || age < 0 || age > 15_000 {
+    // 无法立即验证时结束本次请求，避免在用户离开页面后弹出。
+    if (!manual && !TouchIdGate.automaticPromptsAllowed) || TouchIdGate.isAuthenticating || NSApp.modalWindow != nil ||
+       age < 0 || age > 15_000 {
       handledRequest = requestId
       CredPivotRustFFI.logBrowserAuth(7, since: startedAt)
       cancelRequest(requestId)
@@ -2757,7 +2779,9 @@ enum ExtensionGateCoordinator {
           return
         }
         // LocalAuthentication 自行展示系统弹窗，不激活 App，避免打断 Chrome。
-        TouchIdGate.shared.authenticateForExtensionGate(reason: NativePresentation.tr("browser.authorization.reason"), preparedStatus: status) { ok in
+        TouchIdGate.shared.authenticateForExtensionGate(
+          reason: NativePresentation.tr("browser.authorization.reason"), preparedStatus: status, automatic: !manual
+        ) { ok in
           // 旧系统弹窗的迟到回调不能清除新请求的在途状态。
           guard pendingContents == contents else { return }
           CredPivotRustFFI.logBrowserAuth(ok ? 4 : 5, since: startedAt)
@@ -2947,6 +2971,7 @@ enum LocalVaultUnlock {
   static func unlockPassword(_ password: String) -> Bool {
     TouchIdGate.invalidateInFlightAuthentication()
     guard request(["type": "unlock_password", "password": password])?["unlocked"] as? Bool == true else { return false }
+    TouchIdGate.resetAutomaticPromptCancellations()
     enroll()
     return true
   }
@@ -2956,12 +2981,15 @@ enum LocalVaultUnlock {
     let unlocked = request(["type": "status"])?["unlocked"] as? Bool == true
     if !unlocked { return unlockPassword(password) }
     guard request(["type": "verify_master_password", "password": password])?["verified"] as? Bool == true else { return false }
+    TouchIdGate.resetAutomaticPromptCancellations()
     enroll()
     return true
   }
 
-  static func unlockBiometric(preparedStatus: [String: Any]? = nil, completion: @escaping (Bool) -> Void) {
+  static func unlockBiometric(preparedStatus: [String: Any]? = nil, automatic: Bool = false,
+                              completion: @escaping (Bool) -> Void) {
     guard !TouchIdGate.isAuthenticating,
+          !automatic || TouchIdGate.automaticPromptsAllowed,
           (preparedStatus ?? request(["type": "status"]) ?? [:])["master_password_required"] as? Bool == false,
           let data = read(materialAccount),
           let record = try? JSONSerialization.jsonObject(with: data) as? [String: String],
@@ -2978,6 +3006,7 @@ enum LocalVaultUnlock {
     let epoch = TouchIdGate.beginAuthentication(context: context)
     DispatchQueue.global(qos: .userInitiated).async {
       let decrypted: Data?
+      let decryptionError: Error?
       do {
         let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: enclaveData,
                                                                     authenticationContext: context)
@@ -2987,14 +3016,26 @@ enum LocalVaultUnlock {
         let key = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: aad,
                                                 sharedInfo: Data("CredPivot local unlock v1".utf8), outputByteCount: 32)
         decrypted = try AES.GCM.open(AES.GCM.SealedBox(combined: sealedData), using: key, authenticating: aad)
-      } catch { decrypted = nil }
+        decryptionError = nil
+      } catch {
+        decrypted = nil
+        decryptionError = error
+      }
       DispatchQueue.main.async {
         var vmk = decrypted
         defer { if let count = vmk?.count { vmk?.resetBytes(in: 0..<count) } }
-        guard TouchIdGate.endAuthentication(epoch), let key = vmk else { completion(false); return }
+        guard TouchIdGate.endAuthentication(epoch) else { completion(false); return }
+        guard let key = vmk else {
+          if automatic { TouchIdGate.recordAutomaticPromptCancellation(decryptionError) }
+          completion(false)
+          return
+        }
         let material: [String: Any] = ["vmk": key.base64EncodedString(), "policy": storedPolicy]
         let ok = request(["type": "unlock_local", "material": material])?["unlocked"] as? Bool == true
-        if ok { _ = persist(enroll: false) }
+        if ok {
+          TouchIdGate.resetAutomaticPromptCancellations()
+          _ = persist(enroll: false)
+        }
         completion(ok)
       }
     }
@@ -3006,6 +3047,29 @@ final class TouchIdGate {
   static var isAuthenticating = false
   private(set) static var authenticationEpoch: UInt64 = 0
   private static var activeContext: LAContext?
+  private static var automaticPromptCancellationLimit = 3
+  private static var automaticPromptCancellations = 0
+
+  static var automaticPromptsAllowed: Bool { automaticPromptCancellations < automaticPromptCancellationLimit }
+
+  static func applyAutomaticPromptSettings(_ settings: [String: Any]) {
+    automaticPromptCancellationLimit = settings["automatic_touch_id_cancel_limit"] as? Int ?? 3
+  }
+
+  static func resetAutomaticPromptCancellations() { automaticPromptCancellations = 0 }
+
+  static func recordAutomaticPromptCancellation(_ error: Error?) {
+    // Secure Enclave 解锁也可能把用户取消包装为 Security 错误。
+    var current = error.map { $0 as NSError }
+    while let failure = current {
+      if (failure.domain == LAError.errorDomain && failure.code == LAError.Code.userCancel.rawValue) ||
+         (failure.domain == NSOSStatusErrorDomain && failure.code == Int(errSecUserCanceled)) {
+        automaticPromptCancellations += 1
+        return
+      }
+      current = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+  }
 
   static func invalidateInFlightAuthentication() {
     authenticationEpoch &+= 1
@@ -3047,15 +3111,18 @@ final class TouchIdGate {
     completion(LocalVaultUnlock.verifyPassword(field.stringValue))
   }
 
-  func authenticateForExtensionGate(reason: String, preparedStatus: [String: Any]? = nil, completion: @escaping (Bool) -> Void) {
-    authenticate(reason: reason, allowReuse: false, preparedStatus: preparedStatus, completion: completion)
+  func authenticateForExtensionGate(reason: String, preparedStatus: [String: Any]? = nil, automatic: Bool,
+                                    completion: @escaping (Bool) -> Void) {
+    authenticate(reason: reason, allowReuse: false, preparedStatus: preparedStatus, automatic: automatic, completion: completion)
   }
 
-  func authenticateSensitiveOperation(reason: String, preparedStatus: [String: Any]? = nil, completion: @escaping (Bool) -> Void) {
-    authenticate(reason: reason, allowReuse: true, preparedStatus: preparedStatus, completion: completion)
+  func authenticateSensitiveOperation(reason: String, preparedStatus: [String: Any]? = nil,
+                                      automatic: Bool = false, completion: @escaping (Bool) -> Void) {
+    authenticate(reason: reason, allowReuse: true, preparedStatus: preparedStatus, automatic: automatic, completion: completion)
   }
 
-  private func authenticate(reason: String, allowReuse: Bool, preparedStatus: [String: Any]? = nil, completion: @escaping (Bool) -> Void) {
+  private func authenticate(reason: String, allowReuse: Bool, preparedStatus: [String: Any]?, automatic: Bool,
+                            completion: @escaping (Bool) -> Void) {
     let localizedReason = NativePresentation.tr(reason)
     guard !TouchIdGate.isAuthenticating else { completion(false); return }
     let status = preparedStatus ?? LocalVaultUnlock.request(["type": "status"]) ?? [:]
@@ -3064,13 +3131,14 @@ final class TouchIdGate {
       askMasterPassword(reason: localizedReason, completion: completion)
       return
     }
+    guard !automatic || TouchIdGate.automaticPromptsAllowed else { completion(false); return }
     if status["unlocked"] as? Bool != true {
       let context = LAContext()
       var error: NSError?
       if !LocalVaultUnlock.configured || !context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
         askMasterPassword(reason: localizedReason, completion: completion)
       } else {
-        LocalVaultUnlock.unlockBiometric(preparedStatus: status, completion: completion)
+        LocalVaultUnlock.unlockBiometric(preparedStatus: status, automatic: automatic, completion: completion)
       }
       return
     }
@@ -3090,6 +3158,7 @@ final class TouchIdGate {
             let verified = LocalVaultUnlock.request(["type": "sensitive_auth_grant"])?["verified"] as? Bool == true
             DispatchQueue.main.async {
               guard TouchIdGate.endAuthentication(epoch) else { completion(false); return }
+              if verified { TouchIdGate.resetAutomaticPromptCancellations() }
               completion(verified)
             }
           }
@@ -3097,10 +3166,15 @@ final class TouchIdGate {
         }
         guard TouchIdGate.endAuthentication(epoch) else { completion(false); return }
         if success {
-          completion(LocalVaultUnlock.request(["type": "sensitive_auth_grant"])?["verified"] as? Bool == true)
+          let verified = LocalVaultUnlock.request(["type": "sensitive_auth_grant"])?["verified"] as? Bool == true
+          if verified { TouchIdGate.resetAutomaticPromptCancellations() }
+          completion(verified)
         } else if let error = error as? LAError, error.code == .userFallback || error.code == .biometryLockout {
           self.askMasterPassword(reason: localizedReason, completion: completion)
-        } else { completion(false) }
+        } else {
+          if automatic { TouchIdGate.recordAutomaticPromptCancellation(error) }
+          completion(false)
+        }
       }
     }
   }
