@@ -318,8 +318,11 @@ async fn read_ssh_auth_log(vault: &Mutex<VaultSession>) -> AgentResponse {
     drop(v);
     match records {
         Ok(Ok(items)) => AgentResponse::ok(json!({"items": items})),
-        Ok(Err(error)) => AgentResponse::err("vault", error.to_string()),
-        Err(error) => AgentResponse::err("vault", error.to_string()),
+        Ok(Err(_)) | Err(_) => {
+            // 系统错误原文可能含本机路径，界面只使用固定说明。
+            crate::diagnostics::warn("ssh_auth", "authorization records were not read");
+            AgentResponse::err("vault", "ssh.authLog.failed")
+        }
     }
 }
 

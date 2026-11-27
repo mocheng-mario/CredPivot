@@ -10205,8 +10205,8 @@
       "locations": ["vault_tools.dart"]
     },
     "ssh.authLog.subtitle": {
-      "source": "保留最近 7 天，记录发起目录、密钥、远端和操作。同一天写满后会继续记到下一个文件。",
-      "translation": "保留最近 7 天，记录发起目录、密钥、远端和操作。同一天写满后会继续记到下一个文件。",
+      "source": "保留最近 7 天的签名授权记录。Git SSH 记录发起目录、密钥、远端和操作；普通 SSH Agent 签名仅记录密钥、时间和 SSH 操作。同一天写满后会继续记到下一个文件。",
+      "translation": "保留最近 7 天的签名授权记录。Git SSH 记录发起目录、密钥、远端和操作；普通 SSH Agent 签名仅记录密钥、时间和 SSH 操作。同一天写满后会继续记到下一个文件。",
       "description": "SSH 授权记录说明",
       "placeholders": {},
       "locations": ["vault_tools.dart"]
@@ -15075,8 +15075,8 @@
       "locations": ["settings_page.dart"]
     },
     "settings.security.touchIdCancelLimitHelp": {
-      "source": "应用内连续取消达到上限后暂停自动授权提示，手动验证成功或重启应用后恢复。浏览器扩展的自动验证取消一次即暂停，需在扩展里手动连接后恢复。",
-      "translation": "应用内连续取消达到上限后暂停自动授权提示，手动验证成功或重启应用后恢复。浏览器扩展的自动验证取消一次即暂停，需在扩展里手动连接后恢复。",
+      "source": "应用内自动授权提示的取消次数共用此上限，浏览器扩展触发的自动指纹取消也会计入。达到上限后暂停自动提示，手动验证成功或重启应用后恢复。扩展另有独立的自动验证暂停：取消一次即暂停，需在扩展里手动「连接与验证」成功后恢复。",
+      "translation": "应用内自动授权提示的取消次数共用此上限，浏览器扩展触发的自动指纹取消也会计入。达到上限后暂停自动提示，手动验证成功或重启应用后恢复。扩展另有独立的自动验证暂停：取消一次即暂停，需在扩展里手动「连接与验证」成功后恢复。",
       "description": "Explain when automatic authorization prompts pause and resume.",
       "placeholders": {},
       "locations": ["settings_page.dart"]

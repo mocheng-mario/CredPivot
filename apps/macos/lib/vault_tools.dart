@@ -1922,9 +1922,9 @@ class _SshAuthLogPanelState extends State<SshAuthLogPanel> {
       if (!mounted || version != generation) return;
       final items = result['items'] as List? ?? [];
       setState(() => rows = items.map((item) => Map<String, dynamic>.from(item as Map)).toList());
-    } catch (e) {
+    } catch (_) {
       if (mounted && version == generation) {
-        setState(() => error = e is AgentException ? e.message : tr('ssh.authLog.failed'));
+        setState(() => error = tr('ssh.authLog.failed'));
       }
     } finally {
       if (mounted && version == generation) setState(() => loading = false);
