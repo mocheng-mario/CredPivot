@@ -76,7 +76,7 @@ Future<void> showVaultTransferTool(BuildContext context, VaultTransferTool tool,
           if ((!verifying && password.text.isEmpty) || ((verifying || resetting) && recovery.text.trim().isEmpty)) {
             update(() => error = tr('vaultTools.maintenance.required')); return;
           }
-          if (importing && (password.text.characters.length < 8 || password.text != repeat.text)) {
+          if (importing && (password.text.runes.length < 8 || password.text != repeat.text)) {
             update(() => error = tr('vaultTools.maintenance.passwordMismatch')); return;
           }
           final secret = password.text;

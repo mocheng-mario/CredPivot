@@ -82,9 +82,9 @@ pub use server_profiles::{
 pub use totp::{build_otpauth_uri, normalize_totp_secret_for_storage, totp_code_now};
 pub use snapshot::{SNAPSHOT_FORMAT, SNAPSHOT_VERSION};
 pub use vault_db::VaultDatabase;
-pub use vault_init::{create_vault_config, NewVaultMaterial};
+pub use vault_init::{create_vault_config, validate_new_master_password, NewVaultMaterial};
 pub use vault_pipeline::{
-    bootstrap_vault_dir, change_master_password_in_dir, clone_vault_to_empty_dir,
+    bootstrap_app_vault_dir, bootstrap_vault_dir, change_master_password_in_dir, clone_vault_to_empty_dir,
     copy_vault_for_migration, ensure_empty_target, export_ovb_from_dir, recover_ovb_to_dir,
     recover_restore_point_to_dir,
     seal_ovb_settings, open_ovb_settings,

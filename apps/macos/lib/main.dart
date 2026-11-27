@@ -499,7 +499,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
 
   Future<void> _createVault() async {
     final pw = _password.text;
-    if (pw.length < 8) {
+    if (pw.runes.length < 8) {
       _appendLog(tr('vault.createVault.text'));
       return;
     }
@@ -660,7 +660,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
       _appendLog(tr('vault.changePassword.currentRequired'));
       return;
     }
-    if (newPassword.length < 8) {
+    if (newPassword.runes.length < 8) {
       _appendLog(tr('vault.changePassword.text'));
       return;
     }

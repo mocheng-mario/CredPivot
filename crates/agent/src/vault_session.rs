@@ -1,6 +1,6 @@
 use crate::error::{AgentError, Result};
 use credpivot_core::{
-    bootstrap_vault_dir, change_master_password_in_dir, copy_vault_for_migration,
+    bootstrap_app_vault_dir, change_master_password_in_dir, copy_vault_for_migration,
     create_restore_point_for_risky_op, export_ovb_from_dir, list_restore_points,
     mark_local_restore_verified, mark_ovb_decrypt_verified, mark_ovb_export_verified,
     mark_recovery_key_verified, parse_ovb_with_aad, parse_recovery_display, read_vault_json,
@@ -329,25 +329,20 @@ impl VaultSession {
     }
 
     pub fn create_vault(&mut self, password: &str) -> Result<(String, String)> {
-        let material = bootstrap_vault_dir(&self.vault_dir, password).map_err(|error| match error {
+        let material = bootstrap_app_vault_dir(&self.vault_dir, password).map_err(|error| match error {
             CoreError::TargetDirectoryNotEmpty => AgentError::VaultTargetNotEmpty,
             error => AgentError::Vault(error.to_string()),
         })?;
         self.vmk = Some(material.vmk);
-        // 默认密钥只在新建保险库时生成，读取或重新解锁不能复活已删除的密钥。
-        if let Err(e) = self.attach_database().and_then(|_| {
-            self.generate_ssh_key("Default", true, None).map(|_| ())
-        }) {
+        if self.attach_database().and_then(|_| self.record_master_verification()).is_err() {
+            // 目录已完整交付，即使这次会话无法打开，也要返回新恢复密钥。
             self.abort_partial_unlock();
-            return Err(AgentError::Vault(e.to_string()));
+            crate::diagnostics::error("vault", "vault created but automatic unlock failed");
+        } else {
+            self.unlocked = true;
+            self.touch_activity();
+            crate::diagnostics::info("vault", "created and unlocked");
         }
-        if let Err(e) = self.record_master_verification() {
-            self.abort_partial_unlock();
-            return Err(e);
-        }
-        self.unlocked = true;
-        self.touch_activity();
-        crate::diagnostics::info("vault", "created and unlocked");
         Ok((material.recovery_display, material.config.vault_id))
     }
 
@@ -481,6 +476,8 @@ impl VaultSession {
         if !self.unlocked {
             return Err(AgentError::Locked);
         }
+        credpivot_core::validate_new_master_password(new)
+            .map_err(|error| AgentError::Vault(error.to_string()))?;
         self.sync_plan = None;
         if let (Some(vmk), Some(db)) = (self.vmk.as_ref(), self.db.as_ref()) {
             create_restore_point_for_risky_op(&self.vault_dir, &**vmk, db.conn())

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use credpivot_core::{
     bootstrap_vault_dir, export_ovb_from_dir, parse_config, parse_ovb_file, read_vault_json,
-    parse_recovery_display, recover_ovb_to_dir, CpvcConfig, RecoveryUnlock,
+    parse_recovery_display, recover_ovb_to_dir, validate_new_master_password, CpvcConfig, RecoveryUnlock,
 };
 use ovb1_structure::parse_layout;
 use std::fs;
@@ -157,6 +157,10 @@ fn cmd_unlock_test(vault_dir: &PathBuf) -> i32 {
 
 fn cmd_init(target_dir: &PathBuf) -> i32 {
     let pw = rpassword::prompt_password("新主密码: ").expect("tty");
+    if let Err(error) = validate_new_master_password(&pw) {
+        eprintln!("{error}");
+        return 1;
+    }
     let material = bootstrap_vault_dir(target_dir, &pw).expect("bootstrap");
     println!("vault_id={}", material.config.vault_id);
     println!("recovery_key={}", material.recovery_display);

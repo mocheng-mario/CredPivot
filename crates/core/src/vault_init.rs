@@ -1,6 +1,6 @@
 use crate::cpvc1::{CpvcConfig, FORMAT_MAJOR, MAGIC};
 use crate::crypto::{random_bytes, VMK_LEN};
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::key_slot::KeySlot;
 use crate::recovery_key;
 use uuid::Uuid;
@@ -11,6 +11,13 @@ pub struct NewVaultMaterial {
     pub recovery_secret: Vec<u8>,
     pub recovery_display: String,
     pub config: CpvcConfig,
+}
+
+pub fn validate_new_master_password(password: &str) -> Result<()> {
+    if password.chars().take(8).count() < 8 {
+        return Err(CoreError::format("新主密码至少需要 8 个字符"));
+    }
+    Ok(())
 }
 
 /// 创建新 Vault 控制配置（不含数据库文件，M1-4 入口）。

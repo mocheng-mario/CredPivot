@@ -32,10 +32,10 @@ fn cleanup_failed_target(dir: &Path) {
     }
 }
 
-fn publish_vault_to_empty_dir(
+fn publish_vault_to_empty_dir<T>(
     target: &Path,
-    prepare: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+    prepare: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     // CLI 允许通过 "." 选中当前目录；发布时需要真实目录名。
     let target_path;
     let target = if target.file_name().is_none() {
@@ -58,25 +58,48 @@ fn publish_vault_to_empty_dir(
         directory.mode(0o700);
     }
     directory.create(&staging).map_err(|e| CoreError::io(e.to_string()))?;
-    prepare(&staging)?;
+    let prepared = prepare(&staging)?;
     sync_rebuilt_directory(&staging)?;
     ensure_empty_target(target)?;
     // rename 拒绝覆盖非空目录；失败清理只涉及本次创建的临时目录。
     fs::rename(&staging, target).map_err(|e| CoreError::io(e.to_string()))?;
     let _ = fs::File::open(parent).and_then(|file| file.sync_all());
-    Ok(())
+    Ok(prepared)
 }
 
 /// 在空目录创建 Vault（vault.json + SQLCipher vault.db）。
 pub fn bootstrap_vault_dir(dir: &Path, master_password: &str) -> Result<NewVaultMaterial> {
-    ensure_empty_target(dir)?;
-    fs::create_dir_all(dir).map_err(|e| CoreError::io(e.to_string()))?;
-    let material = create_vault_config(master_password)?;
-    write_vault_json_atomic(dir, &material.config)?;
-    let vault_uuid = Uuid::parse_str(&material.config.vault_id)
-        .map_err(|_| CoreError::format("vault_id"))?;
-    local_db::init_database(dir, &*material.vmk, &vault_uuid)?;
-    Ok(material)
+    bootstrap_vault(dir, master_password, false)
+}
+
+pub fn bootstrap_app_vault_dir(dir: &Path, master_password: &str) -> Result<NewVaultMaterial> {
+    crate::validate_new_master_password(master_password)?;
+    bootstrap_vault(dir, master_password, true)
+}
+
+fn bootstrap_vault(dir: &Path, master_password: &str, default_ssh: bool) -> Result<NewVaultMaterial> {
+    // 建库原先允许指向空目录的符号链接，整体发布时应替换实际目录。
+    let resolved;
+    let dir = if dir.is_symlink() {
+        resolved = dir.canonicalize().map_err(|e| CoreError::io(e.to_string()))?;
+        resolved.as_path()
+    } else {
+        dir
+    };
+    publish_vault_to_empty_dir(dir, |staging| {
+        let material = create_vault_config(master_password)?;
+        write_vault_json_atomic(staging, &material.config)?;
+        let vault_uuid = Uuid::parse_str(&material.config.vault_id)
+            .map_err(|_| CoreError::format("vault_id"))?;
+        local_db::init_database(staging, &material.vmk, &vault_uuid)?;
+        if default_ssh {
+            let db = crate::VaultDatabase::open(staging, &material.vmk)?;
+            db.generate_ssh("Default", true, None)?;
+        }
+        read_vault_json(staging)?.verify_mac(&material.vmk)?;
+        local_db::verify_database(staging, &material.vmk)?;
+        Ok(material)
+    })
 }
 
 pub fn export_ovb_from_dir(dir: &Path, master_password: &str) -> Result<Vec<u8>> {

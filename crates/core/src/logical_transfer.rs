@@ -10,7 +10,7 @@ const LATER_LOGICAL_TABLES: &[&str] = &["server_stale_auth", "credential_links",
 
 /// 只创建独立新库；输入表名和列名都必须来自本地模式白名单。
 pub fn import_logical_json_to_dir(json: &str, target: &Path, password: &str) -> Result<String> {
-    if password.chars().count() < 8 { return Err(CoreError::format("新主密码至少需要 8 个字符")); }
+    crate::validate_new_master_password(password)?;
     let invalid = || CoreError::format("明文文件格式、版本或记录不正确");
     let doc: Value = serde_json::from_str(json).map_err(|_| invalid())?;
     if doc["format"] != "credpivot-logical" || doc["version"] != 1

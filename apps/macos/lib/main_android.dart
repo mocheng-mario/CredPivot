@@ -207,6 +207,10 @@ class _AndroidHomeState extends State<_AndroidHome> {
           if (error != null) Text(error!, style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
         ])), actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel')),
           FilledButton(onPressed: () {
+            if (confirm && first.text.runes.length < 8) {
+              update(() => error = tr('vault.createVault.text'));
+              return;
+            }
             if (first.text.isEmpty || (confirm && first.text != second.text)) { update(() => error = confirm ? tr('android.password.mismatch') : tr('android.password.required')); return; }
             Navigator.pop(ctx, first.text);
           }, child: const LText('common.continue'))],
