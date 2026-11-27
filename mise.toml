@@ -1,6 +1,6 @@
 [tools]
 rust = "1.99.1"
-flutter = "3.47.7"
+flutter = "3.41.9"
 java = "temurin-21.0.13+9.0.LTS"
 android-sdk = "23.0"
 
