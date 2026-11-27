@@ -18,6 +18,7 @@ const HELPER_OUTDATED: &str = "helper_outdated";
 const ROUTE_CHANGED: &str = "route_changed";
 const ROUTE_DETACHED: &str = "route_detached";
 const ROUTE_UNATTRIBUTED: &str = "route_unattributed";
+const RULE_CHANGED: &str = "rule_changed";
 // 索引格式升级后，用当前保险库的记忆记录重建。
 const ROUTE_INDEX_VERSION: u8 = 6;
 const SYSTEM_SSH_ENV: &str = "CREDPIVOT_GIT_SYSTEM_SSH";
@@ -27,16 +28,20 @@ pub(crate) fn fingerprint(public: &str) -> Result<String> {
     Ok(blob_fingerprint(&ssh_agent::public_blob(public)?))
 }
 
+fn ssh_git_rules(details: &Value) -> impl Iterator<Item = &str> {
+    details["ssh_git_rules"].as_array().into_iter().flatten().filter_map(Value::as_str)
+}
+
 fn best_matching_rule<'a>(details: &'a Value, remote: &str) -> Option<(&'a str, usize)> {
-    details["ssh_git_rules"].as_array()?.iter().filter_map(Value::as_str)
+    ssh_git_rules(details)
         .map(|rule| (rule, credpivot_core::ssh_git::match_score(rule, remote)))
         .filter(|(_, score)| *score > 0).max_by_key(|(_, score)| *score)
 }
 
-pub(crate) fn unique_rule_key(vault: &VaultSession, remote: &str) -> Result<Option<String>> {
+fn best_rule_keys(vault: &VaultSession, remote: &str) -> Result<Vec<String>> {
     let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
     let mut best = 0;
-    let mut winner = None;
+    let mut winners = Vec::new();
     for key in db.list_ssh().map_err(|_| failure())? {
         let data = credpivot_core::manage_credentials(
             db.conn(), credpivot_core::VaultAction::ItemDetails { item_id: key.item_id },
@@ -44,13 +49,28 @@ pub(crate) fn unique_rule_key(vault: &VaultSession, remote: &str) -> Result<Opti
         if let Some((_, score)) = best_matching_rule(&data["details"], remote) {
             if score > best {
                 best = score;
-                winner = Some(key.id);
-            } else if score == best {
-                winner = None;
+                winners.clear();
+            }
+            if score == best {
+                winners.push(key.id);
             }
         }
     }
-    Ok(winner)
+    Ok(winners)
+}
+
+pub(crate) fn unique_rule_key(vault: &VaultSession, remote: &str) -> Result<Option<String>> {
+    let mut winners = best_rule_keys(vault, remote)?;
+    Ok(if winners.len() == 1 { winners.pop() } else { None })
+}
+
+pub(crate) fn rule_selection_is_current(vault: &VaultSession, git: &GitContext, key_id: &str) -> Result<bool> {
+    if !git.initial_rule {
+        return Ok(true);
+    }
+    let winners = best_rule_keys(vault, &git.repository)?;
+    Ok((git.selection_source == "manual" || winners.len() == 1)
+        && winners.iter().any(|winner| winner == key_id))
 }
 pub(crate) fn blob_fingerprint(blob: &[u8]) -> String {
     format!("SHA256:{}",base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(blob)))
@@ -81,6 +101,8 @@ struct RememberedRoutes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault_owner: Option<String>,
     entries: RouteEntries,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rule_scopes: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unowned_entries: Option<RouteEntries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,6 +344,7 @@ struct DetachedRouteIndex {
 enum RememberedRoute {
     Local((u64, u64), String),
     Remote((u64, u64), String),
+    Rule((u64, u64)),
     None,
 }
 
@@ -399,6 +422,15 @@ fn legacy_path_scope(workspace: &str, path: &str) -> String {
 
 fn trust_prefix_hash(prefix: &str) -> String {
     hex_digest(format!("git-ssh-trust-prefix\0{prefix}").as_bytes())
+}
+
+fn rule_scope_hash(scope: &str) -> String {
+    hex_digest(format!("git-ssh-rule-scope\0{scope}").as_bytes())
+}
+
+fn matches_rule_scope(scopes: &BTreeSet<String>, remote: &str) -> bool {
+    std::iter::successors(Some(remote), |&path| path.rsplit_once('/').map(|(parent, _)| parent))
+        .any(|scope| scopes.contains(&rule_scope_hash(scope)))
 }
 
 fn trust_rule_hash(rule: &str) -> Option<String> {
@@ -617,12 +649,20 @@ pub(crate) fn refresh_remembered_routes(vault: &VaultSession) -> Result<()> {
             }
             add_index_entry(&mut entries, scope, &value)?;
         }
+        let mut rule_scopes = BTreeSet::new();
+        for key in db.list_ssh().map_err(|_| failure())? {
+            let data = credpivot_core::manage_credentials(db.conn(), credpivot_core::VaultAction::ItemDetails {
+                item_id: key.item_id,
+            }).map_err(|_| failure())?;
+            rule_scopes.extend(ssh_git_rules(&data["details"]).map(rule_scope_hash));
+        }
         let routes = RememberedRoutes {
             version: ROUTE_INDEX_VERSION,
             database,
             vault_directory: hex_digest(vault.vault_dir.as_os_str().as_encoded_bytes()),
             vault_owner: Some(vault_route_owner(db.vault_id())),
             entries,
+            rule_scopes,
             unowned_entries: Some(unowned_entries),
             deferred_unowned: (!deferred.scopes.is_empty()).then_some(deferred),
         };
@@ -774,7 +814,7 @@ pub(crate) fn forget_detached_route(vault_id: uuid::Uuid, scope: &str, remote: O
 
 fn remembered_route(
     runtime: &Path, target: Option<&GitTarget>, workspace: &str, endpoint: &str, path: &str, alias: &str,
-    options: &[String], remote_override: bool, fallback: Option<&ConfirmedFallback>,
+    options: &[String], remote_override: bool, fallback: Option<&ConfirmedFallback>, allow_rule: bool,
 ) -> Result<RememberedRoute> {
     let settings = credpivot_core::read_app_settings_at(&runtime.join("settings.json"))?;
     let configured = crate::paths::vault_dir_override().or_else(|| settings.vault_directory.as_ref().map(PathBuf::from));
@@ -909,10 +949,20 @@ fn remembered_route(
         }
     }
     let candidates = [current_remote.as_deref(), current_trust.as_deref()].into_iter().flatten().collect::<Vec<_>>();
-    match check("", &candidates)? {
-        Some(scope) => Ok(RememberedRoute::Remote(routes.as_ref().ok_or_else(failure)?.database, scope)),
-        None => Ok(RememberedRoute::None),
+    if let Some(scope) = check("", &candidates)? {
+        return Ok(RememberedRoute::Remote(routes.as_ref().ok_or_else(failure)?.database, scope));
     }
+    // 保留已确认的系统 SSH 路由，只有新仓库可以按使用范围选钥。
+    if allow_rule && fallback.is_none() && !remote_override
+        && !has_workspace(active) && !has_workspace(&detached)
+    {
+        if let (Some(routes), Some(target)) = (&routes, target) {
+            if matches_rule_scope(&routes.rule_scopes, &target.normalized().map_err(|_| failure())?) {
+                return Ok(RememberedRoute::Rule(routes.database));
+            }
+        }
+    }
+    Ok(RememberedRoute::None)
 }
 
 fn remember_selection(
@@ -1043,7 +1093,7 @@ pub(crate) fn forget_trust(v: &VaultSession, scope: &str) -> Result<()> {
 
 async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, target: &GitTarget,
     remembered_database: Option<(u64, u64)>, remembered_scope: Option<&str>, require_local: bool, alias: Option<&str>,
-    routing_workspace: Option<&str>,
+    routing_workspace: Option<&str>, initial_rule: bool,
 ) -> Result<(String,Option<String>,bool,GitContext)> {
     let remote=target.normalized().map_err(|_|failure())?;
     let authorization_scope=target.identity().map_err(|_|failure())?;
@@ -1058,7 +1108,7 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
     let path_hash = hex_digest(target.path.as_bytes());
     let missing = || AgentError::Protocol(KEY_MISSING.into());
     if require_local && target.workspace.is_empty() { return Err(missing()); }
-    let (id,receiver,candidates,generation)={
+    let (id,receiver,candidates,generation,from_rule)={
         let mut v=vault.lock().await;
         if !v.unlocked { return Err(AgentError::Locked); }
         if let Some(database) = remembered_database {
@@ -1110,10 +1160,11 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
                 repository: remote, authorization_scope, authorization_generation: v.ssh_authorization.generation,
                 ssh_path: path_hash, ssh_alias: alias.map(str::to_owned),
                 trusted_repository: false, manually_signed: Default::default(), signed: Default::default(), audit: None,
-                selection_source: source, matched_rule: None,
+                selection_source: source, matched_rule: None, initial_rule: false,
             }));
         }
-        if !reselect {
+        let from_rule = initial_rule && !reselect && workspace.is_none() && !require_local && remembered_scope.is_none();
+        if !reselect && !from_rule {
             if require_local || remembered_scope.is_some_and(|scope| scope != trust_scope(&authorization_scope)) {
                 return Err(missing());
             }
@@ -1124,7 +1175,7 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
                 repository: remote, authorization_scope, authorization_generation: v.ssh_authorization.generation,
                 ssh_path: path_hash, ssh_alias: alias.map(str::to_owned),
                 trusted_repository: false, manually_signed: Default::default(), signed: Default::default(), audit: None,
-                selection_source: "remote_memory", matched_rule: None,
+                selection_source: "remote_memory", matched_rule: None, initial_rule: false,
             }));
         }
         let mut candidates = Vec::new();
@@ -1138,6 +1189,20 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
             candidates.push(json!({"id":key.id,"label":key.label,"fingerprint":fingerprint(&key.public_openssh)?,"partition":partition,"policy":policy,"score":score,"rule":matched_rule.map(|(rule,_)|rule),
                 "commit_identity": data["details"]["ssh_git_identity"]}));
         }
+        if from_rule {
+            let best = candidates.iter().filter_map(|candidate| candidate["score"].as_u64()).max().unwrap_or(0);
+            if best == 0 { return Err(AgentError::Protocol(RULE_CHANGED.into())); }
+            candidates.retain(|candidate| candidate["score"].as_u64() == Some(best));
+            if let [candidate] = candidates.as_slice() {
+                let key_id = candidate["id"].as_str().ok_or_else(failure)?.to_owned();
+                return Ok((key_id, None, false, GitContext {
+                    repository: remote, authorization_scope, authorization_generation: v.ssh_authorization.generation,
+                    ssh_path: path_hash, ssh_alias: alias.map(str::to_owned),
+                    trusted_repository: false, manually_signed: Default::default(), signed: Default::default(), audit: None,
+                    selection_source: "rule", matched_rule: candidate["rule"].as_str().map(str::to_owned), initial_rule: true,
+                }));
+            }
+        }
         if candidates.is_empty() { return Err(missing()); }
         if candidates.len()>500 || v.ssh_authorization.pending.len()>=8 { return Err(failure()); }
         let generation=v.ssh_authorization.generation;
@@ -1147,11 +1212,11 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
             git:Some(GitContext {repository:remote.clone(),authorization_scope:authorization_scope.clone(),authorization_generation:generation,
                 ssh_path:path_hash.clone(),ssh_alias:alias.map(str::to_owned),
                 trusted_repository:false,manually_signed:Default::default(),signed:Default::default(),audit:None,
-                selection_source:"reselect",matched_rule:None}),
+                selection_source:if from_rule { "multiple_rules" } else { "reselect" },matched_rule:None,initial_rule:from_rule}),
             candidates:candidates.clone(),created:Instant::now(),reply,
             reuse_seconds:Some(credpivot_core::effective_app_settings().git_ssh_auth_seconds),
         });
-        (id,receiver,candidates,generation)
+        (id,receiver,candidates,generation,from_rule)
     };
     let mut disconnected=[0];
     let decision=tokio::select! {
@@ -1161,17 +1226,17 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
     let mut v=vault.lock().await; v.ssh_authorization.pending.remove(&id);
     let denied = || AgentError::Protocol(AUTHORIZATION_FAILED.into());
     if v.ssh_authorization.generation!=generation { return Err(denied()); }
-    let selected=decision.filter(|d|d.approved && d.remember).ok_or_else(denied)?;
+    let selected=decision.filter(|d|d.approved && (from_rule || d.remember)).ok_or_else(denied)?;
     let candidate=candidates.iter().find(|c|c["id"].as_str()==Some(selected.key_id.as_str())).ok_or_else(failure)?;
     if !v.unlocked { return Err(AgentError::Locked); }
     let db=v.db.as_ref().ok_or(AgentError::Locked)?;
     let key=db.list_ssh().map_err(|_|failure())?.into_iter().find(|k|k.id==selected.key_id).ok_or_else(missing)?;
     if candidate["fingerprint"].as_str()!=Some(fingerprint(&key.public_openssh)?.as_str()) { return Err(failure()); }
     v.touch_activity();
-    Ok((key.id,Some(candidate["policy"].as_str().ok_or_else(failure)?.into()),true,GitContext {
+    Ok((key.id,Some(candidate["policy"].as_str().ok_or_else(failure)?.into()),selected.remember,GitContext {
         repository:remote,authorization_scope,authorization_generation:generation,selection_source:"manual",matched_rule:candidate["rule"].as_str().map(str::to_owned),
         ssh_path:path_hash,ssh_alias:alias.map(str::to_owned),
-        trusted_repository:false,manually_signed:Default::default(),signed:Default::default(),audit:None,
+        trusted_repository:false,manually_signed:Default::default(),signed:Default::default(),audit:None,initial_rule:from_rule,
     }))
 }
 
@@ -1198,6 +1263,8 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
     let remembered_database: Option<(u64, u64)> = serde_json::from_value(request["remembered_database"].clone())
         .map_err(|_| failure())?;
     let remembered_scope = request["remembered_scope"].as_str().map(str::to_owned);
+    let initial_rule = request["initial_rule"] == true && operation == "fetch"
+        && remembered_database.is_some() && remembered_scope.is_none();
     let routing_workspace = request["routing_workspace"].as_str().map(str::to_owned);
     let remote_names: Vec<String> = request["git_remote_names"].as_array().into_iter().flatten()
         .filter_map(Value::as_str)
@@ -1221,17 +1288,17 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
         let git=GitContext {repository:target.normalized().map_err(|_|failure())?,authorization_scope:target.identity().map_err(|_|failure())?,
             ssh_path:path_hash,ssh_alias:alias.clone(),
             trusted_repository,manually_signed:Default::default(),signed:Default::default(),audit:None,
-            authorization_generation:0,selection_source:"pending",matched_rule:None};
+            authorization_generation:0,selection_source:"pending",matched_rule:None,initial_rule};
         if ssh_agent::authorize_unlock(stream, &vault, "CredPivot Git SSH", Some(&git)).await.is_none() {
             return selection_reply(stream, json!({"error": AUTHORIZATION_FAILED})).await;
         }
     }
     let (key_id, confirmed_policy, remember, mut git) = match choose(
         stream, &vault, &target, remembered_database, remembered_scope.as_deref(), require_local, alias.as_deref(),
-        routing_workspace.as_deref(),
+        routing_workspace.as_deref(), initial_rule,
     ).await {
         Ok(selection) => selection,
-        Err(AgentError::Protocol(code)) if matches!(code.as_str(), KEY_MISSING | AUTHORIZATION_FAILED) => {
+        Err(AgentError::Protocol(code)) if matches!(code.as_str(), KEY_MISSING | AUTHORIZATION_FAILED | RULE_CHANGED) => {
             return selection_reply(stream, json!({"error": code})).await;
         }
         Err(error) => return Err(error),
@@ -1253,6 +1320,9 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
             let Some(key) = keys.into_iter().find(|key| key.id == key_id) else {
                 return selection_reply(stream, json!({"error": KEY_MISSING})).await;
             };
+            if !rule_selection_is_current(&v, &git, &key_id)? {
+                return selection_reply(stream, json!({"error": RULE_CHANGED})).await;
+            }
             let binding = match crate::git_identity::prepare_ssh_binding(&v, &target, &key_id) {
                 Ok(binding) => binding,
                 Err(error) => {
@@ -1275,7 +1345,9 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
         let binding_ack = matches!(&binding, SshBinding::Pending(_));
         let automatic_ack = !identity_managed && git.selection_source != "manual" && match &invocation {
             Some(GitInvocation::Clone { automatic, .. }) => *automatic,
-            Some(GitInvocation::ExistingRepository { automatic, .. }) => *automatic && !target.workspace.is_empty(),
+            Some(GitInvocation::ExistingRepository { automatic, .. } | GitInvocation::ExplicitRepository { automatic, .. }) => {
+                *automatic && !target.workspace.is_empty()
+            }
             _ => false,
         };
         let mut reply_body = json!({"key_id":key_id,"public":public,"socket":path.to_string_lossy(),
@@ -1315,7 +1387,8 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
         if succeeded {
             let mut v=vault.lock().await;
             // 传输期间的“忘记/重新选择”仍须生效，旧任务不能在结束时写回已撤销的记忆。
-            let mut still_authorized = v.unlocked && v.ssh_authorization.generation==git.authorization_generation;
+            let mut still_authorized = v.unlocked && v.ssh_authorization.generation==git.authorization_generation
+                && rule_selection_is_current(&v, &git, &key_id).unwrap_or(false);
             if let SshBinding::Pending(pending) = binding {
                 let result = if still_authorized { pending.finish(&v, &key_id) } else { Err(failure()) };
                 if result.is_ok() { v.ssh_authorization.clear(); }
@@ -1327,7 +1400,7 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
                     && git_checkout::enabled()
                 {
                     match invocation {
-                        Some(GitInvocation::ExistingRepository { .. }) => match fingerprint(&public) {
+                        Some(GitInvocation::ExistingRepository { .. } | GitInvocation::ExplicitRepository { automatic: true, .. }) => match fingerprint(&public) {
                             Ok(fingerprint) => {
                                 let workspace = target.workspace.clone();
                                 let target = target.clone();
@@ -1339,7 +1412,8 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
                                 ).await;
                                 v = vault.lock().await;
                                 still_authorized = v.unlocked
-                                    && v.ssh_authorization.generation == git.authorization_generation;
+                                    && v.ssh_authorization.generation == git.authorization_generation
+                                    && rule_selection_is_current(&v, &git, &key_id).unwrap_or(false);
                                 result
                             }
                             Err(error) => Err(error),
@@ -2124,7 +2198,7 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
     // clone 的 SSH 子进程可能仍在父仓库，路由时不能使用父仓库的本地记忆。
     let invocation = git_checkout::git_invocation(std::process::id());
     let remote_override = invocation.as_ref().is_some_and(GitInvocation::has_remote_override);
-    let workspace = match invocation {
+    let workspace = match &invocation {
         Some(GitInvocation::Clone { .. }) => String::new(),
         Some(GitInvocation::UnknownRepository) => {
             eprintln!("CredPivot: 无法确认 Git 仓库目录，请使用绝对路径指定 --git-dir 后重试。");
@@ -2136,7 +2210,7 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
         }
         invocation => {
             let mut git = Command::new("/usr/bin/git");
-            let needs_repository = matches!(&invocation, Some(GitInvocation::ExistingRepository { .. } | GitInvocation::ExplicitRepository { .. }));
+            let needs_repository = matches!(invocation, Some(GitInvocation::ExistingRepository { .. } | GitInvocation::ExplicitRepository { .. }));
             if let Some(GitInvocation::ExplicitRepository { git_dir, .. }) = invocation {
                 git.arg("--git-dir").arg(git_dir);
             }
@@ -2172,6 +2246,7 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
     let mut remembered_database = None;
     let mut remembered_scope = None;
     let mut remembered_local = bound;
+    let mut initial_rule = false;
     if bound {
         let target = target.as_ref().ok_or_else(failure)?;
         if !crate::git_identity::repository_has_target(target, &args[..index])? {
@@ -2179,8 +2254,22 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
             return Ok(1);
         }
     } else {
-        match remembered_route(&runtime, target.as_ref(), &workspace, &args[index], &path, &alias, &args[..index], remote_override, fallback.as_ref()) {
+        let allow_rule = command == "git-upload-pack" && matches!(&invocation,
+            Some(GitInvocation::Clone { .. }
+                | GitInvocation::ExistingRepository { .. }
+                | GitInvocation::ExplicitRepository { git_read: true, .. }));
+        match remembered_route(&runtime, target.as_ref(), &workspace, &args[index], &path, &alias, &args[..index], remote_override, fallback.as_ref(), allow_rule) {
             Ok(RememberedRoute::None) => return Ok(system_ssh(&original_args, &config, false)),
+            Ok(RememberedRoute::Rule(database)) => {
+                remembered_database = Some(database);
+                initial_rule = true;
+                let target = target.as_mut().ok_or_else(failure)?;
+                if !target.workspace.is_empty()
+                    && !crate::git_identity::repository_has_target(target, &args[..index])?
+                {
+                    target.workspace.clear();
+                }
+            }
             // 即使 Git 直接使用 URL，该仓库和远端的本地记忆仍然有效。
             Ok(RememberedRoute::Local(database, scope)) => {
                 remembered_database = Some(database);
@@ -2239,6 +2328,7 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
     selection["signature_ack"] = json!(true);
     selection["remembered_database"] = json!(remembered_database);
     selection["remembered_scope"] = json!(remembered_scope);
+    selection["initial_rule"] = json!(initial_rule);
     if target.workspace.is_empty() && !workspace.is_empty() {
         selection["routing_workspace"] = json!(workspace);
     }
@@ -2261,6 +2351,7 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
             HELPER_OUTDATED => "请在 CredPivot 中更新 Git SSH 接入后重试。",
             KEY_MISSING => "仓库绑定或记住的 SSH 密钥不存在，请在「Git 自动选择密钥」中检查绑定。",
             AUTHORIZATION_FAILED => "本次 Git SSH 验证未通过或已取消。",
+            RULE_CHANGED => "CredPivot 的 Git 使用范围已变化，请重试。",
             "commit_identity" => "当前提交身份与选中的 SSH 密钥不一致，请在「Git 自动选择密钥」中确认绑定。",
             _ => "Git SSH 连接失败，请在 CredPivot 中检查仓库绑定和授权。",
         };

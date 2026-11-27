@@ -66,6 +66,9 @@ pub(crate) struct GitContext {
     #[serde(skip)]
     #[cfg(not(target_os = "android"))]
     pub audit: Option<GitAudit>,
+    #[serde(skip)]
+    #[cfg(not(target_os = "android"))]
+    pub initial_rule: bool,
     pub selection_source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_rule: Option<String>,
@@ -180,6 +183,9 @@ async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<
         }
         // 先检查请求和密钥，畸形请求不能触发验证弹窗；此处尚未生成签名。
         let Some((key_id,blob)) = requested_identity(&v,msg,selected)? else { return refused(); };
+        if let Some(git) = git {
+            if !crate::git_ssh::rule_selection_is_current(&v, git, &key_id)? { return refused(); }
+        }
         let (label, policy) = signing_policy(&v,&key_id)?;
         let git_reuse_seconds=if git.is_some() && policy=="session" {credpivot_core::effective_app_settings().git_ssh_auth_seconds} else {0};
         v.ssh_authorization.expire();
@@ -233,6 +239,9 @@ async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<
     if !approved || session_denied(&mut v) || v.ssh_authorization.generation != generation
         || requested_identity(&v,msg,selected)?.as_ref() != Some(&(key_id.clone(),expected_key))
         || signing_policy(&v,&key_id)?.1 != policy { return refused(); }
+    if let Some(git) = git {
+        if !crate::git_ssh::rule_selection_is_current(&v, git, &key_id)? { return refused(); }
+    }
     let result = sign_request(&v,msg,&key_id,git)?;
     if result.0.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE) {
         if let Some(git)=git { git.manually_signed.store(true,std::sync::atomic::Ordering::Relaxed); }

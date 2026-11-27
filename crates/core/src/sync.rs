@@ -325,6 +325,25 @@ impl std::fmt::Debug for Plan {
 }
 
 impl Plan {
+    pub fn changes_git_ssh_rules(&self) -> Result<bool> {
+        fn active_rules(document: &Document) -> Result<BTreeMap<&str, BTreeSet<String>>> {
+            let mut by_key = BTreeMap::new();
+            for record in document.records.values() {
+                let Some(key) = record.tables.get("ssh_keys").and_then(|rows| rows.first()) else { continue; };
+                let Some(item) = record.tables.get("items").and_then(|rows| rows.first()) else { continue; };
+                if item["trashed"].as_i64() != Some(0) { continue; }
+                let text = item["details_json"].as_str().ok_or_else(invalid)?;
+                let rules = crate::credential_management::decode_ssh_details(text)?.ssh_git_rules;
+                if !rules.is_empty() {
+                    by_key.insert(key["id"].as_str().ok_or_else(invalid)?, rules.into_iter().collect());
+                }
+            }
+            Ok(by_key)
+        }
+
+        Ok(active_rules(&self.local)? != active_rules(&self.result)?)
+    }
+
     pub fn changed_git_commit_identities(&self) -> Result<Vec<(String, Option<crate::ssh_git::GitCommitIdentity>)>> {
         use crate::ssh_git::GitCommitIdentity;
 

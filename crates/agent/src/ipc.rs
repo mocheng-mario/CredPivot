@@ -1742,14 +1742,36 @@ async fn handle_request_inner(
                     return AgentResponse::err("backup", "操作前的恢复点创建失败");
                 }
             }
-            let result = match v.db.as_ref() {
-                Some(db) => match (partition,action) {
-                    (Some(partition),credpivot_core::VaultAction::NoteCreate {title,text}) => credpivot_core::partitions::create_note(db.conn(),partition,&title,&text),
-                    (Some(partition),credpivot_core::VaultAction::SshImport {label,pem,passphrase}) => credpivot_core::partitions::import_ssh_key(db.conn(),partition,&label,&pem,&passphrase),
-                    (_,action) => credpivot_core::manage_credentials(db.conn(),action),
-                },
-                None => return AgentResponse::err("locked", "database not attached"),
+            let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "database not attached"); };
+            #[cfg(not(target_os = "android"))]
+            let changes_ssh_rules = {
+                use credpivot_core::VaultAction::*;
+                let is_ssh = |item_id: &str| db.conn().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ssh_keys WHERE item_id=?1)",
+                    [item_id], |row| row.get::<_, bool>(0),
+                ).unwrap_or(true);
+                match &action {
+                    ItemDetailsSave { item_id, .. } | TrashRestore { item_id, .. } => is_ssh(item_id),
+                    ItemsBatch { operation, expected, .. } if matches!(operation.as_str(), "trash" | "restore") =>
+                        expected.keys().any(|item_id| is_ssh(item_id)),
+                    LoginDeleteApply { also, .. } => also.iter().any(|item_id| is_ssh(item_id)),
+                    _ => false,
+                }
             };
+            let apply = || match (partition, action) {
+                (Some(partition),credpivot_core::VaultAction::NoteCreate {title,text}) => credpivot_core::partitions::create_note(db.conn(),partition,&title,&text),
+                (Some(partition),credpivot_core::VaultAction::SshImport {label,pem,passphrase}) => credpivot_core::partitions::import_ssh_key(db.conn(),partition,&label,&pem,&passphrase),
+                (_,action) => credpivot_core::manage_credentials(db.conn(),action),
+            };
+            #[cfg(not(target_os = "android"))]
+            let result = if changes_ssh_rules {
+                match crate::git_ssh::update_remembered_routes(&v, || Ok(apply())) {
+                    Ok(result) => result,
+                    Err(error) => return AgentResponse::err("vault", error.to_string()),
+                }
+            } else { apply() };
+            #[cfg(target_os = "android")]
+            let result = apply();
             match result {
                 Ok(payload) => {
                     if revoke_ssh { v.ssh_authorization.clear(); }
@@ -1880,14 +1902,26 @@ async fn handle_request_inner(
             v.touch_activity();
             let def = set_default.unwrap_or(false);
             let Some(db)=v.db.as_ref() else { return AgentResponse::err("locked","database not attached"); };
-            match credpivot_core::generate_ssh_key_with_options_in_partition(db.conn(), partition.unwrap_or(credpivot_core::partitions::PERSONAL),
+            let generate = || credpivot_core::generate_ssh_key_with_options_in_partition(db.conn(), partition.unwrap_or(credpivot_core::partitions::PERSONAL),
                 &label,
                 def,
                 group_id.as_deref().and_then(|s| opt_nonempty(s)),
                 &comment,
                 &sign_policy,
                 &git_rules,
-            ) {
+            );
+            #[cfg(not(target_os = "android"))]
+            let result = if git_rules.is_empty() {
+                generate()
+            } else {
+                match crate::git_ssh::update_remembered_routes(&v, || Ok(generate())) {
+                    Ok(result) => result,
+                    Err(error) => return AgentResponse::err("vault", error.to_string()),
+                }
+            };
+            #[cfg(target_os = "android")]
+            let result = generate();
+            match result {
                 Ok(row) => match v.sync_ssh_from_db() {
                     Ok(()) => AgentResponse::ok(json!({"item":row})),
                     Err(e) => AgentResponse::err("vault",e.to_string()),

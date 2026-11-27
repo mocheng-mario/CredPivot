@@ -705,10 +705,19 @@ impl VaultSession {
             .as_ref()
             .ok_or_else(|| AgentError::Vault("database not attached".into()))?;
         let active_public = self.ssh_public_key_openssh();
-        let deleting_active = db.list_ssh().map_err(|e| AgentError::Vault(e.to_string()))?
-            .iter().any(|row| row.item_id == item_id
-                && row.public_openssh.split_whitespace().nth(1) == active_public.split_whitespace().nth(1));
-        db.trash_item(item_id).map_err(|e| AgentError::Vault(e.to_string()))?;
+        let ssh_keys = db.list_ssh().map_err(|e| AgentError::Vault(e.to_string()))?;
+        let ssh_key = ssh_keys.iter().find(|row| row.item_id == item_id);
+        let deleting_active = ssh_key.is_some_and(|row|
+            row.public_openssh.split_whitespace().nth(1) == active_public.split_whitespace().nth(1));
+        let trash = || db.trash_item(item_id).map_err(|e| AgentError::Vault(e.to_string()));
+        #[cfg(not(target_os = "android"))]
+        if ssh_key.is_some() {
+            crate::git_ssh::update_remembered_routes(self, trash)?;
+        } else {
+            trash()?;
+        }
+        #[cfg(target_os = "android")]
+        trash()?;
         if deleting_active {
             // 数据库删除后立即清空缓存，不能让已删除的密钥继续签名。
             self.ssh_signing_key = None;

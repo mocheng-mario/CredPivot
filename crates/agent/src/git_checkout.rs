@@ -26,7 +26,7 @@ pub(crate) enum GitInvocation {
         automatic: bool,
     },
     ExistingRepository { automatic: bool, remote_override: bool },
-    ExplicitRepository { git_dir: PathBuf, remote_override: bool },
+    ExplicitRepository { git_dir: PathBuf, remote_override: bool, git_read: bool, automatic: bool },
     Other { remote_override: bool },
     UnknownRepository,
     OverriddenCommonDirectory,
@@ -171,7 +171,7 @@ pub(crate) async fn serve(
     let request: CheckoutRequest = serde_json::from_slice(body)
         .map_err(|_| AgentError::Protocol("invalid Git checkout request".into()))?;
     // 上报目录必须就是 hook 进程当前仓库，避免请求体指向另一个仓库。
-    if !checkout_workspace_matches(pid, &request.workspace) {
+    if !peer_workspace_matches(pid, &request.workspace) {
         return Ok(());
     }
     let receipt = {
@@ -268,7 +268,7 @@ pub(crate) fn run_checkout_hook() {
     }
 }
 
-fn checkout_workspace_matches(pid: u32, workspace: &str) -> bool {
+fn peer_workspace_matches(pid: u32, workspace: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         let Some(cwd) = peer_cwd(pid) else {
@@ -307,6 +307,20 @@ fn same_path(left: &str, right: &str) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn pull_worktree_matches(parent: u32, git_dir: &std::path::Path) -> bool {
+    if !git_dir.join("commondir").is_file()
+        || !crate::peer_auth::peer_executable_path(parent)
+            .is_ok_and(|path| path.file_name().is_some_and(|name| name == "git"))
+    {
+        return false;
+    }
+    let Some((command, true, None, false, false)) = git_subcommand(parent) else {
+        return false;
+    };
+    command == b"pull" && git_dir.to_str().is_some_and(|path| peer_workspace_matches(parent, path))
 }
 
 #[cfg(target_os = "macos")]
@@ -385,7 +399,17 @@ pub(crate) fn git_invocation(pid: u32) -> Option<GitInvocation> {
                     automatic,
                 }),
                 _ if common_override => Some(GitInvocation::OverriddenCommonDirectory),
-                _ if git_dir.is_some() => Some(GitInvocation::ExplicitRepository { git_dir: git_dir?, remote_override }),
+                _ if git_dir.is_some() => {
+                    let git_dir = git_dir?;
+                    // linked worktree 的 pull 会把发现的 GIT_DIR 传给 fetch。
+                    let automatic = automatic && command == b"fetch" && pull_worktree_matches(info.pbi_ppid, &git_dir);
+                    Some(GitInvocation::ExplicitRepository {
+                        git_dir,
+                        remote_override,
+                        git_read: matches!(command.as_slice(), b"fetch" | b"pull"),
+                        automatic,
+                    })
+                }
                 b"fetch" | b"pull" | b"push" => Some(GitInvocation::ExistingRepository { automatic, remote_override }),
                 _ => Some(GitInvocation::Other { remote_override }),
             };
@@ -507,6 +531,7 @@ fn git_subcommand(pid: u32) -> Option<(Vec<u8>, bool, Option<PathBuf>, bool, boo
     let mut common_override = false;
     for entry in fields.take_while(|entry| !entry.is_empty()) {
         if let Some(value) = entry.strip_prefix(b"GIT_DIR=") { env_git_dir = Some(value); }
+        automatic &= !entry.starts_with(b"GIT_WORK_TREE=");
         // Git omits GIT_COMMON_DIR from the SSH environment. Re-reading would use another config.
         common_override |= entry.starts_with(b"GIT_COMMON_DIR=");
         // Git 移除这些变量后才启动 SSH，Helper 重读配置时看不到父进程的覆盖。
@@ -550,7 +575,7 @@ fn git_subcommand(pid: u32) -> Option<(Vec<u8>, bool, Option<PathBuf>, bool, boo
         }
         None => None,
     };
-    Some((command, automatic && git_dir.is_none(), git_dir, remote_override, common_override))
+    Some((command, automatic, git_dir, remote_override, common_override))
 }
 
 #[cfg(target_os = "macos")]

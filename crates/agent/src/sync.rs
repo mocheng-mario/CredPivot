@@ -291,6 +291,9 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             #[cfg(not(target_os = "android"))]
             let git_identity_changes = plan.changed_git_commit_identities()
                 .map_err(|error| apply_error(error, "sync.errors.previewValidation"))?;
+            #[cfg(not(target_os = "android"))]
+            let git_ssh_rules_changed = changes && !switches && plan.changes_git_ssh_rules()
+                .map_err(|error| apply_error(error, "sync.errors.previewValidation"))?;
             let backup = if plan.initial || changes || switches {
                 Some(
                     sync::backup(
@@ -350,8 +353,17 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                     // prepare 已验证将要采用的远端主密码，不能沿用旧保险库的验证时间。
                     vault.record_master_verification()?;
                 } else if changes {
-                    sync::apply_plan(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head)
-                        .map_err(|e| apply_error(e, "sync.errors.applyLocal"))?;
+                    let apply = || sync::apply_plan(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head)
+                        .map_err(|e| apply_error(e, "sync.errors.applyLocal"));
+                    // 同库同步保留本机选钥记录，只有使用范围变化才使路由快照待刷新。
+                    #[cfg(not(target_os = "android"))]
+                    if git_ssh_rules_changed {
+                        crate::git_ssh::update_remembered_routes(vault, apply)?;
+                    } else {
+                        apply()?;
+                    }
+                    #[cfg(target_os = "android")]
+                    apply()?;
                     local_applied = true;
                 } else {
                     sync::store_pending(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head)
