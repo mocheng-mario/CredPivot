@@ -9,6 +9,7 @@ import android.content.Intent
 import android.app.AlertDialog
 import android.net.Uri
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.autofill.AutofillManager
 import android.os.Bundle
 import android.os.Handler
@@ -275,16 +276,8 @@ class MainActivity : FlutterActivity() {
             call.method == "androidAutofillStatus" -> result.success(runCatching {
                 getSystemService(AutofillManager::class.java)?.hasEnabledAutofillServices()
             }.getOrNull())
-            call.method == "androidAutofillEnable" -> {
-                try {
-                    val manager = getSystemService(AutofillManager::class.java)
-                    if (manager == null || !manager.isAutofillSupported || manager.hasEnabledAutofillServices()) {
-                        result.success("manual"); return
-                    }
-                    startActivity(Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, Uri.parse("package:$packageName")))
-                    result.success("opened")
-                } catch (_: Exception) { result.success("manual") }
-            }
+            call.method == "androidAutofillEnable" -> result.success(
+                if (runCatching { openAutofillSettings() }.getOrDefault(false)) "opened" else "manual")
             call.method == "androidPasskeySupported" -> result.success(android.os.Build.VERSION.SDK_INT >= 34)
             call.method == "androidPasskeyStatus" -> {
                 if (android.os.Build.VERSION.SDK_INT < 34) { result.success(null); return }
@@ -310,6 +303,21 @@ class MainActivity : FlutterActivity() {
             }
             else -> result.notImplemented()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openAutofillSettings(): Boolean {
+        val manager = getSystemService(AutofillManager::class.java) ?: return false
+        if (!manager.isAutofillSupported) return false
+        val app = Uri.fromParts("package", packageName, null)
+        if (!manager.hasEnabledAutofillServices() && runCatching {
+            startActivityForResult(Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, app), 101)
+        }.isSuccess) return true
+        // 已启用时仍可进入系统管理页，避免直接退回设置首页。
+        if (android.os.Build.VERSION.SDK_INT >= 34 && runCatching {
+            startActivity(Intent("android.settings.CREDENTIAL_PROVIDER", app))
+        }.isSuccess) return true
+        return runCatching { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }.isSuccess
     }
 
     private fun requireUnlocked() {
