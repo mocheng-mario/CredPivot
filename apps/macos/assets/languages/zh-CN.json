@@ -592,6 +592,41 @@
         "credential_group_ui.dart"
       ]
     },
+    "credentials.list.filters": {
+      "source": "筛选与排序",
+      "translation": "筛选与排序",
+      "description": "凭据列表工具栏",
+      "placeholders": {},
+      "locations": ["credential_group_ui.dart"]
+    },
+    "credentials.list.sort": {
+      "source": "排序",
+      "translation": "排序",
+      "description": "凭据列表工具栏",
+      "placeholders": {},
+      "locations": ["credential_group_ui.dart"]
+    },
+    "credentials.list.clearFilter": {
+      "source": "清除分组筛选：{group}",
+      "translation": "清除分组筛选：{group}",
+      "description": "凭据列表工具栏",
+      "placeholders": {"group": "当前分组名称"},
+      "locations": ["credential_group_ui.dart"]
+    },
+    "credentials.list.more": {
+      "source": "更多操作",
+      "translation": "更多操作",
+      "description": "凭据列表工具栏",
+      "placeholders": {},
+      "locations": ["credential_group_ui.dart"]
+    },
+    "credentials.list.help": {
+      "source": "使用说明",
+      "translation": "使用说明",
+      "description": "凭据列表工具栏",
+      "placeholders": {},
+      "locations": ["passkeys_page.dart"]
+    },
     "credentials.list.updated": {
       "source": "最近修改",
       "translation": "最近修改",

@@ -343,36 +343,41 @@ class CredentialsTab extends StatelessWidget {
       length: mobile ? 5 : 7,
       child: Column(
         children: [
-          if (!mobile) Align(alignment: Alignment.centerRight, child: Padding(padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: OutlinedButton.icon(onPressed: () => showPartitionMigration(context, AgentBridge.activePartitionId),
-              icon: const Icon(Icons.drive_file_move_outlined, size: 18), label: const LText('partitions.move')))),
-          Row(children: [Expanded(child: Container(
-            margin: mobile ? const EdgeInsets.fromLTRB(16, 0, 0, 4) : const EdgeInsets.fromLTRB(24, 4, 24, 8),
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-                color: AppColors.sidebar,
-                borderRadius: BorderRadius.circular(12)),
-            child: TabBar(
-              dividerHeight: mobile ? 0 : 1,
-              isScrollable: true,
-              tabAlignment: TabAlignment.start,
-              splashBorderRadius: BorderRadius.all(Radius.circular(9)),
-              tabs: [
-                Tab(child: LText('credentials.login.title')),
-                Tab(child: LText('MFA / TOTP')),
-                if (!mobile) Tab(child: LText('credentials.ssh.title')),
-                if (!mobile) Tab(child: LText('credentials.server.title')),
-                Tab(child: LText('credentials.passkey.title')),
-                Tab(child: LText('credentials.tools.title')),
-                Tab(child: LText('credentials.trash.title')),
-              ],
-            ),
-          )),
-            if (mobile) IconButton(
-              tooltip: tr('partitions.move'),
-              onPressed: () => showPartitionMigration(context, AgentBridge.activePartitionId),
-              icon: const Icon(Icons.drive_file_move_outlined)),
-          ]),
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: mobile ? 16 : 24),
+            child: Row(children: [
+              Expanded(child: Container(
+                margin: mobile ? const EdgeInsets.only(bottom: 4) : const EdgeInsets.symmetric(vertical: 4),
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: AppColors.sidebar,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: TabBar(
+                  dividerHeight: mobile ? 0 : 1,
+                  isScrollable: true,
+                  tabAlignment: TabAlignment.start,
+                  splashBorderRadius: const BorderRadius.all(Radius.circular(9)),
+                  tabs: [
+                    const Tab(child: LText('credentials.login.title')),
+                    const Tab(child: LText('MFA / TOTP')),
+                    if (!mobile) const Tab(child: LText('credentials.ssh.title')),
+                    if (!mobile) const Tab(child: LText('credentials.server.title')),
+                    const Tab(child: LText('credentials.passkey.title')),
+                    const Tab(child: LText('credentials.tools.title')),
+                    const Tab(child: LText('credentials.trash.title')),
+                  ],
+                ),
+              )),
+              PopupMenuButton<String>(
+                tooltip: tr('partitions.move'),
+                onSelected: (_) => showPartitionMigration(context, AgentBridge.activePartitionId),
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'migrate', child: LText('partitions.move')),
+                ],
+              ),
+            ]),
+          ),
           Expanded(
             child: TabBarView(
               children: [
@@ -594,83 +599,55 @@ class _LoginPasswordPanelState extends State<_LoginPasswordPanel> {
     final sshIds = (_selected?['linked_ssh_key_ids'] as List? ?? []).map((id) => id.toString()).toSet();
     final linkedMfas = _totps.where((mfa) => mfaIds.contains(mfa['id']?.toString())).toList();
     final linkedKeys = _sshKeys.where((key) => sshIds.contains(key['id']?.toString())).toList();
+    void selectGroup(String? value) => setState(() {
+      _filterGroupId = value;
+      _selected = null;
+    });
+    Future<void> manageGroups() async {
+      await showManageGroupsDialog(context, 'login');
+      if (mounted) await _refresh();
+    }
+    final emptyState = AppEmptyState(
+      icon: Icons.key_outlined,
+      title: tr('credentials.build.title.item2'),
+      message: tr('credentials.build.message.item2'),
+    );
     return CredentialPanel(
       detailsOnly: widget.initialSelection != null,
       detailNotice: _status.isEmpty ? null : AppNotice(_status),
       header: [
-        AppSectionHeader(
-          compact: defaultTargetPlatform == TargetPlatform.android,
-          title: tr('credentials.login.title'),
-          subtitle: tr('credentials.login.count', args: {'count': visibleItems.length}),
-          action: Wrap(spacing: 8, runSpacing: 8, children: [
-            if (defaultTargetPlatform == TargetPlatform.android)
-              IconButton(tooltip:tr('duplicates.title'),onPressed:_busy ? null : () => showDuplicateLogins(context),icon:const Icon(Icons.compare_arrows))
-            else OutlinedButton.icon(onPressed:_busy ? null : () => showDuplicateLogins(context),icon:const Icon(Icons.compare_arrows),label:const LText('duplicates.title')),
-            if (defaultTargetPlatform == TargetPlatform.android) ...[
-              IconButton.outlined(
-                tooltip: tr('import.google.action'),
-                onPressed: _busy ? null : () async {
-                  if (await importGooglePasswords(context) && mounted) await _refresh();
-                },
-                icon: const Icon(Icons.file_upload_outlined)),
-              IconButton.filled(
-                tooltip: tr('credentials.build.text'),
-                onPressed: _busy ? null : () => _addOrEdit(),
-                icon: const Icon(Icons.add_rounded)),
-            ] else ...[
-            FilledButton.icon(
-              onPressed: _busy ? null : () => _addOrEdit(),
-              icon: const Icon(Icons.add_rounded),
-              label: const LText('credentials.build.text')),
-            ],
-          ]),
-        ),
-        Row(children: [
-          Expanded(
-              child: TextField(
-            controller: _search,
-            decoration: InputDecoration(
-                isDense: defaultTargetPlatform == TargetPlatform.android,
-                hintText: tr('credentials.build.text.item2'),
-                prefixIcon: Icon(Icons.search_rounded),
-                suffixIcon: _search.text.isEmpty ? null : IconButton(tooltip: tr('credentials.list.clearSearch'),
-                  icon: const Icon(Icons.clear), onPressed: () { _searchDebounce?.cancel(); _search.clear(); _refresh(); })),
-            onChanged: (_) {
-              _searchDebounce?.cancel(); ++_refreshGeneration;
-              setState(() {});
-              _searchDebounce = Timer(const Duration(milliseconds:250), _refresh);
-            },
-            onSubmitted: (_) { _searchDebounce?.cancel(); _refresh(); },
-          )),
-          const SizedBox(width: 8),
-          IconButton(
-              onPressed: _busy ? null : _refresh,
-              tooltip: tr('passkey.build.text'),
-              icon: const Icon(Icons.refresh_rounded)),
-        ]),
         if (_status.isNotEmpty) AppNotice(_status),
-        buildGroupFilterBar(
-          groups: _groups,
-          selectedGroupId: _filterGroupId,
-          onChanged: (v) => setState(() {
-            _filterGroupId = v;
-            _selected = null;
-          }),
-          onManage: () =>
-              showManageGroupsDialog(context, 'login').then((_) => _refresh()),
-        ),
       ],
       body: CredentialWorkspace(
         detailsOnly: widget.initialSelection != null,
-          list: visibleItems.isEmpty
-              ? AppEmptyState(
-                  icon: Icons.key_outlined,
-                  title: tr('credentials.build.title.item2'),
-                  message: tr('credentials.build.message.item2'))
-              : buildGroupedList(
+          list: buildGroupedList(
                   scope: 'login',
                   groups: _groups,
                   items: visibleItems,
+                  emptyState: emptyState,
+                  toolbar: CredentialListToolbar(
+                    selectedGroupId: _filterGroupId,
+                    onGroupChanged: selectGroup,
+                    search: _search,
+                    searchHint: 'credentials.build.text.item2',
+                    onSearchChanged: (_) {
+                      _searchDebounce?.cancel();
+                      ++_refreshGeneration;
+                      _searchDebounce = Timer(const Duration(milliseconds: 250), _refresh);
+                    },
+                    onSearchSubmitted: (_) => _refresh(),
+                    onClearSearch: _refresh,
+                    addLabel: 'credentials.build.text',
+                    onAdd: _busy ? null : () => _addOrEdit(),
+                    actions: {
+                      'duplicates.title': _busy ? null : () => showDuplicateLogins(context),
+                      if (defaultTargetPlatform == TargetPlatform.android) 'import.google.action': _busy ? null : () async {
+                        if (await importGooglePasswords(context) && mounted) await _refresh();
+                      },
+                      'passkey.build.text': _busy ? null : _refresh,
+                      'groups.showManageGroupsDialog.text': manageGroups,
+                    },
+                  ),
                   tileBuilder: (row) {
                     final dn = row['display_name']?.toString() ?? '';
                     return selectableCredentialTile(
@@ -1009,37 +986,26 @@ class _TotpPanelState extends State<_TotpPanel> {
         .where((row) =>
             _filterGroupId == null || row['group_id'] == _filterGroupId)
         .toList();
+    void selectGroup(String? value) => setState(() {
+      _filterGroupId = value;
+      _selected = null;
+      _liveCode = null;
+      _liveCodeForId = null;
+    });
+    Future<void> manageGroups() async {
+      await showManageGroupsDialog(context, 'totp');
+      if (mounted) await _refresh();
+    }
+    final emptyState = AppEmptyState(
+      icon: Icons.pin_outlined,
+      title: tr('credentials.build.title.item8'),
+      message: tr('credentials.build.message.item4'),
+    );
     return CredentialPanel(
       detailsOnly: widget.initialSelection != null,
       detailNotice: _status.isEmpty ? null : AppNotice(_status),
       header: [
-          AppSectionHeader(
-            compact: defaultTargetPlatform == TargetPlatform.android,
-            title: tr('credentials.build.title.item7'),
-            subtitle: tr('credentials.mfa.count', args: {'count': visibleItems.length}),
-            action: defaultTargetPlatform == TargetPlatform.android
-                ? IconButton.filled(
-                    tooltip: tr('credentials.build.text.item9'),
-                    onPressed: _addTotp,
-                    icon: const Icon(Icons.add_rounded))
-                : FilledButton.icon(
-                onPressed: _addTotp,
-                icon: const Icon(Icons.add_rounded),
-                label: const LText('credentials.build.text.item9')),
-          ),
-          if (_status.isNotEmpty) AppNotice(_status),
-          buildGroupFilterBar(
-            groups: _groups,
-            selectedGroupId: _filterGroupId,
-            onChanged: (v) => setState(() {
-              _filterGroupId = v;
-              _selected = null;
-              _liveCode = null;
-              _liveCodeForId = null;
-            }),
-            onManage: () =>
-                showManageGroupsDialog(context, 'totp').then((_) => _refresh()),
-          ),
+        if (_status.isNotEmpty) AppNotice(_status),
           if (_liveCode != null)
             Card(
               child: Padding(
@@ -1072,15 +1038,18 @@ class _TotpPanelState extends State<_TotpPanel> {
       ],
       body: CredentialWorkspace(
         detailsOnly: widget.initialSelection != null,
-            list: visibleItems.isEmpty
-                ? AppEmptyState(
-                    icon: Icons.pin_outlined,
-                    title: tr('credentials.build.title.item8'),
-                    message: tr('credentials.build.message.item4'))
-                : buildGroupedList(
+            list: buildGroupedList(
                       scope: 'totp',
                       groups: _groups,
                       items: visibleItems,
+                      emptyState: emptyState,
+                      toolbar: CredentialListToolbar(
+                        selectedGroupId: _filterGroupId,
+                        onGroupChanged: selectGroup,
+                        addLabel: 'credentials.build.text.item9',
+                        onAdd: _addTotp,
+                        actions: {'groups.showManageGroupsDialog.text': manageGroups},
+                      ),
                       tileBuilder: (row) {
                         final selected = _selected?['id'] == row['id'];
                         return selectableCredentialTile(
@@ -1285,42 +1254,40 @@ class _SshKeysPanelState extends State<_SshKeysPanel> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          AppSectionHeader(
-            title: tr('credentials.ssh.title'),
-            subtitle: tr('credentials.ssh.count', args: {'count': visibleItems.length}),
-            action: Wrap(spacing: 8, runSpacing: 8, children: [
-              if (Theme.of(context).platform == TargetPlatform.macOS)
-                OutlinedButton.icon(onPressed: () => showGitSshSettings(context), icon: const Icon(Icons.settings_ethernet), label: const LText('ssh.git.settings')),
-              FilledButton.icon(
-                onPressed: _generate,
-                icon: const Icon(Icons.add_rounded),
-                label: const LText('credentials.build.text.item21')),
-            ]),
-          ),
-          TextButton.icon(onPressed: () async { await transferSshKey(context); if (mounted) await _refresh(); }, icon: const Icon(Icons.file_open_outlined), label: const LText('credentials.build.text.item22')),
           if (_status.isNotEmpty) AppNotice(_status),
           if (_deleting) const LinearProgressIndicator(minHeight: 2),
-          buildGroupFilterBar(
-            groups: _groups,
-            selectedGroupId: _filterGroupId,
-            onChanged: (v) => setState(() {
-              _filterGroupId = v;
-              _selected = null;
-            }),
-            onManage: () =>
-                showManageGroupsDialog(context, 'ssh').then((_) => _refresh()),
-          ),
           Expanded(
               child: CredentialWorkspace(
-            list: visibleItems.isEmpty
-                ? AppEmptyState(
-                    icon: Icons.terminal_rounded,
-                    title: tr('credentials.build.title.item11'),
-                    message: tr('credentials.build.message.item5'))
-                : buildGroupedList(
+            list: buildGroupedList(
                       scope: 'ssh',
                       groups: _groups,
                       items: visibleItems,
+                      emptyState: AppEmptyState(
+                        icon: Icons.terminal_rounded,
+                        title: tr('credentials.build.title.item11'),
+                        message: tr('credentials.build.message.item5'),
+                      ),
+                      toolbar: CredentialListToolbar(
+                        selectedGroupId: _filterGroupId,
+                        onGroupChanged: (value) => setState(() {
+                          _filterGroupId = value;
+                          _selected = null;
+                        }),
+                        addLabel: 'credentials.build.text.item21',
+                        onAdd: _generate,
+                        actions: {
+                          'credentials.build.text.item22': () async {
+                            await transferSshKey(context);
+                            if (mounted) await _refresh();
+                          },
+                          if (Theme.of(context).platform == TargetPlatform.macOS)
+                            'ssh.git.settings': () => showGitSshSettings(context),
+                          'groups.showManageGroupsDialog.text': () async {
+                            await showManageGroupsDialog(context, 'ssh');
+                            if (mounted) await _refresh();
+                          },
+                        },
+                      ),
                       tileBuilder: (row) {
                         final pub = row['public_openssh']?.toString() ?? '';
                         final selected = _selected?['id'] == row['id'];

@@ -359,41 +359,34 @@ class _ServerLoginPanelState extends State<ServerLoginPanel> {
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        AppSectionHeader(
-          title: tr('credentials.server.title'),
-          subtitle: tr('server.list.count', args: {'count': visibleItems.length}),
-          action: Wrap(spacing: 8, runSpacing: 8, children: [
-            OutlinedButton.icon(
-                onPressed: () => showTerminalPickerDialog(context),
-                icon: const Icon(Icons.terminal_rounded),
-                label: const LText('server.build.text')),
-            FilledButton.icon(
-                onPressed: () => _addOrEdit(),
-                icon: const Icon(Icons.add_rounded),
-                label: const LText('server.build.text.item2')),
-          ]),
-        ),
         if (_status.isNotEmpty) AppNotice(_status),
-        buildGroupFilterBar(
-          groups: _groups,
-          selectedGroupId: _filterGroupId,
-          onChanged: (value) => setState(() {
-            _filterGroupId = value;
-            _selected = null;
-          }),
-          onManage: () => showManageGroupsDialog(context, 'server').then((_) => _refresh()),
-        ),
         Expanded(
-            child: CredentialWorkspace(
-          list: visibleItems.isEmpty
-              ? AppEmptyState(
-                  icon: Icons.dns_outlined,
-                  title: tr('server.build.title'),
-                  message: tr('server.build.message'))
-              : buildGroupedList(
+          child: CredentialWorkspace(
+            list: buildGroupedList(
                   scope: 'server',
                   groups: _groups,
                   items: visibleItems,
+                  emptyState: AppEmptyState(
+                    icon: Icons.dns_outlined,
+                    title: tr('server.build.title'),
+                    message: tr('server.build.message'),
+                  ),
+                  toolbar: CredentialListToolbar(
+                    selectedGroupId: _filterGroupId,
+                    onGroupChanged: (value) => setState(() {
+                      _filterGroupId = value;
+                      _selected = null;
+                    }),
+                    addLabel: 'server.build.text.item2',
+                    onAdd: () => _addOrEdit(),
+                    actions: {
+                      'server.build.text': () => showTerminalPickerDialog(context),
+                      'groups.showManageGroupsDialog.text': () async {
+                        await showManageGroupsDialog(context, 'server');
+                        if (mounted) await _refresh();
+                      },
+                    },
+                  ),
                   tileBuilder: (row) {
                     final selected = _selected?['id'] == row['id'];
                     final loginLbl = _linkedLoginDisplayName(

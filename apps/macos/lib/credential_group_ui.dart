@@ -223,18 +223,47 @@ Widget buildGroupedList({
   required List<Map<String, dynamic>> items,
   required Widget Function(Map<String, dynamic> row) tileBuilder,
   String groupIdKey = 'group_id',
+  required CredentialListToolbar toolbar,
+  required Widget emptyState,
 }) => CredentialBatchList(
   key: ValueKey('credential-list:${AgentBridge.activePartitionId}:$scope'),
   scope: scope, groups: groups, items: items, tileBuilder: tileBuilder, groupIdKey: groupIdKey,
+  toolbar: toolbar, emptyState: emptyState,
 );
+
+class CredentialListToolbar {
+  const CredentialListToolbar({
+    required this.selectedGroupId,
+    required this.onGroupChanged,
+    required this.actions,
+    this.addLabel,
+    this.onAdd,
+    this.search,
+    this.searchHint = 'credentials.list.search',
+    this.onSearchChanged,
+    this.onSearchSubmitted,
+    this.onClearSearch,
+  });
+
+  final String? selectedGroupId, addLabel;
+  final ValueChanged<String?> onGroupChanged;
+  final Map<String, VoidCallback?> actions;
+  final VoidCallback? onAdd, onClearSearch;
+  final TextEditingController? search;
+  final String searchHint;
+  final ValueChanged<String>? onSearchChanged, onSearchSubmitted;
+}
 
 class CredentialBatchList extends StatefulWidget {
   const CredentialBatchList({super.key, required this.scope, required this.groups, required this.items,
-    required this.tileBuilder, this.groupIdKey = 'group_id', this.grouped = true, this.trashed = false});
+    required this.tileBuilder, this.groupIdKey = 'group_id', this.grouped = true, this.trashed = false,
+    this.toolbar, this.emptyState});
   final String scope, groupIdKey;
   final List<Map<String, dynamic>> groups, items;
   final Widget Function(Map<String, dynamic>) tileBuilder;
   final bool grouped, trashed;
+  final CredentialListToolbar? toolbar;
+  final Widget? emptyState;
 
   @override
   State<CredentialBatchList> createState() => _CredentialBatchListState();
@@ -249,7 +278,6 @@ class _CredentialBatchListState extends State<CredentialBatchList> {
   bool savingOrder = false, orderChanged = false;
   String? rangeAnchor;
   final search = TextEditingController();
-  bool get searchable => const {'totp','ssh','server'}.contains(widget.scope);
   String itemId(Map row) => (row['item_id'] ?? row['id']).toString();
   String titleOf(Map row) => [row['display_name'],row['title'],row['rp_id'],row['issuer'],row['label']]
     .whereType<String>().where((v) => v.isNotEmpty).firstOrNull ?? '';
@@ -408,6 +436,172 @@ class _CredentialBatchListState extends State<CredentialBatchList> {
       ]));
   }
 
+  static const sortOptions = <String, String>{
+    'updated': 'credentials.list.updated',
+    'used': 'credentials.list.used',
+    'name': 'credentials.list.name',
+  };
+
+  void _changeQuery(String value) => setState(() {
+    query = value;
+    selected.clear();
+    rangeAnchor = null;
+  });
+
+  void _exitBatch() => setState(() {
+    batch = false;
+    selected.clear();
+    rangeAnchor = null;
+  });
+
+  Future<void> _showFilters(CredentialListToolbar toolbar) async {
+    var group = toolbar.selectedGroupId;
+    final initialSort = order;
+    var sort = initialSort;
+    final applied = await showDialog<bool>(context: context, builder: (ctx) =>
+      StatefulBuilder(builder: (ctx, update) => AlertDialog(
+        title: const LText('credentials.list.filters'),
+        scrollable: true,
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          DropdownButtonFormField<String?>(
+            value: dropdownValueIfPresent(group, widget.groups),
+            isExpanded: true,
+            decoration: InputDecoration(labelText: tr('common.group')),
+            items: [
+              const DropdownMenuItem(value: null, child: LText('common.all')),
+              for (final row in widget.groups) DropdownMenuItem(
+                value: row['id'] as String,
+                child: Text(credentialGroupLabel(row), overflow: TextOverflow.ellipsis),
+              ),
+            ],
+            onChanged: (value) => update(() => group = value),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<String>(
+            value: sort,
+            isExpanded: true,
+            decoration: InputDecoration(labelText: tr('credentials.list.sort')),
+            items: [for (final option in sortOptions.entries)
+              DropdownMenuItem(value: option.key, child: LText(option.value))],
+            onChanged: (value) { if (value != null) update(() => sort = value); },
+          ),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const LText('common.done')),
+        ],
+      ))) == true;
+    if (!applied || !mounted) return;
+    final current = widget.toolbar!;
+    final groupId = dropdownValueIfPresent(group, widget.groups);
+    if (groupId != current.selectedGroupId) current.onGroupChanged(groupId);
+    if (sort != initialSort && sort != order) await changeOrder(sort);
+  }
+
+  Widget _compactToolbar(CredentialListToolbar toolbar) {
+    final controller = toolbar.search ?? search;
+    final changeSearch = toolbar.onSearchChanged ?? _changeQuery;
+    final clearSearch = toolbar.onClearSearch;
+    final selectedGroup = widget.groups.where((row) => row['id'] == toolbar.selectedGroupId).firstOrNull;
+    final groupName = selectedGroup?['name']?.toString();
+    final filterLabel = tr('credentials.list.filters');
+    final addLabel = toolbar.addLabel;
+    const clearSearchLabel = 'credentials.list.clearSearch';
+
+    void clearQuery() {
+      if (controller.text.isEmpty) return;
+      controller.clear();
+      if (clearSearch != null) {
+        clearSearch();
+      } else {
+        changeSearch('');
+      }
+    }
+
+    final actions = <String, VoidCallback?>{
+      if (addLabel != null) addLabel: busy ? null : toolbar.onAdd,
+      clearSearchLabel: clearQuery,
+      ...toolbar.actions,
+      if (!batch) 'credentials.batch.enter': widget.items.isEmpty || busy ? null : enter,
+    };
+
+    return LayoutBuilder(builder: (context, constraints) {
+      // Keep search usable in narrow windows by moving secondary actions into the menu.
+      const minSearchWidth = 128.0;
+      final widthWithAdd = constraints.maxWidth - 3 * kMinInteractiveDimension;
+      final showAdd = addLabel != null && widthWithAdd >= minSearchWidth;
+      final availableSearchWidth = showAdd ? widthWithAdd : constraints.maxWidth - 2 * kMinInteractiveDimension;
+      final groupWidth = (availableSearchWidth - minSearchWidth).clamp(0.0, 104.0).toDouble();
+      final clearInMenu = availableSearchWidth < minSearchWidth;
+      final menuActions = actions.entries.where((action) {
+        if (action.key == addLabel) return !showAdd;
+        if (action.key == clearSearchLabel) return clearInMenu;
+        return true;
+      });
+      return Row(children: [
+        Expanded(child: LayoutBuilder(builder: (context, searchConstraints) =>
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: controller,
+            builder: (context, value, _) => TextField(
+              controller: controller,
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: tr(toolbar.searchHint),
+                prefixIcon: searchConstraints.maxWidth >= 176 ? const Icon(Icons.search) : null,
+                suffixIcon: value.text.isEmpty || clearInMenu ? null : IconButton(
+                  tooltip: tr(clearSearchLabel),
+                  icon: const Icon(Icons.clear),
+                  onPressed: clearQuery,
+                ),
+              ),
+              onChanged: changeSearch,
+              onSubmitted: toolbar.onSearchSubmitted,
+            ),
+          ),
+        )),
+        IconButton(
+          tooltip: groupName == null ? filterLabel : '$filterLabel · $groupName',
+          isSelected: groupName != null,
+          selectedIcon: const Icon(Icons.filter_alt),
+          icon: const Icon(Icons.filter_alt_outlined),
+          onPressed: busy || savingOrder ? null : () => _showFilters(toolbar),
+        ),
+        if (groupName != null && groupWidth >= 56) Tooltip(
+          message: tr('credentials.list.clearFilter', args: {'group': groupName}),
+          child: SizedBox(
+            width: groupWidth,
+            child: TextButton(
+              style: TextButton.styleFrom(
+                minimumSize: const Size(0, 48),
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+              ),
+              onPressed: busy ? null : () => toolbar.onGroupChanged(null),
+              child: Row(children: [
+                Expanded(child: Text(groupName, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                const Icon(Icons.close, size: 16),
+              ]),
+            ),
+          ),
+        ),
+        if (showAdd) IconButton.filled(
+          tooltip: tr(addLabel!),
+          onPressed: busy ? null : toolbar.onAdd,
+          icon: const Icon(Icons.add_rounded),
+        ),
+        PopupMenuButton<String>(
+          tooltip: tr('credentials.list.more'),
+          enabled: !busy,
+          onSelected: (action) => actions[action]?.call(),
+          itemBuilder: (_) => [for (final action in menuActions) PopupMenuItem(
+            value: action.key,
+            enabled: action.value != null && (action.key != clearSearchLabel || controller.text.isNotEmpty),
+            child: LText(action.key),
+          )],
+        ),
+      ]);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final scope = widget.scope;
@@ -416,22 +610,18 @@ class _CredentialBatchListState extends State<CredentialBatchList> {
     final groupIdKey = widget.groupIdKey;
     final available = items.map(itemId).where(revisions.containsKey).toSet();
     final allSelected = available.isNotEmpty && selected.containsAll(available);
+    final compact = widget.toolbar;
+    final filtering = compact?.selectedGroupId != null ||
+        compact?.search?.text.trim().isNotEmpty == true || query.trim().isNotEmpty;
     final toolbar = <Widget>[
-      if (searchable) TextField(controller: search, decoration: InputDecoration(
-        hintText: tr('credentials.list.search'), prefixIcon: const Icon(Icons.search),
-        suffixIcon: query.isEmpty ? null : IconButton(tooltip: tr('credentials.list.clearSearch'), icon: const Icon(Icons.clear),
-          onPressed: () { search.clear(); setState(() { query = ''; selected.clear(); rangeAnchor = null; }); })),
-        onChanged: (value) => setState(() { query = value; selected.clear(); rangeAnchor = null; })),
-      Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
-        DropdownButton<String>(value: order, underline: const SizedBox.shrink(),
-          onChanged: busy || savingOrder ? null : (value) { if (value != null) changeOrder(value); }, items: const [
-            DropdownMenuItem(value:'updated', child:LText('credentials.list.updated')),
-            DropdownMenuItem(value:'used', child:LText('credentials.list.used')),
-            DropdownMenuItem(value:'name', child:LText('credentials.list.name')),
+      if (compact != null) _compactToolbar(compact),
+      if (compact == null || batch) Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        if (compact == null) DropdownButton<String>(value: order, underline: const SizedBox.shrink(),
+          onChanged: busy || savingOrder ? null : (value) { if (value != null) changeOrder(value); }, items: [
+            for (final option in sortOptions.entries) DropdownMenuItem(value: option.key, child: LText(option.value)),
           ]),
-        TextButton.icon(onPressed: busy ? null : () {
-          if (batch) { setState(() { batch = false; selected.clear(); }); } else { enter(); }
-        }, icon: Icon(batch ? Icons.close : Icons.checklist), label: LText(batch ? 'credentials.batch.exit' : 'credentials.batch.enter')),
+        TextButton.icon(onPressed: busy ? null : (batch ? _exitBatch : enter),
+          icon: Icon(batch ? Icons.close : Icons.checklist), label: LText(batch ? 'credentials.batch.exit' : 'credentials.batch.enter')),
         if (batch) ...[
           TextButton(onPressed: busy || available.isEmpty ? null : () => setState(() {
             if (allSelected) { selected.clear(); } else { selected.addAll(available); }
@@ -485,7 +675,7 @@ class _CredentialBatchListState extends State<CredentialBatchList> {
     return Focus(onKeyEvent: (_,event) {
       if (!batch || busy || event is! KeyDownEvent) return KeyEventResult.ignored;
       if (event.logicalKey == LogicalKeyboardKey.escape) {
-        setState(() { batch = false; selected.clear(); rangeAnchor = null; }); return KeyEventResult.handled;
+        _exitBatch(); return KeyEventResult.handled;
       }
       if (FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<EditableText>() != null) return KeyEventResult.ignored;
       if (event.logicalKey == LogicalKeyboardKey.keyA && (HardwareKeyboard.instance.isMetaPressed || HardwareKeyboard.instance.isControlPressed)) {
@@ -497,7 +687,9 @@ class _CredentialBatchListState extends State<CredentialBatchList> {
         decoration: BoxDecoration(color: AppColors.surface,
           border: Border(bottom: BorderSide(color: AppColors.border))),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: toolbar)),
-      Expanded(child: ListView(children: tiles)),
+      Expanded(child: tiles.isEmpty && widget.emptyState != null
+        ? (filtering ? const Center(child: LText('common.noRecords')) : widget.emptyState!)
+        : ListView(children: tiles)),
     ]));
   }
 }

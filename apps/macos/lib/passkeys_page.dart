@@ -132,63 +132,52 @@ class _PasskeysPanelState extends State<PasskeysPanel> {
                 .any((value) => value.toString().toLowerCase().contains(query)))
         .toList();
     final selected = _selected;
+    final mobile = defaultTargetPlatform == TargetPlatform.android;
+    void selectGroup(String? value) => setState(() {
+      _filterGroupId = value;
+      _selected = null;
+    });
+    Future<void> manageGroups() async {
+      await showManageGroupsDialog(context, 'passkey');
+      if (mounted) await _refresh();
+    }
+    void showHelp() {
+      showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+        title: LText(mobile ? 'android.passkey.title' : 'credentials.passkey.title'),
+        content: LText(mobile ? 'android.passkey.listHelp' : 'passkey.build.text.item2'),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.close'))],
+      ));
+    }
+    final emptyState = AppEmptyState(
+      icon: Icons.fingerprint_rounded,
+      title: tr('passkey.build.title'),
+      message: tr('passkey.build.message'),
+    );
     return CredentialPanel(
       detailsOnly: widget.initialSelection != null,
       detailNotice: _error.isEmpty ? null : AppNotice(_error),
       header: [
-        AppSectionHeader(
-            compact: defaultTargetPlatform == TargetPlatform.android,
-            title: tr('credentials.passkey.title'),
-            subtitle: tr('passkey.list.count', args: {'count': visible.length}),
-            action: Row(mainAxisSize: MainAxisSize.min, children: [
-              if (defaultTargetPlatform == TargetPlatform.android) IconButton(
-                tooltip: tr('android.passkey.title'),
-                icon: const Icon(Icons.info_outline),
-                onPressed: () => showDialog<void>(context: context, builder: (ctx) => AlertDialog(
-                  title: const LText('android.passkey.title'),
-                  content: const LText('android.passkey.listHelp'),
-                  actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.close'))],
-                ))),
-              IconButton(
-                onPressed: _busy ? null : _refresh,
-                tooltip: tr('passkey.build.text'),
-                icon: const Icon(Icons.refresh_rounded)),
-            ])),
-        if (defaultTargetPlatform != TargetPlatform.android) ...[
-          AppNotice(tr('passkey.build.text.item2')),
-          const SizedBox(height: 12),
-        ],
-        TextField(
-            controller: _search,
-            onChanged: (value) => setState(() => _query = value),
-            decoration: InputDecoration(
-                isDense: defaultTargetPlatform == TargetPlatform.android,
-                hintText: tr('passkey.build.text.item3'),
-                prefixIcon: const Icon(Icons.search_rounded),
-                suffixIcon: _query.isEmpty ? null : IconButton(tooltip: tr('credentials.list.clearSearch'),
-                  icon: const Icon(Icons.clear), onPressed: () { _search.clear(); setState(() => _query = ''); }))),
         if (_error.isNotEmpty) AppNotice(_error),
-        buildGroupFilterBar(
-          groups: _groups,
-          selectedGroupId: _filterGroupId,
-          onChanged: (value) => setState(() {
-            _filterGroupId = value;
-            _selected = null;
-          }),
-          onManage: () => showManageGroupsDialog(context, 'passkey').then((_) => _refresh()),
-        ),
       ],
       body: CredentialWorkspace(
           detailsOnly: widget.initialSelection != null,
-          list: visible.isEmpty
-              ? AppEmptyState(
-                  icon: Icons.fingerprint_rounded,
-                  title: tr('passkey.build.title'),
-                  message: tr('passkey.build.message'))
-              : buildGroupedList(
+          list: buildGroupedList(
                       scope: 'passkey',
                       groups: _groups,
                       items: visible,
+                      emptyState: emptyState,
+                      toolbar: CredentialListToolbar(
+                        selectedGroupId: _filterGroupId,
+                        onGroupChanged: selectGroup,
+                        search: _search,
+                        searchHint: 'passkey.build.text.item3',
+                        onSearchChanged: (value) => setState(() => _query = value),
+                        actions: {
+                          (mobile ? 'android.passkey.title' : 'credentials.list.help'): showHelp,
+                          'passkey.build.text': _busy ? null : _refresh,
+                          'groups.showManageGroupsDialog.text': manageGroups,
+                        },
+                      ),
                       tileBuilder: (row) => selectableCredentialTile(
                             context: context,
                             selected: selected?['credential_id'] ==
