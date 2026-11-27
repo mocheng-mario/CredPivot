@@ -31,6 +31,7 @@ impl AgentRuntime {
         ensure_runtime_dir()?;
         #[cfg(not(target_os="android"))]
         {
+            crate::git_checkout::clear_clone_markers();
             // 单写者锁已经持有；这里只移除上次进程异常退出留下的短期 Git socket。
             use std::os::unix::fs::FileTypeExt;
             if let Ok(entries)=std::fs::read_dir(crate::paths::runtime_dir().join("git-sockets")) {

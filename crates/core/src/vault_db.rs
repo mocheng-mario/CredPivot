@@ -1,6 +1,6 @@
 use crate::bitwarden_import::{import_bitwarden_json_in_partition, ImportReport};
 use crate::error::Result;
-use crate::local_db::open_database;
+use crate::local_db::open_database_with_id;
 use crate::repo::{
     count_login_credentials, get_login_secret, insert_login_credential, list_login_by_origin,
     LoginCredentialRecord, LoginCredentialSummary,
@@ -27,10 +27,12 @@ use crate::restore_point::{
 };
 use std::path::Path;
 use rusqlite::Connection;
+use uuid::Uuid;
 
 /// 已解锁工作库连接（M2）。
 pub struct VaultDatabase {
     conn: Connection,
+    vault_id: Uuid,
 }
 
 impl std::fmt::Debug for VaultDatabase {
@@ -41,9 +43,12 @@ impl std::fmt::Debug for VaultDatabase {
 
 impl VaultDatabase {
     pub fn open(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Self> {
-        Ok(Self {
-            conn: open_database(vault_dir, vmk)?,
-        })
+        let (conn, vault_id) = open_database_with_id(vault_dir, vmk)?;
+        Ok(Self { conn, vault_id })
+    }
+
+    pub fn vault_id(&self) -> Uuid {
+        self.vault_id
     }
 
     pub fn insert_login(&self, origin: &str, username: &str, password: &str) -> Result<LoginCredentialRecord> {

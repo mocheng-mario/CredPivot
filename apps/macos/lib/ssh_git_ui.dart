@@ -229,6 +229,28 @@ Future<void> showGitSshSettings(BuildContext context) async {
           } catch (e) { error = e is PlatformException ? e.message ?? 'ssh.git.configureFailed' : e is AgentException ? e.message : 'ssh.git.configureFailed'; }
           finally { if (ctx.mounted) update(() => busy = false); }
         }, child: LText(status['enabled'] == true ? 'ssh.git.disable' : 'ssh.git.enable')),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const LText('ssh.git.identity.automatic'),
+          subtitle: const LText('ssh.git.identity.automaticHelp'),
+          value: status['automatic_identity'] == true,
+          onChanged: busy || (status['enabled'] != true && status['automatic_identity'] != true)
+              ? null
+              : (enabled) async {
+                  update(() { busy = true; error = ''; });
+                  try {
+                    if (!await requireTouchId(ctx, reason: 'ssh.git.identity.automatic') || !ctx.mounted) return;
+                    status = Map<String, dynamic>.from(await channel.invokeMethod<Map>(
+                      'gitSshConfigureAutomaticIdentity', enabled,
+                    ) ?? {});
+                  } catch (e) {
+                    error = e is PlatformException ? e.message ?? 'ssh.git.identity.automaticFailed'
+                        : 'ssh.git.identity.automaticFailed';
+                  } finally {
+                    if (ctx.mounted) update(() => busy = false);
+                  }
+                },
+        ),
         ])),
         const SizedBox(height: 16),
         AppPanel(title: 'ssh.git.bindings', subtitle: 'ssh.git.bindingsHelp', icon: Icons.key_outlined,
@@ -273,7 +295,10 @@ Future<void> showGitSshSettings(BuildContext context) async {
                     return;
                   }
                   if (!ctx.mounted || !await requireTouchId(ctx, reason: tr(action == 'ssh_git_rechoose' ? 'ssh.git.rechoose' : 'ssh.git.forget'), confirmed: true)) return;
-                  await AgentBridge.manage({'action': action, 'scope': binding['scope']});
+                  final result = await AgentBridge.manage({'action': action, 'scope': binding['scope']});
+                  if (action == 'ssh_git_forget' && result['config_retained'] == true) {
+                    error = 'ssh.git.forgetConfigRetained';
+                  }
                 }
                 bindings = (await AgentBridge.manage({'action': 'ssh_git_bindings'}))['items'] as List? ?? [];
               } catch (e) { error = e is AgentException ? e.message.replaceFirst('protocol error: ', '') : 'common.operationFailed'; }

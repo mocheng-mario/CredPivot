@@ -6,6 +6,49 @@ pub fn runtime_dir() -> PathBuf {
     credpivot_core::app_data_dir()
 }
 
+#[cfg(target_os = "macos")]
+fn installed_git_helper_runtime_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let installed_root = |path: &Path| -> Option<PathBuf> {
+        let helpers = path.parent()?.parent()?;
+        let runtime = helpers.parent()?;
+        (helpers.file_name()? == "git-ssh"
+            && matches!(runtime.file_name()?.to_str()?, ".credpivot" | ".credpivot-debug"))
+            .then(|| runtime.to_owned())
+    };
+    installed_root(&exe).or_else(|| {
+        // current_exe may resolve a symlink used for the installation directory.
+        let invoked = PathBuf::from(std::env::args_os().next()?);
+        let runtime = installed_root(&invoked)?;
+        (invoked.is_absolute() && invoked.canonicalize().ok()? == exe.canonicalize().ok()?)
+            .then_some(runtime)
+    })
+}
+
+pub(crate) fn git_helper_runtime_dir() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::{CStr, OsStr}, io, mem::MaybeUninit, os::unix::ffi::OsStrExt, ptr};
+
+        if let Some(runtime) = installed_git_helper_runtime_dir() { return Ok(runtime); }
+        let mut entry = MaybeUninit::<libc::passwd>::uninit();
+        let mut found = ptr::null_mut();
+        let mut buffer = vec![0u8; 16 * 1024];
+        // A directly invoked helper still needs the App's home, even with a different HOME.
+        let error = unsafe { libc::getpwuid_r(libc::geteuid(), entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(), buffer.len(), &mut found) };
+        if error != 0 { return Err(io::Error::from_raw_os_error(error)); }
+        if found.is_null() { return Err(io::Error::from(io::ErrorKind::NotFound)); }
+        let entry = unsafe { entry.assume_init() };
+        if entry.pw_dir.is_null() { return Err(io::Error::from(io::ErrorKind::NotFound)); }
+        let path = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(entry.pw_dir) }.to_bytes()));
+        if !path.is_absolute() { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
+        Ok(path.join(if crate::MACOS_DEBUG_BUILD { ".credpivot-debug" } else { ".credpivot" }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(runtime_dir())
+}
+
 pub fn agent_socket_path() -> PathBuf {
     runtime_dir().join("agent.sock")
 }
@@ -90,13 +133,15 @@ pub fn persist_active_vault_dir(dir: &Path) -> std::io::Result<()> {
     credpivot_core::write_app_settings(&settings)
 }
 
-pub fn vault_data_dir() -> PathBuf {
-    if !crate::MACOS_DEBUG_BUILD {
-        if let Some(dir) = std::env::var_os("CREDPIVOT_VAULT_DIR") {
-            return PathBuf::from(dir);
-        }
+pub(crate) fn vault_dir_override() -> Option<PathBuf> {
+    if crate::MACOS_DEBUG_BUILD {
+        return None;
     }
-    read_persisted_vault_dir().unwrap_or_else(|| runtime_dir().join("vault"))
+    std::env::var_os("CREDPIVOT_VAULT_DIR").map(PathBuf::from)
+}
+
+pub fn vault_data_dir() -> PathBuf {
+    vault_dir_override().or_else(read_persisted_vault_dir).unwrap_or_else(|| runtime_dir().join("vault"))
 }
 
 /// 每次 Vault 锁定递增；App 轮询以同步空闲锁等 UI。

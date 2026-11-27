@@ -47,11 +47,20 @@ pub(crate) struct GitContext {
     pub authorization_scope: String,
     #[serde(skip)]
     #[cfg(not(target_os = "android"))]
+    pub ssh_path: String,
+    #[serde(skip)]
+    #[cfg(not(target_os = "android"))]
+    pub ssh_alias: Option<String>,
+    #[serde(skip)]
+    #[cfg(not(target_os = "android"))]
     pub authorization_generation: u64,
     pub trusted_repository: bool,
     #[serde(skip)]
     #[cfg(not(target_os = "android"))]
     pub manually_signed: Arc<std::sync::atomic::AtomicBool>,
+    #[serde(skip)]
+    #[cfg(not(target_os = "android"))]
+    pub signed: Arc<std::sync::atomic::AtomicBool>,
     pub selection_source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_rule: Option<String>,
@@ -85,9 +94,11 @@ pub(crate) struct AuthorizationDecision { pub approved: bool, pub key_id: String
 pub struct SshAuthorization {
     pub pending: HashMap<String, PendingAuthorization>,
     grants: HashMap<(String, String), Instant>,
-    git_grants: HashMap<(String, String), Instant>,
+    git_grants: HashMap<(String, String, String), Instant>,
     pub(crate) generation: u64,
     approved_once: HashMap<(String,String),(Instant,String)>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) clone_receipts: HashMap<crate::git_checkout::GitProcessId, crate::git_checkout::CloneReceipt>,
 }
 impl SshAuthorization {
     pub fn clear(&mut self) {
@@ -96,6 +107,8 @@ impl SshAuthorization {
         self.grants.clear();
         self.git_grants.clear();
         self.approved_once.clear();
+        #[cfg(not(target_os = "android"))]
+        self.clone_receipts.clear();
     }
     pub fn expire(&mut self) {
         self.pending.retain(|_,r|r.created.elapsed() < AUTH_TIMEOUT && !r.reply.is_closed());
@@ -122,7 +135,7 @@ fn grant_session_authorization(v: &mut VaultSession, key_id: &str, scope: &str, 
     }
     if let Some(git)=git.filter(|g|!g.authorization_scope.is_empty()) {
         if settings.git_ssh_auth_seconds>0 {
-            v.ssh_authorization.git_grants.insert((key_id.into(),git.authorization_scope.clone()),Instant::now()+Duration::from_secs(settings.git_ssh_auth_seconds));
+            v.ssh_authorization.git_grants.insert((key_id.into(),git.authorization_scope.clone(),git.ssh_path.clone()),Instant::now()+Duration::from_secs(settings.git_ssh_auth_seconds));
         }
     }
 }
@@ -142,41 +155,45 @@ pub(crate) fn signing_policy(v: &VaultSession, id: &str) -> Result<(String, Stri
 
 #[cfg(not(target_os = "android"))]
 async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<VaultSession>>, msg: &[u8], caller: &str, scope: &str, selected: Option<&str>, git: Option<&GitContext>) -> Result<Vec<u8>> {
+    let refused = || Ok(failure_packet());
     let (id, key_id, expected_key, policy, generation, receiver) = {
         let mut v = vault.lock().await;
-        if session_denied(&mut v) { return Ok(failure_packet()); }
+        if session_denied(&mut v)
+            || git.is_some_and(|git| git.authorization_generation != v.ssh_authorization.generation)
+        {
+            return refused();
+        }
         // 先检查请求和密钥，畸形请求不能触发验证弹窗；此处尚未生成签名。
-        let Some((key_id,blob)) = requested_identity(&v,msg,selected)? else { return Ok(failure_packet()); };
+        let Some((key_id,blob)) = requested_identity(&v,msg,selected)? else { return refused(); };
         let (label, policy) = signing_policy(&v,&key_id)?;
         let git_reuse_seconds=if git.is_some() && policy=="session" {credpivot_core::effective_app_settings().git_ssh_auth_seconds} else {0};
         v.ssh_authorization.expire();
         if v.ssh_authorization.approved_once.remove(&(key_id.clone(),scope.into())).is_some_and(|(_,saved)|saved==policy) {
             let result=sign_request(&v,msg,&key_id)?;
-            if result.get(4)==Some(&SSH_AGENT_SIGN_RESPONSE) {
+            if result.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE) {
                 if let Some(git)=git { git.manually_signed.store(true,std::sync::atomic::Ordering::Relaxed); }
-            }
-            if policy=="session" && result.get(4)==Some(&SSH_AGENT_SIGN_RESPONSE) {
-                grant_session_authorization(&mut v,&key_id,scope,git);
+                if policy=="session" {
+                    grant_session_authorization(&mut v,&key_id,scope,git);
+                }
             }
             v.touch_activity(); return Ok(result);
         }
         if policy == "session" && git.is_some_and(|git| {
-            v.ssh_authorization.generation == git.authorization_generation
-                && crate::git_ssh::trusted_key(&v,&git.authorization_scope).is_some_and(|(id,fingerprint)| {
+            crate::git_ssh::trusted_key(&v,&git.authorization_scope,&git.ssh_path,git.ssh_alias.as_deref()).is_some_and(|(id,fingerprint)| {
                     id == key_id && fingerprint == crate::git_ssh::blob_fingerprint(&blob)
                 })
         }) {
             v.touch_activity(); return sign_request(&v,msg,&key_id);
         }
         if git_reuse_seconds>0 && git.is_some_and(|g|!g.authorization_scope.is_empty()
-            && v.ssh_authorization.git_grants.contains_key(&(key_id.clone(),g.authorization_scope.clone()))) {
+            && v.ssh_authorization.git_grants.contains_key(&(key_id.clone(),g.authorization_scope.clone(),g.ssh_path.clone()))) {
             v.touch_activity(); return sign_request(&v,msg,&key_id);
         }
         if policy == "session" && v.ssh_authorization.grants.contains_key(&(key_id.clone(),scope.into())) {
             v.touch_activity();
             return sign_request(&v,msg,&key_id);
         }
-        if v.ssh_authorization.pending.len() >= 8 { return Ok(failure_packet()); }
+        if v.ssh_authorization.pending.len() >= 8 { return refused(); }
         let (reply, receiver) = oneshot::channel();
         let id = uuid::Uuid::new_v4().to_string();
         v.ssh_authorization.pending.insert(id.clone(),PendingAuthorization {
@@ -196,32 +213,36 @@ async fn authorized_sign(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<
     let mut v = vault.lock().await;
     v.ssh_authorization.pending.remove(&id);
     if !approved {
-        if let Some(git)=git { v.ssh_authorization.git_grants.remove(&(key_id.clone(),git.authorization_scope.clone())); }
+        if let Some(git)=git { v.ssh_authorization.git_grants.remove(&(key_id.clone(),git.authorization_scope.clone(),git.ssh_path.clone())); }
     }
     if !approved || session_denied(&mut v) || v.ssh_authorization.generation != generation
         || requested_identity(&v,msg,selected)?.as_ref() != Some(&(key_id.clone(),expected_key))
-        || signing_policy(&v,&key_id)?.1 != policy { return Ok(failure_packet()); }
+        || signing_policy(&v,&key_id)?.1 != policy { return refused(); }
     let result = sign_request(&v,msg,&key_id)?;
-    if result.get(4)==Some(&SSH_AGENT_SIGN_RESPONSE) {
+    if result.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE) {
         if let Some(git)=git { git.manually_signed.store(true,std::sync::atomic::Ordering::Relaxed); }
-    }
-    if policy == "session" && result.get(4)==Some(&SSH_AGENT_SIGN_RESPONSE) {
-        grant_session_authorization(&mut v,&key_id,scope,git);
+        if policy == "session" {
+            grant_session_authorization(&mut v,&key_id,scope,git);
+        }
     }
     v.touch_activity();
     Ok(result)
 }
 
 #[cfg(not(target_os = "android"))]
-pub(crate) async fn authorized_identities(stream: &mut tokio::net::UnixStream, vault: &Arc<Mutex<VaultSession>>, caller: &str, selected: Option<&str>, git: Option<&GitContext>) -> Result<Vec<u8>> {
+pub(crate) async fn authorize_unlock<'a>(
+    stream: &mut tokio::net::UnixStream,
+    vault: &'a Mutex<VaultSession>,
+    caller: &str,
+    git: Option<&GitContext>,
+) -> Option<tokio::sync::MutexGuard<'a, VaultSession>> {
     let (id, receiver) = {
         let mut v = vault.lock().await;
         if !session_denied(&mut v) {
-            v.touch_activity();
-            return identities_answer(&v,selected);
+            return Some(v);
         }
         v.ssh_authorization.expire();
-        if !v.vault_exists() || v.ssh_authorization.pending.len() >= 8 { return Ok(failure_packet()); }
+        if !v.vault_exists() || v.ssh_authorization.pending.len() >= 8 { return None; }
         let id = uuid::Uuid::new_v4().to_string();
         let (reply, receiver) = oneshot::channel();
         v.ssh_authorization.pending.insert(id.clone(), PendingAuthorization {
@@ -235,15 +256,33 @@ pub(crate) async fn authorized_identities(stream: &mut tokio::net::UnixStream, v
     let allowed = tokio::select! {
         decision = tokio::time::timeout(AUTH_TIMEOUT, receiver) => match decision {
             Ok(Ok(decision)) => decision.approved,
-            // 解锁会重新装载密钥并清空待处理请求；只在保险库确实已解锁时返回公钥。
-            Ok(Err(_)) => true,
+            // 普通 SSH 沿用共享解锁；Git 请求必须收到 App 对本次请求的确认。
+            Ok(Err(_)) => git.is_none(),
             Err(_) => false,
         },
         _ = stream.read(&mut disconnected) => false,
     };
     let mut v = vault.lock().await;
     v.ssh_authorization.pending.remove(&id);
-    if !allowed || session_denied(&mut v) { return Ok(failure_packet()); }
+    if !allowed || session_denied(&mut v) { return None; }
+    Some(v)
+}
+
+#[cfg(not(target_os = "android"))]
+async fn authorized_identities(stream: &mut tokio::net::UnixStream, vault: &Mutex<VaultSession>, caller: &str, selected: Option<&str>, git: Option<&GitContext>) -> Result<Vec<u8>> {
+    let mut v = if let Some(git) = git {
+        let mut v = vault.lock().await;
+        // 专用 socket 属于已完成选钥的请求。锁库或换绑后必须重新从 Git 控制请求开始。
+        if session_denied(&mut v) || git.authorization_generation != v.ssh_authorization.generation {
+            return Ok(failure_packet());
+        }
+        v
+    } else {
+        let Some(v) = authorize_unlock(stream, vault, caller, None).await else {
+            return Ok(failure_packet());
+        };
+        v
+    };
     v.touch_activity();
     identities_answer(&v,selected)
 }
@@ -267,6 +306,9 @@ async fn handle_ssh_connection(stream: &mut tokio::net::UnixStream, vault: Arc<M
     let Some(first)=read_message(stream).await? else { return Ok(()); };
     if first.starts_with(crate::git_ssh::SELECT_PREFIX) {
         return crate::git_ssh::serve_selection(stream,vault,pid,&first[crate::git_ssh::SELECT_PREFIX.len()..]).await;
+    }
+    if let Some(body) = first.strip_prefix(crate::git_checkout::CHECKOUT_PREFIX) {
+        return crate::git_checkout::serve(stream, vault, pid, body).await;
     }
     normal_connection(stream,vault,None,Some(first)).await
 }
@@ -306,6 +348,9 @@ async fn normal_connection_with_scope(stream: &mut tokio::net::UnixStream, vault
             SSH_AGENTC_SIGN_REQUEST=>authorized_sign(stream,&vault,&msg,&caller,&connection,selected.as_deref(),git.as_ref()).await?,
             _=>failure_packet(),
         };
+        if let Some(git) = git.as_ref().filter(|_| response.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE)) {
+            git.signed.store(true, std::sync::atomic::Ordering::Release);
+        }
         stream.write_all(&response).await?;
     }
     Ok(())

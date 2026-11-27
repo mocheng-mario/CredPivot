@@ -63,13 +63,17 @@ fn open_connection(path: &Path, key: &[u8; 32], create: bool) -> Result<Connecti
 
 /// 解锁后持有连接，供 M2 事务读写。
 pub fn open_database(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Connection> {
+    open_database_with_id(vault_dir, vmk).map(|(conn, _)| conn)
+}
+
+pub(crate) fn open_database_with_id(vault_dir: &Path, vmk: &[u8; 32]) -> Result<(Connection, Uuid)> {
     let path = db_path(vault_dir);
     if !path.exists() {
         return Err(CoreError::format("missing vault.db"));
     }
     let vault_id = read_vault_uuid_from_dir(vault_dir)?;
     let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
-    open_connection(&path, &key, false)
+    Ok((open_connection(&path, &key, false)?, vault_id))
 }
 
 pub fn init_database(vault_dir: &Path, vmk: &[u8; 32], vault_id: &Uuid) -> Result<()> {

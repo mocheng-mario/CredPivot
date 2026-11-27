@@ -1007,10 +1007,14 @@ async fn handle_request_inner(
             if scope != "vault" && scope != "app" {
                 return AgentResponse::err("bad_args", "重置范围无效");
             }
-            let mut v = st.vault.lock().await;
+            let session = st.vault.clone();
+            let mut v = session.lock().await;
             let vault_dir = v.vault_dir.clone();
+            #[cfg(not(target_os = "android"))]
+            if scope == "vault" && crate::git_ssh::preserve_unowned_before_reset(&v).is_err() {
+                return AgentResponse::err("reset_failed", "无法保留旧 Git SSH 记录，请解锁保险库并检查切库索引后重试。");
+            }
             v.discard_secrets();
-            drop(v);
             st.pending_fills.clear();
             st.pending_ssh_sessions.clear();
             revoke_extension_gate(st);
@@ -1019,7 +1023,6 @@ async fn handle_request_inner(
             } else {
                 crate::local_reset::reset_app(&vault_dir)
             };
-            let mut v = st.vault.lock().await;
             match result {
                 Ok(()) => {
                     if let Ok(settings) = credpivot_core::read_app_settings() {
@@ -1638,11 +1641,8 @@ async fn handle_request_inner(
             let mut v = st.vault.lock().await;
             if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
             v.touch_activity();
-            match crate::git_identity::forget_binding(&v, &scope) {
-                Ok(payload) => {
-                    v.ssh_authorization.clear();
-                    AgentResponse::ok(payload)
-                }
+            match crate::git_identity::forget_binding(&mut v, &scope) {
+                Ok(payload) => AgentResponse::ok(payload),
                 Err(e) => AgentResponse::err("vault", e.to_string()),
             }
         }

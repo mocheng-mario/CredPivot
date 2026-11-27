@@ -14,7 +14,11 @@ pub fn reset_vault(active: &Path) -> io::Result<()> {
     settings.sync_host_names.clear();
     settings.vault_directory = None;
     credpivot_core::write_app_settings(&settings)?;
+    #[cfg(not(target_os = "android"))]
+    let owner = remembered_owner(&current);
     remove_vault_files(&current)?;
+    #[cfg(not(target_os = "android"))]
+    crate::git_ssh::clear_remembered_routes(owner.as_deref());
     Ok(())
 }
 
@@ -28,6 +32,13 @@ pub fn reset_app(active: &Path) -> io::Result<()> {
         remove_vault_files(&current)?;
     }
     remove_runtime(&runtime)
+}
+
+#[cfg(not(target_os = "android"))]
+fn remembered_owner(dir: &Path) -> Option<String> {
+    let config = credpivot_core::read_vault_json(dir).ok()?;
+    let id = uuid::Uuid::parse_str(&config.vault_id).ok()?;
+    Some(crate::git_ssh::vault_route_owner(id))
 }
 
 fn current_vault(active: &Path) -> io::Result<PathBuf> {

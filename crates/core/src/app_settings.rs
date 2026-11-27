@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub(crate) static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -209,7 +209,10 @@ pub fn app_settings_path() -> PathBuf {
 }
 
 pub fn read_app_settings() -> io::Result<AppSettings> {
-    let path = app_settings_path();
+    read_app_settings_at(&app_settings_path())
+}
+
+pub fn read_app_settings_at(path: &Path) -> io::Result<AppSettings> {
     match fs::read(path) {
         Ok(bytes) => {
             let mut settings: AppSettings = serde_json::from_slice(&bytes).map_err(|_| {
@@ -218,7 +221,7 @@ pub fn read_app_settings() -> io::Result<AppSettings> {
             settings.validate()?;
             // 旧版没有修改时间；使用已有文件时间，不能在重装或每次启动时生成“最新”默认值。
             if serde_json::from_slice::<serde_json::Value>(&bytes).ok().is_some_and(|v| v.get("updated_at_ms").is_none()) {
-                settings.updated_at_ms = fs::metadata(app_settings_path())?.modified()?
+                settings.updated_at_ms = fs::metadata(path)?.modified()?
                     .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
                 settings.device_name = crate::settings_sync::device_name();
             }

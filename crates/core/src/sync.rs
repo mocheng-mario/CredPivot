@@ -354,8 +354,13 @@ impl Plan {
     }
 }
 
-pub fn copy_local_git_bindings(from: &Connection, to: &Connection) -> Result<()> {
-    let entries = rows(from, "SELECT key,value FROM sync_state WHERE key LIKE 'git-ssh:local:%'", [])?;
+pub fn copy_local_git_routes(from: &Connection, to: &Connection) -> Result<()> {
+    let entries = rows(
+        from,
+        "SELECT key,value FROM sync_state WHERE key GLOB 'git-ssh:local:*'
+         OR key GLOB 'git-ssh:remote:*' OR key GLOB 'git-ssh-trust:*' OR key GLOB 'git-ssh-unowned:*' ORDER BY key",
+        [],
+    )?;
     let tx = to.unchecked_transaction()?;
     for entry in entries {
         let key = entry["key"].as_str().ok_or_else(invalid)?;

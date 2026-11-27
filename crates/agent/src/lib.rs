@@ -14,6 +14,8 @@ mod runtime;
 mod session_guard;
 #[cfg(not(target_os = "android"))]
 mod git_identity;
+#[cfg(not(target_os = "android"))]
+mod git_checkout;
 mod single_writer;
 mod ssh_agent;
 #[cfg(not(target_os = "android"))]

@@ -1895,6 +1895,7 @@ final class CredPivotPlatform: NSObject {
     let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 520, height: 28), pullsDown: false)
     let remember = NSButton(checkboxWithTitle: NativePresentation.tr("ssh.git.remember"), target: nil, action: nil)
     remember.state = .on
+    remember.isEnabled = request["selection_source"] as? String != "reselect"
     if policy == "git_select" {
       for candidate in candidates {
         var title = "\(candidate["label"] as? String ?? "SSH") · \(candidate["partition"] as? String ?? "") · \(candidate["fingerprint"] as? String ?? "")"
@@ -2441,17 +2442,25 @@ final class CredPivotPlatform: NSObject {
       guard let id = call.arguments as? String else { result(FlutterError(code: "bad_args", message: "SSH identity required", details: nil)); return }
       do { result(try CredPivotGitSsh.publicReference(id).path) }
       catch { result(FlutterError(code: "ssh", message: NativePresentation.tr("ssh.git.failed"), details: nil)) }
-    case "gitSshConfigure":
+    case "gitSshConfigure", "gitSshConfigureAutomaticIdentity":
       guard LocalVaultUnlock.request(["type": "sync_control_authorize"]) != nil else {
         result(FlutterError(code: "auth_required", message: NativePresentation.tr("common.unlockFirst"), details: nil)); return
       }
       let enabled = call.arguments as? Bool == true
+      let configureAutomaticIdentity = call.method == "gitSshConfigureAutomaticIdentity"
       DispatchQueue.global(qos: .userInitiated).async {
         do {
-          let value = try CredPivotGitSsh.configure(enabled: enabled)
+          let value: [String: Any]
+          if configureAutomaticIdentity {
+            value = try CredPivotGitSsh.configureAutomaticIdentity(enabled: enabled)
+          } else {
+            value = try CredPivotGitSsh.configure(enabled: enabled)
+          }
           DispatchQueue.main.async { result(value) }
         } catch {
-          DispatchQueue.main.async { result(FlutterError(code: "git_ssh", message: NativePresentation.tr("ssh.git.configureFailed"), details: nil)) }
+          let key = configureAutomaticIdentity ? "ssh.git.identity.automaticFailed" : "ssh.git.configureFailed"
+          let message = (error as NSError).domain == "SSHConfig" ? error.localizedDescription : NativePresentation.tr(key)
+          DispatchQueue.main.async { result(FlutterError(code: "git_ssh", message: message, details: nil)) }
         }
       }
     case "appendSshIdentityAgent":
@@ -3605,11 +3614,12 @@ enum ChromeHostInstaller {
   }
 }
 
-// Git 只接入 core.sshCommand；独立恢复 CLI 仍然单独分发。
+// Git 接入由已安装的 SSH 适配器和可选的命名 hook 提供。
 enum CredPivotGitSsh {
   private static let lock = NSRecursiveLock()
   private static var directory: URL { AppDelegate.dataDirectory }
   private static var record: URL { directory.appendingPathComponent("git-ssh-installation.json") }
+  private static var automaticHookConfig: URL { directory.appendingPathComponent("git-commit-identity-hook.config") }
   static func publicReference(_ id: String) throws -> URL {
     guard UUID(uuidString: id) != nil, LocalVaultUnlock.request(["type": "status"])?["unlocked"] as? Bool == true,
       let keys = LocalVaultUnlock.request(["type": "ssh_key_list"])?["items"] as? [[String: Any]],
@@ -3639,6 +3649,48 @@ enum CredPivotGitSsh {
     guard let data = try? Data(contentsOf: record) else { return nil }
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
   }
+  private static func automaticIdentityRegistered() throws -> Bool {
+    let (code, _) = try run(["--fixed-value", "--get-all", "include.path", automaticHookConfig.path])
+    guard code == 0 || code == 1 else { throw NSError(domain: "GitSSH", code: 9) }
+    return code == 0
+  }
+  private static func writeAutomaticHook(helper: String) throws {
+    guard !helper.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+      throw NSError(domain: "GitSSH", code: 9)
+    }
+    let shell = "'" + helper.replacingOccurrences(of: "'", with: "'\\''") + "' --post-checkout"
+    let quoted = shell.replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\"", with: "\\\"")
+    // Git 2.54+ 会聚合命名 hook 与传统 hook，仓库原有 hooksPath 不用重写。
+    let content = "[hook \"credpivot-commit-identity\"]\n\tevent = post-checkout\n\tcommand = \"\(quoted)\"\n"
+    try content.write(to: automaticHookConfig, atomically: true, encoding: .utf8)
+  }
+  private static func unregisterAutomaticIdentity() throws {
+    if try automaticIdentityRegistered() {
+      let (code, _) = try run(["--fixed-value", "--unset-all", "include.path", automaticHookConfig.path])
+      guard code == 0 || code == 5 else { throw NSError(domain: "GitSSH", code: 9) }
+    }
+  }
+  static func configureAutomaticIdentity(enabled: Bool) throws -> [String: Any] {
+    guard !AppDelegate.isDebugBuild else { throw NSError(domain: "GitSSH", code: 8) }
+    lock.lock(); defer { lock.unlock() }
+    if enabled {
+      guard let stored = saved(), let helper = stored["helper"] as? String,
+            let effective = try current(), effective == (stored["current"] as? String),
+            FileManager.default.isExecutableFile(atPath: helper) else {
+        throw NSError(domain: "GitSSH", code: 9)
+      }
+      try writeAutomaticHook(helper: helper)
+      if !(try automaticIdentityRegistered()) {
+        guard try run(["--add", "include.path", automaticHookConfig.path]).0 == 0 else {
+          throw NSError(domain: "GitSSH", code: 9)
+        }
+      }
+    } else {
+      try unregisterAutomaticIdentity()
+    }
+    return status()
+  }
   /// 放在 ~/.credpivot 外面。重置删掉运行目录后，仍能把 Git 还原成原来的命令。
   private static var resetCaptureURL: URL {
     FileManager.default.homeDirectoryForCurrentUser
@@ -3649,11 +3701,16 @@ enum CredPivotGitSsh {
     if FileManager.default.fileExists(atPath: resetCaptureURL.path) { return }
     lock.lock(); defer { lock.unlock() }
     let value = try current(), stored = saved()
-    guard value != nil, value == (stored?["current"] as? String), let current = value else { return }
+    let hookRegistered = try automaticIdentityRegistered()
+    var object: [String: Any] = [:]
+    if let current = value, current == (stored?["current"] as? String) {
+      object["current"] = current
+      if let previous = stored?["previous"] as? String { object["previous"] = previous }
+    }
+    if hookRegistered { object["automatic_identity"] = true }
+    guard !object.isEmpty else { return }
     let folder = resetCaptureURL.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    var object: [String: Any] = ["current": current]
-    if let previous = stored?["previous"] as? String { object["previous"] = previous }
     try JSONSerialization.data(withJSONObject: object).write(to: resetCaptureURL, options: .atomic)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: resetCaptureURL.path)
   }
@@ -3664,15 +3721,14 @@ enum CredPivotGitSsh {
   static func applyResetCapture() throws {
     let url = resetCaptureURL
     guard let data = try? Data(contentsOf: url),
-          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let expected = object["current"] as? String else { return }
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
     lock.lock(); defer { lock.unlock() }
-    let actual = try current()
-    if actual == expected {
+    if let expected = object["current"] as? String, try current() == expected {
       let previous = object["previous"] as? String
       let result = try run(previous.map { ["--replace-all", "core.sshCommand", $0] } ?? ["--unset-all", "core.sshCommand"])
       guard result.0 == 0 || (previous == nil && result.0 == 5) else { throw NSError(domain: "GitSSH", code: 4) }
     }
+    if object["automatic_identity"] as? Bool == true { try unregisterAutomaticIdentity() }
     try? FileManager.default.removeItem(at: url)
   }
   static func status() -> [String: Any] {
@@ -3684,6 +3740,7 @@ enum CredPivotGitSsh {
       let value = try current(), stored = saved()
       let enabled = value != nil && value == (stored?["current"] as? String)
       return ["enabled": enabled, "current": value ?? "", "backup": stored == nil ? "" : record.path,
+              "automatic_identity": try automaticIdentityRegistered(),
               "helper_available": Bundle.main.path(forResource: "credpivot-git-ssh", ofType: nil) != nil]
     } catch { return ["enabled": false, "error": NativePresentation.tr("ssh.git.configureFailed")] }
   }
@@ -3696,10 +3753,12 @@ enum CredPivotGitSsh {
       let previous = stored["previous"] as? String
       let result = try run(previous.map { ["--replace-all", "core.sshCommand", $0] } ?? ["--unset-all", "core.sshCommand"])
       guard result.0 == 0 || (previous == nil && result.0 == 5) else { throw NSError(domain: "GitSSH", code: 4) }
+      try unregisterAutomaticIdentity()
       try FileManager.default.removeItem(at: record)
       return status()
     }
     guard let bundled = Bundle.main.url(forResource: "credpivot-git-ssh", withExtension: nil) else { throw NSError(domain: "GitSSH", code: 5) }
+    try SshIdentityAgentHelper.updateExistingSnippet()
     let binary = try Data(contentsOf: bundled), digest = SHA256.hash(data: binary).map { String(format: "%02x", $0) }.joined()
     let destination = directory.appendingPathComponent("git-ssh/" + digest, isDirectory: true)
     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -3719,24 +3778,105 @@ enum CredPivotGitSsh {
       if let oldData = oldData { try? oldData.write(to: record, options: .atomic) } else { try? FileManager.default.removeItem(at: record) }
       throw error
     }
-    try Bundle.main.bundleURL.path.write(to: directory.appendingPathComponent("git-ssh-app.path"), atomically: true, encoding: .utf8)
+    if try automaticIdentityRegistered() { try writeAutomaticHook(helper: helper.path) }
     return status()
   }
   static func refreshIfManaged() {
     lock.lock(); defer { lock.unlock() }
-    if status()["enabled"] as? Bool == true { _ = try? configure(enabled: true) }
+    guard status()["enabled"] as? Bool == true else { return }
+    do {
+      _ = try configure(enabled: true)
+    } catch {
+      NSLog("CredPivot: Git SSH helper refresh failed (%@)", error.localizedDescription)
+    }
   }
 }
 
 enum SshIdentityAgentHelper {
+  private static let lock = NSLock()
   private static let markerStart = "# >>> CredPivot M0 IdentityAgent"
   private static let markerEnd = "# <<< CredPivot M0"
+  private static let systemSshTest = #""/usr/bin/printenv CREDPIVOT_GIT_SYSTEM_SSH >/dev/null""#
+  private static var configFile: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config") }
+  private static var socketPath: String { AppDelegate.dataDirectory.appendingPathComponent("ssh.sock").path }
+
+  static func updateExistingSnippet() throws {
+    _ = try writeSnippet(createIfMissing: false)
+  }
+
+  private static func writeSnippet(createIfMissing: Bool) throws -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    let config = configFile.resolvingSymlinksInPath()
+    let text: String
+    do {
+      text = try String(contentsOf: config, encoding: .utf8)
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+      guard createIfMissing else { return false }
+      text = ""
+    }
+    let socket = socketPath.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let block = #"""
+\#(markerStart)
+Match !exec \#(systemSshTest)
+  IdentityAgent "\#(socket)"
+Match all
+\#(markerEnd)
+"""#
+    let next: String
+    if let start = text.range(of: markerStart) {
+      guard let end = text.range(of: markerEnd, range: start.upperBound..<text.endIndex) else {
+        throw NSError(domain: "SSHConfig", code: 1, userInfo: [NSLocalizedDescriptionKey: NativePresentation.tr("native.status.text")])
+      }
+      let range = start.lowerBound..<end.upperBound
+      let original = text[range]
+      var lines = original.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { String($0) }
+      let active = lines.indices.dropFirst().dropLast().filter { index in
+        let line = lines[index].trimmingCharacters(in: .whitespaces)
+        return !line.isEmpty && !line.hasPrefix("#")
+      }
+      let separator = #"(?:[ \t]*=[ \t]*|[ \t]+)"#
+      let endOfRule = #"[ \t]*(?:[ \t]+#.*)?$"#
+      func matches(_ index: Int, _ keyword: String, _ value: String) -> Bool {
+        let pattern = "^[ \\t]*(?i:\(keyword))\(separator)\(value)\(endOfRule)"
+        return lines[index].range(of: pattern, options: .regularExpression) != nil
+      }
+      let relativeSocket = AppDelegate.dataDirectory.lastPathComponent + "/ssh.sock"
+      let socketValues = [socketPath, "\"\(socket)\"", "~/\(relativeSocket)", "\"~/\(relativeSocket)\"",
+                          "%d/\(relativeSocket)", "\"%d/\(relativeSocket)\""]
+      let agentValue = "(?:" + socketValues.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|") + ")"
+      let hasGlobalHost = active.first.map { matches($0, "Host", #"(?:\*|"\*")"#) } ?? false
+      let directives = hasGlobalHost ? Array(active.dropFirst()) : active
+      let matchValue = #"(?i:!exec)[ \t]+"# + NSRegularExpression.escapedPattern(for: systemSshTest)
+      if directives.count == 3, matches(directives[0], "Match", matchValue),
+         matches(directives[1], "IdentityAgent", agentValue), matches(directives[2], "Match", "(?i:all)") {
+        return false
+      }
+      // 只包住 CredPivot 的 Agent 指令，保留原来的 Host 行、注释和块外配置。
+      guard hasGlobalHost, directives.count == 1, matches(directives[0], "IdentityAgent", agentValue) else {
+        throw NSError(domain: "SSHConfig", code: 2, userInfo: [
+          NSLocalizedDescriptionKey: "无法迁移 CredPivot 托管的 SSH 规则，请检查 ~/.ssh/config 中的 CredPivot 标记块。"
+        ])
+      }
+      lines.insert("Match !exec \(systemSshTest)", at: directives[0])
+      lines.insert("Match all", at: lines.count - 1)
+      var updated = text
+      updated.replaceSubrange(range, with: lines.joined(separator: original.contains("\r\n") ? "\r\n" : "\n"))
+      next = updated
+    } else {
+      guard createIfMissing else { return false }
+      let separator = text.isEmpty || text.hasSuffix("\n") ? "\n" : "\n\n"
+      next = text + separator + block + "\n"
+    }
+    try FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try next.write(to: config, atomically: true, encoding: .utf8)
+    return true
+  }
 
   static func status() -> [String: Any] {
     if AppDelegate.isDebugBuild {
       return ["ok": false, "configured": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
     }
-    let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/config")
+    let config = configFile
     guard FileManager.default.fileExists(atPath: config.path) else {
       return ["ok": true, "configured": false]
     }
@@ -3758,55 +3898,22 @@ enum SshIdentityAgentHelper {
     guard !AppDelegate.isDebugBuild else {
       return ["ok": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
     }
-    let home = FileManager.default.homeDirectoryForCurrentUser
-    let credDir = AppDelegate.dataDirectory
-    try? FileManager.default.createDirectory(at: credDir, withIntermediateDirectories: true)
-    let socket = credDir.appendingPathComponent("ssh.sock").path
-    let block = """
-\(markerStart)
-Host *
-  IdentityAgent \(socket)
-\(markerEnd)
-"""
-    let sshDir = home.appendingPathComponent(".ssh", isDirectory: true)
-    let config = sshDir.appendingPathComponent("config")
-
+    let config = configFile
     do {
-      try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
-      var text = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
-
-      if text.contains(markerStart) {
-        if text.contains("IdentityAgent") && !text.contains("    Host *") {
-          return [
-            "ok": true,
-            "already": true,
-            "message": NativePresentation.tr("native.appendSnippet.text"),
-            "configPath": config.path,
-            "socketPath": socket,
-          ]
-        }
-        text = replaceCredPivotBlock(in: text, with: block)
-      } else {
-        if !text.isEmpty && !text.hasSuffix("\n") {
-          text += "\n"
-        }
-        text += "\n" + block + "\n"
-      }
-
-      try text.write(to: config, atomically: true, encoding: .utf8)
+      let changed = try writeSnippet(createIfMissing: true)
       return [
         "ok": true,
-        "already": false,
-        "message": NativePresentation.tr("native.appendSnippet.text.item2"),
+        "already": !changed,
+        "message": NativePresentation.tr(changed ? "native.appendSnippet.text.item2" : "native.appendSnippet.text"),
         "configPath": config.path,
-        "socketPath": socket,
+        "socketPath": socketPath,
       ]
     } catch {
       return [
         "ok": false,
         "message": NativePresentation.tr("ssh.configuration.writeFailed", arguments: ["error": String(describing: error.localizedDescription)]),
         "configPath": config.path,
-        "socketPath": socket,
+        "socketPath": socketPath,
       ]
     }
   }
@@ -3816,8 +3923,8 @@ Host *
     guard !AppDelegate.isDebugBuild else {
       return ["ok": false, "message": NativePresentation.tr("native.debug.sharedIntegration")]
     }
-    let home = FileManager.default.homeDirectoryForCurrentUser
-    let config = home.appendingPathComponent(".ssh/config")
+    lock.lock(); defer { lock.unlock() }
+    let config = configFile.resolvingSymlinksInPath()
     guard FileManager.default.fileExists(atPath: config.path) else {
       return [
         "ok": false,
@@ -3848,16 +3955,6 @@ Host *
         "configPath": config.path,
       ]
     }
-  }
-
-  private static func replaceCredPivotBlock(in text: String, with block: String) -> String {
-    guard let start = text.range(of: markerStart),
-          let end = text.range(of: markerEnd) else {
-      return text
-    }
-    let afterEnd = text[end.upperBound...]
-    let before = text[..<start.lowerBound]
-    return String(before) + block + "\n" + String(afterEnd)
   }
 
   private static func removeCredPivotBlock(from text: String) -> String {

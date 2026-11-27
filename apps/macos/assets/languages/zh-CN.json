@@ -17901,6 +17901,27 @@
       "placeholders": {},
       "locations": ["vault_tools.dart"]
     },
+    "ssh.git.identity.automatic": {
+      "source": "按 Git 使用范围自动应用提交身份",
+      "translation": "按 Git 使用范围自动应用提交身份",
+      "description": "按 Git 使用范围自动应用提交身份",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.automaticHelp": {
+      "source": "使用 CredPivot 密钥完成 SSH 认证后，符合规则时自动应用姓名和邮箱，保留仓库的手动设置。克隆后的自动应用需要 Git 2.54 或更新版本。",
+      "translation": "使用 CredPivot 密钥完成 SSH 认证后，符合规则时自动应用姓名和邮箱，保留仓库的手动设置。克隆后的自动应用需要 Git 2.54 或更新版本。",
+      "description": "使用 CredPivot 密钥完成 SSH 认证后，符合规则时自动应用姓名和邮箱，保留仓库的手动设置。克隆后的自动应用需要 Git 2.54 或更新版本。",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
+    },
+    "ssh.git.identity.automaticFailed": {
+      "source": "无法配置提交身份自动应用，请检查 Git SSH 接入和全局 Git 配置。",
+      "translation": "无法配置提交身份自动应用，请检查 Git SSH 接入和全局 Git 配置。",
+      "description": "无法配置提交身份自动应用，请检查 Git SSH 接入和全局 Git 配置。",
+      "placeholders": {},
+      "locations": ["CredPivotPlatform.swift"]
+    },
     "ssh.git.identity.help": {
       "source": "仓库绑定密钥后，姓名和邮箱都填写时才会应用提交身份。",
       "translation": "仓库绑定密钥后，姓名和邮箱都填写时才会应用提交身份。",
@@ -18064,8 +18085,8 @@
       ]
     },
     "ssh.git.integrationHelp": {
-      "source": "启用后，Git 会将 SSH 连接交给 CredPivot，按仓库使用范围或已记住的选择确定密钥。将备份并修改用户级 core.sshCommand；停用时恢复原配置。仓库地址和日常 Git 命令无需修改。仓库自己的 core.sshCommand 或终端 GIT_SSH_COMMAND 会优先于此设置。",
-      "translation": "启用后，Git 会将 SSH 连接交给 CredPivot，按仓库使用范围或已记住的选择确定密钥。将备份并修改用户级 core.sshCommand；停用时恢复原配置。仓库地址和日常 Git 命令无需修改。仓库自己的 core.sshCommand 或终端 GIT_SSH_COMMAND 会优先于此设置。",
+      "source": "已绑定或已记住密钥的仓库通过 CredPivot 验证，其他仓库使用系统 SSH。启用时备份并修改用户级 core.sshCommand，停用时恢复原配置。仓库自己的 core.sshCommand 或终端 GIT_SSH_COMMAND 优先于此设置。",
+      "translation": "已绑定或已记住密钥的仓库通过 CredPivot 验证，其他仓库使用系统 SSH。启用时备份并修改用户级 core.sshCommand，停用时恢复原配置。仓库自己的 core.sshCommand 或终端 GIT_SSH_COMMAND 优先于此设置。",
       "description": "Git SSH integration and repository identity selection.",
       "placeholders": {},
       "locations": [
@@ -18245,6 +18266,15 @@
         "ssh_git.rs",
         "git_ssh.rs",
         "CredPivotPlatform.swift"
+      ]
+    },
+    "ssh.git.forgetConfigRetained": {
+      "source": "这条旧配置没有归属标记，仓库设置已保留。请重新绑定并确认路径后再忘记。",
+      "translation": "这条旧配置没有归属标记，仓库设置已保留。请重新绑定并确认路径后再忘记。",
+      "description": "Forget kept an unattributed Git config and marked the binding for confirmation.",
+      "placeholders": {},
+      "locations": [
+        "ssh_git_ui.dart"
       ]
     },
     "ssh.git.forgetConfirm": {

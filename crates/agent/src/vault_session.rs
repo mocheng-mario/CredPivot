@@ -127,7 +127,18 @@ impl VaultSession {
         let db = VaultDatabase::open(&self.vault_dir, &**vmk)
             .map_err(|e| AgentError::Vault(e.to_string()))?;
         self.db = Some(db);
+        #[cfg(not(target_os = "android"))]
+        let pending = if self.unlocked {
+            Default::default()
+        } else {
+            std::mem::take(&mut self.ssh_authorization.pending)
+        };
         self.sync_ssh_from_db()?;
+        // 解锁后仍需由 App 确认每个 Git 请求，其他待签名请求和旧授权照常清空。
+        #[cfg(not(target_os = "android"))]
+        self.ssh_authorization.pending.extend(pending.into_iter().filter(|(_, request)| {
+            request.policy == "unlock" && request.git.is_some()
+        }));
         if self.try_restore_point_if_due().is_err() {
             crate::diagnostics::warn("backup", "scheduled restore point skipped");
         }
@@ -169,6 +180,8 @@ impl VaultSession {
             .default_ssh()
             .map_err(|e| AgentError::Vault(e.to_string()))?;
         self.apply_ssh_identity(rec);
+        #[cfg(not(target_os = "android"))]
+        let _ = crate::git_ssh::refresh_remembered_routes(self);
         Ok(())
     }
 
@@ -189,6 +202,10 @@ impl VaultSession {
         if !path.join("vault.db").is_file() {
             return Err(AgentError::Vault("保险库缺少 vault.db".into()));
         }
+        #[cfg(not(target_os = "android"))]
+        crate::git_ssh::preserve_routes_before_vault_switch(self, &path).map_err(|_| {
+            AgentError::Vault("请先解锁当前保险库，更新 Git SSH 索引后再切换。".into())
+        })?;
         crate::paths::persist_active_vault_dir(&path).map_err(|e| AgentError::Vault(e.to_string()))?;
         self.lock();
         self.data_revision = uuid::Uuid::new_v4().to_string();
@@ -964,6 +981,8 @@ impl VaultSession {
         self.vault_dir = target_dir;
         self.db = Some(target_db);
         self.apply_ssh_identity(ssh_identity);
+        #[cfg(not(target_os = "android"))]
+        let _ = crate::git_ssh::refresh_remembered_routes(self);
         Ok(())
     }
 

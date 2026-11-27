@@ -322,12 +322,6 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                         sync::copy_seen_versions(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), next_db.conn())
                             .map_err(|e| apply_error(e, "sync.errors.applyLocal"))?;
                     }
-                    #[cfg(not(target_os = "android"))]
-                    if plan.target_config.vault_id == current_config.vault_id {
-                        sync::copy_local_git_bindings(
-                            vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), next_db.conn(),
-                        ).map_err(|error| apply_error(error, "sync.errors.applyLocal"))?;
-                    }
                     if let Some(selected) = &vault.ssh_signing_key_id {
                         next_db
                             .conn()
@@ -335,6 +329,18 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                             .map_err(|_| AgentError::Vault("sync.errors.operation".into()))?;
                     }
                     sync::store_applied(next_db.conn(), &plan, &head).map_err(vault_error)?;
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let current_db = vault.db.as_ref().ok_or(AgentError::Locked)?;
+                        if current_db.vault_id() == next_db.vault_id() {
+                            sync::copy_local_git_routes(current_db.conn(), next_db.conn())
+                                .map_err(|error| apply_error(error, "sync.errors.applyLocal"))?;
+                        } else {
+                            // 另一保险库的路由仍由原库持有，后续改绑不能释放这些记录。
+                            crate::git_ssh::preserve_routes_before_vault_switch(vault, &next)
+                                .map_err(|_| AgentError::Vault("sync.errors.switchVault".into()))?;
+                        }
+                    }
                     crate::paths::persist_active_vault_dir(&next)
                         .map_err(|_| AgentError::Vault("sync.errors.switchVault".into()))?;
                     vault.db = Some(next_db);
