@@ -22,11 +22,12 @@ class GoogleDriveConnection {
 }
 
 class _DriveReply {
-  const _DriveReply(this.status, this.bytes, this.location);
+  const _DriveReply(this.status, this.bytes, this.location, this.date);
 
   final int status;
   final Uint8List bytes;
   final String? location;
+  final String? date;
 
   Map<String, dynamic> get object {
     try {
@@ -38,12 +39,13 @@ class _DriveReply {
 }
 
 class _DriveVersion {
-  const _DriveVersion(this.id, this.nextId, this.snapshotId, this.sequence, this.previousId, this.head);
+  const _DriveVersion(this.id, this.nextId, this.snapshotId, this.sequence, this.previousId, this.head, this.preservePrevious);
 
   final String id, nextId, snapshotId;
   final int sequence;
   final String? previousId;
   final Map<String, dynamic> head;
+  final bool preservePrevious;
 }
 
 class GoogleDriveSync {
@@ -58,6 +60,7 @@ class GoogleDriveSync {
   static const _maxSnapshot = 64 * 1024 * 1024;
   static const _maxVersion = 64 * 1024;
   static const retainedSnapshots = 5;
+  static const _importantHistoryAge = Duration(days: 30);
   static final _identifier = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
   static final _snapshotPath = RegExp(r'^snapshots/credpivot_[A-Za-z0-9_-]+\.ovb$');
 
@@ -68,7 +71,7 @@ class GoogleDriveSync {
   String? _connectionLocation;
   _DriveVersion? _latest;
   String? _latestLocation;
-  ({String location, int sequence})? _prunedThrough;
+  ({String location, int sequence, Map<String, _DriveVersion> deferred})? _prunedThrough;
   int _generation = 0;
 
   static bool get available => (Platform.isAndroid && _androidEnabled) || (Platform.isMacOS && _clientId.isNotEmpty);
@@ -144,7 +147,8 @@ class GoogleDriveSync {
         body.add(chunk);
       }
       _check(generation);
-      return _DriveReply(response.statusCode, body.takeBytes(), response.headers.value('location'));
+      return _DriveReply(response.statusCode, body.takeBytes(),
+          response.headers.value('location'), response.headers.value(HttpHeaders.dateHeader));
     } on IOException {
       _check(generation);
       throw error('sync.errors.network');
@@ -464,13 +468,16 @@ class GoogleDriveSync {
     final next = _id(value['next_id']), snapshot = _id(value['snapshot_id']);
     final head = value['head'] as Map<String, dynamic>;
     final previous = value['previous_id'] == null ? null : _id(value['previous_id']);
+    final preservePrevious = value['preserve_previous'];
     if (next == id || snapshot == id || next == snapshot || previous == id ||
         (sequence == 1) != (id == config['root_id']) ||
         (sequence == 1) != (previous == null) || (sequence == 1) != (head['parent'] == null) ||
+        (value.containsKey('preserve_previous') && preservePrevious is! bool) ||
+        (preservePrevious == true && previous == null) ||
         head['revision'] is! String || head['mac'] is! String) {
       throw error('sync.errors.integrity');
     }
-    return _DriveVersion(id, next, snapshot, sequence, previous, head);
+    return _DriveVersion(id, next, snapshot, sequence, previous, head, preservePrevious == true);
   }
 
   bool _linked(_DriveVersion prior, _DriveVersion next) => next.id == prior.nextId &&
@@ -508,7 +515,8 @@ class GoogleDriveSync {
             await _readVersion(generation, session, config, _id(config['root_id']))
         : await _readVersion(generation, session, config, prior.id);
     if (prior != null && (current == null || current.nextId != prior.nextId ||
-        current.snapshotId != prior.snapshotId || current.head['mac'] != prior.head['mac'])) {
+        current.snapshotId != prior.snapshotId || current.head['mac'] != prior.head['mac'] ||
+        current.preservePrevious != prior.preservePrevious)) {
       throw error('sync.errors.integrity');
     }
     final seen = <String>{};
@@ -582,10 +590,11 @@ class GoogleDriveSync {
     if (archive.length > _maxSnapshot || await _hash(archive) != head['sha256']) {
       throw error('sync.errors.integrity');
     }
-    Future<void> authorize() async {
+    Future<bool> authorize() async {
       _check(generation);
-      await _agent({'type': 'sync_publish_authorize', 'location': config['location'], 'head': head});
+      final approval = await _agent({'type': 'sync_publish_authorize', 'location': config['location'], 'head': head});
       _check(generation);
+      return approval['preserve_previous'] == true;
     }
     await authorize();
     await _verifyFolder(generation, session, config);
@@ -615,10 +624,11 @@ class GoogleDriveSync {
       checksum = await _hash(saved.bytes);
     }
     if (checksum != head['sha256']) throw error('sync.errors.integrity');
-    await authorize();
+    final preservePrevious = (await authorize()) && current != null;
     final record = {
       'format': 'credpivot-drive-v1', 'head': head, 'snapshot_id': snapshot, 'next_id': next,
       'sequence': sequence, 'previous_id': current?.id, 'folder_id': folder, 'root_id': config['root_id'],
+      if (preservePrevious) 'preserve_previous': true,
     };
     // 每个已发布版本指定唯一的后继文件 ID。Drive 以同一 ID 创建时只允许一个请求成功。
     final committed = await _create(generation, session, {
@@ -638,7 +648,8 @@ class GoogleDriveSync {
     _expect(committed, {200, 201}, failure: 'sync.errors.upload');
     if (committed.object['id'] != slot) throw error('sync.errors.integrity');
     final visible = await _readVersion(generation, session, config, slot);
-    if (visible?.head['mac'] != head['mac'] || visible?.snapshotId != snapshot || visible?.nextId != next) {
+    if (visible == null || visible.head['mac'] != head['mac'] || visible.snapshotId != snapshot ||
+        visible.nextId != next || visible.preservePrevious != preservePrevious) {
       throw error('sync.errors.integrity');
     }
     _latest = visible;
@@ -661,26 +672,40 @@ class GoogleDriveSync {
     }
     final limit = tip.sequence - retainedSnapshots;
     final previousCleanup = _prunedThrough;
-    final prunedThrough = previousCleanup != null && previousCleanup.location == location
-        ? previousCleanup.sequence : 0;
+    final cached = previousCleanup?.location == location ? previousCleanup : null;
+    final prunedThrough = cached?.sequence ?? 0;
+    final deferred = <String, _DriveVersion>{...?cached?.deferred};
+    final retained = <String>{};
+    final folder = _id(config['folder_id']);
     if (limit > prunedThrough) {
-      final retained = <String>{};
-      final folder = _id(config['folder_id']);
       _DriveVersion version = tip;
+      var important = false;
       while (version.sequence > prunedThrough) {
         if (version.sequence > limit) {
           retained.add(version.snapshotId);
         } else if (!retained.contains(version.snapshotId)) {
-          await _deleteOldSnapshot(generation, session, folder, version);
+          final removed = await _deleteOldSnapshot(generation, session, folder, version, important: important);
+          if (!removed) {
+            retained.add(version.snapshotId);
+            deferred[version.snapshotId] = version;
+          }
         }
         final previousId = version.previousId;
         if (previousId == null) break;
         final previous = await _readVersion(generation, session, config, previousId);
         if (previous == null || !_linked(previous, version)) throw error('sync.cleanup.incomplete');
+        important = version.preservePrevious;
         version = previous;
       }
-      _prunedThrough = (location: location, sequence: limit);
     }
+    // 重查被保护的快照，到期后清理，无须重新遍历已处理的版本。
+    for (final version in deferred.values.toList()) {
+      if (version.sequence > limit || retained.contains(version.snapshotId)) continue;
+      if (await _deleteOldSnapshot(generation, session, folder, version, important: true)) {
+        deferred.remove(version.snapshotId);
+      }
+    }
+    _prunedThrough = (location: location, sequence: max(prunedThrough, limit), deferred: deferred);
     await _cleanupUnpublishedSnapshots(generation, session, config, tip);
     return {'completed': true};
   }
@@ -725,33 +750,41 @@ class GoogleDriveSync {
     }
   }
 
-  Future<void> _deleteOldSnapshot(int generation, GoogleDriveConnection session,
-      String folder, _DriveVersion version) async {
+  Future<bool> _deleteOldSnapshot(int generation, GoogleDriveConnection session,
+      String folder, _DriveVersion version, {required bool important}) async {
     final snapshot = version.head['snapshot'];
     if (snapshot is! String || !_snapshotPath.hasMatch(snapshot)) throw error('sync.cleanup.incomplete');
     final path = '/drive/v3/files/${version.snapshotId}';
     final reply = await _drive(generation, session, 'GET', path,
-        query: {'fields': 'name,parents,mimeType,ownedByMe,trashed,sha256Checksum'});
-    if (reply.status == 404) return;
+        query: {'fields': 'name,parents,mimeType,ownedByMe,trashed,sha256Checksum,createdTime'});
+    if (reply.status == 404) return true;
     _expect(reply, {200}, failure: 'sync.cleanup.incomplete');
     final file = reply.object;
     final parents = file['parents'];
     // 保留版本记录。只删除本账户拥有且仍在此保险库目录中的对应二进制快照。
-    if (file['ownedByMe'] != true || file['trashed'] == true || parents is! List || !parents.contains(folder)) return;
+    if (file['ownedByMe'] != true || file['trashed'] == true || parents is! List || !parents.contains(folder)) return true;
     if (file['name'] != snapshot.split('/').last || file['mimeType'] != 'application/octet-stream') {
       throw error('sync.cleanup.incomplete');
+    }
+    if (important) {
+      final created = DateTime.tryParse(file['createdTime']?.toString() ?? '');
+      DateTime? serverTime;
+      try { serverTime = HttpDate.parse(reply.date ?? ''); } catch (_) { /* 时间不可验证时保留快照。 */ }
+      if (created == null || serverTime == null ||
+          !created.isBefore(serverTime.subtract(_importantHistoryAge))) return false;
     }
     var checksum = file['sha256Checksum'];
     if (checksum == null) {
       final content = await _drive(generation, session, 'GET', path,
           query: {'alt': 'media'}, limit: _maxSnapshot);
-      if (content.status == 404) return;
+      if (content.status == 404) return true;
       _expect(content, {200}, failure: 'sync.cleanup.incomplete');
       checksum = await _hash(content.bytes);
     }
     if (checksum != version.head['sha256']) throw error('sync.cleanup.incomplete');
     final removed = await _drive(generation, session, 'DELETE', path);
     _expect(removed, {200, 204, 404}, failure: 'sync.cleanup.incomplete');
+    return true;
   }
 
   Future<Map<String, dynamic>> invoke(String method, Map<String, dynamic> settings,
