@@ -18229,6 +18229,13 @@
       "placeholders": {},
       "locations": ["git_identity.rs"]
     },
+    "ssh.git.identity.httpsOnly": {
+      "source": "此仓库只有 HTTPS 远端。请改用 SSH 远端，才能通过 CredPivot 授权并自动写入提交姓名和邮箱。",
+      "translation": "此仓库只有 HTTPS 远端。请改用 SSH 远端，才能通过 CredPivot 授权并自动写入提交姓名和邮箱。",
+      "description": "绑定本地仓库时，提示仅使用 HTTPS 远端的仓库改用 SSH。",
+      "placeholders": {},
+      "locations": ["git_identity.rs"]
+    },
     "ssh.git.identity.integration": {
       "source": "此仓库当前未使用 CredPivot 的 Git SSH 适配器，请检查 Git 的 SSH 命令配置。",
       "translation": "此仓库当前未使用 CredPivot 的 Git SSH 适配器，请检查 Git 的 SSH 命令配置。",

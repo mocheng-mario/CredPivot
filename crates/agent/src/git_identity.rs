@@ -212,6 +212,28 @@ impl Repository {
         self.remotes(&self.ssh_options()?, true)
     }
 
+    fn has_only_https_remotes(&self) -> Result<bool> {
+        let names = stdout(self.command().arg("remote").output()?)?;
+        let mut remotes = names.lines().peekable();
+        if remotes.peek().is_none() {
+            return Ok(false);
+        }
+        for remote in remotes {
+            for push in [false, true] {
+                let Some(urls) = self.remote_urls(remote, push)? else {
+                    return Ok(false);
+                };
+                if urls.is_empty() || !urls.iter().all(|url| {
+                    url.split_once("://")
+                        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+                }) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn fallback_routes(&self, bound: &[RemoteRoute], identity: &str) -> Result<Vec<FallbackRoute>> {
         let options = self.ssh_options()?;
         let names = bound.iter().map(|route| route.name.as_str()).collect::<BTreeSet<_>>();
@@ -790,6 +812,9 @@ fn key_identity(vault: &VaultSession, item_id: String) -> Result<Option<GitCommi
 
 pub(crate) fn preview(vault: &VaultSession, directory: &str) -> Result<Value> {
     let repo = Repository::open(Path::new(directory))?;
+    if repo.has_only_https_remotes().unwrap_or(false) {
+        return Err(error("httpsOnly"));
+    }
     let mut remotes = Vec::new();
     let snapshot = repo.managed_remotes()?;
     for (_, target) in &snapshot {
