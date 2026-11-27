@@ -16679,6 +16679,117 @@
         "AndroidStrings.kt"
       ]
     },
+    "android.native.autofillSaveCredential": {
+      "source": "保存登录凭据",
+      "translation": "保存登录凭据",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillSourceApp": {
+      "source": "来源应用：{arg1}\n{arg2}",
+      "translation": "来源应用：{arg1}\n{arg2}",
+      "description": "Android system credential interface.",
+      "placeholders": {
+        "arg1": "Text",
+        "arg2": "Text"
+      },
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillSourceWebsite": {
+      "source": "已验证的网站：{arg1}",
+      "translation": "已验证的网站：{arg1}",
+      "description": "Android system credential interface.",
+      "placeholders": {
+        "arg1": "Text"
+      },
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillPassword": {
+      "source": "密码",
+      "translation": "密码",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillPasswordHidden": {
+      "source": "密码已隐藏",
+      "translation": "密码已隐藏",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillSavePartition": {
+      "source": "保存分区",
+      "translation": "保存分区",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillSaveGroup": {
+      "source": "分组",
+      "translation": "分组",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillSaveAction": {
+      "source": "保存",
+      "translation": "保存",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillUpdateExisting": {
+      "source": "更新已有账号",
+      "translation": "更新已有账号",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillRetryDestination": {
+      "source": "重新加载保存位置",
+      "translation": "重新加载保存位置",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillNoUpdateResults": {
+      "source": "没有找到匹配账号。",
+      "translation": "没有找到匹配账号。",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": ["AndroidStrings.kt"]
+    },
+    "android.native.autofillBackToSave": {
+      "source": "返回保存表单",
+      "translation": "返回保存表单",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
     "android.native.autofillTarget": {
       "source": "应用：{arg1}\n包名：{arg2}\n页面声明的网站：{arg3}",
       "translation": "应用：{arg1}\n包名：{arg2}\n页面声明的网站：{arg3}",

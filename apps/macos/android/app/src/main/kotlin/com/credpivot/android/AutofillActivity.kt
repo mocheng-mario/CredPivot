@@ -4,17 +4,22 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.service.autofill.Dataset
 import android.service.autofill.FillResponse
 import android.text.Editable
+import android.text.InputFilter
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.View
 import android.view.WindowManager
 import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
+import android.window.OnBackInvokedDispatcher
 import android.widget.*
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONArray
@@ -51,6 +56,15 @@ class AutofillActivity : Activity() {
     private var otpMode = false
     private var active = true
     private var busy = false
+        set(value) {
+            field = value
+            updateSaveControls?.invoke()
+        }
+    private var updateSaveControls: (() -> Unit)? = null
+    private var saveForm: View? = null
+    private var updatePicker: View? = null
+    private var updateUsername = ""
+    private var saveWriteInProgress = false
     private var searchTask: Runnable? = null
     private var providerCreate: ProviderCreateCredentialRequest? = null
     private var providerGet: ProviderGetCredentialRequest? = null
@@ -108,11 +122,32 @@ class AutofillActivity : Activity() {
         NativeAgent.activateUiSession(uiOwner)
         secure = SecureStore(this)
         verification = VaultAuthentication(this, secure, worker) { epoch.get() }
-        container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 32, 24, 24) }
-        setContentView(ScrollView(this).apply { addView(container) })
+        if (pending.save) {
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            if (Build.VERSION.SDK_INT >= 33) {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
+                    backFromSave()
+                }
+            }
+        }
+        container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (pending.save) {
+                setPadding(dp(20), dp(20), dp(20), dp(20))
+                isFocusableInTouchMode = true
+            } else setPadding(24, 32, 24, 24)
+        }
+        setContentView(ScrollView(this).apply {
+            if (pending.save) fitsSystemWindows = true
+            addView(container)
+        })
         container.addView(TextView(this).apply { text = strings.get(if (pending.save) R.string.autofill_save_title else R.string.autofill_title); textSize = 24f })
         container.addView(TextView(this).apply { text = targetDescription(); setPadding(0, 16, 0, 16) })
-        notice = TextView(this).apply { setPadding(0, 8, 0, 16) }; container.addView(notice)
+        notice = TextView(this).apply {
+            setPadding(0, 8, 0, 16)
+            if (pending.save) accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        container.addView(notice)
         val retry = Button(this).apply { text = strings.get(R.string.autofill_unlock); setOnClickListener { unlock() } }
         container.addView(retry)
         container.addView(Button(this).apply { text = strings.get(R.string.autofill_master_password); setOnClickListener { authenticate("password", unlockOnly = true) { showPicker() } } })
@@ -121,10 +156,14 @@ class AutofillActivity : Activity() {
         main.postDelayed({ if (active && !isFinishing) finish() }, 120_000)
     }
 
+    private fun appLabel(): String {
+        val name = pending.form.packageName
+        return try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(name, 0)).toString() } catch (_: Exception) { name }
+    }
+
     private fun targetDescription(): String {
         val form = pending.form
-        val label = try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(form.packageName, 0)).toString() } catch (_: Exception) { form.packageName }
-        return strings.get(R.string.autofill_target, label, form.packageName, form.origin ?: strings.get(R.string.autofill_native_target))
+        return strings.get(R.string.autofill_target, appLabel(), form.packageName, form.origin ?: strings.get(R.string.autofill_native_target))
     }
 
     @Suppress("DEPRECATION")
@@ -162,47 +201,66 @@ class AutofillActivity : Activity() {
             throw AgentFailure("account_changed", strings.get(R.string.autofill_target_changed))
     }
 
-    private fun execute(action: () -> Unit, complete: () -> Unit = {}) {
-        if (!active) return
+    private fun execute(
+        action: () -> Unit,
+        isCurrent: () -> Boolean = { true },
+        onFailure: () -> Unit = {},
+        complete: () -> Unit = {},
+    ) {
+        if (!active || isFinishing) return
         val generation = epoch.get()
         worker.execute {
             try {
                 if (!active || generation != epoch.get()) return@execute
                 action()
-                main.post { if (active && generation == epoch.get()) complete() }
+                main.post { if (active && !isFinishing && generation == epoch.get() && isCurrent()) complete() }
             } catch (error: Exception) {
-                main.post { if (active && generation == epoch.get()) {
+                main.post { if (active && !isFinishing && generation == epoch.get() && isCurrent()) {
                     busy = false
                     notice.text = if (error is AgentFailure && error.code in listOf("otp_fields", "account_changed")) error.message
                         else strings.get(R.string.autofill_operation_failed)
+                    if (pending.save) (container.parent as? ScrollView)?.smoothScrollTo(0, 0)
+                    onFailure()
                 } }
             }
         }
     }
 
-    private fun authenticate(mode: String = "authenticateTouchId", unlockOnly: Boolean = false, complete: () -> Unit) {
-        if (busy || !active) return
+    private fun authenticate(
+        mode: String = "authenticateTouchId",
+        unlockOnly: Boolean = false,
+        onFailure: () -> Unit = {},
+        complete: () -> Unit,
+    ) {
+        if (busy || !active || isFinishing) return
         busy = true
         val callback = object : MethodChannel.Result {
             override fun success(value: Any?) {
+                if (!active || isFinishing) return
                 busy = false
-                if (active && value == true) complete()
-                else if (active) notice.text = strings.get(R.string.autofill_cancelled)
+                if (value == true) complete()
+                else {
+                    notice.text = strings.get(R.string.autofill_cancelled)
+                    onFailure()
+                }
             }
             override fun error(code: String, message: String?, details: Any?) {
+                if (!active || isFinishing) return
                 busy = false
-                if (active) notice.text = message ?: strings.get(R.string.autofill_operation_failed)
+                notice.text = message ?: strings.get(R.string.autofill_operation_failed)
+                onFailure()
             }
-            override fun notImplemented() { busy = false }
+            override fun notImplemented() {
+                if (!active || isFinishing) return
+                busy = false
+                onFailure()
+            }
         }
         if (unlockOnly) verification.unlock(uiOwner, mode, strings.get(R.string.autofill_verify_reason), callback)
         else verification.authenticate(mode, strings.get(R.string.autofill_verify_reason), callback)
     }
 
     private fun unlock() = authenticate(unlockOnly = true) { showPicker() }
-
-    private fun scoped(type: String, vararg args: Pair<String, Any?>): JSONObject = NativeAgent.call("partition_request",
-        "partition_id" to selectedPartition, "request" to JSONObject(mapOf("type" to type, *args)))
 
     private fun autofillLogin(partition: String, id: String, revision: String? = null): JSONObject =
         NativeAgent.call("partition_request", "partition_id" to partition, "request" to JSONObject()
@@ -234,69 +292,131 @@ class AutofillActivity : Activity() {
 
     private fun showPicker() {
         busy = true
-        var partitions = JSONArray()
+        var choices = emptyList<JSONObject>()
+        var previous = ""
         execute({
             verifyTarget()
-            partitions = NativeAgent.call("vault_manage", "action" to JSONObject().put("action", "partition_list")).getJSONArray("partitions")
-            val previous = selection().optString("partition")
-            if (previous.isNotEmpty() && !::rows.isInitialized) selectedPartition = previous
+            val partitions = NativeAgent.call("vault_manage", "action" to JSONObject().put("action", "partition_list"))
+                .getJSONArray("partitions")
+            choices = (0 until partitions.length()).map { partitions.getJSONObject(it) }
+            previous = selection().optString("partition")
         }) {
-            container.removeViews(3, container.childCount - 3)
-            val choices = (0 until partitions.length()).map { partitions.getJSONObject(it) }
-            if (choices.isEmpty()) { busy = false; return@execute }
+            if (choices.isEmpty()) {
+                busy = false
+                if (pending.save) notice.text = strings.get(R.string.autofill_operation_failed)
+                return@execute
+            }
+            if (previous.isNotEmpty() && !::rows.isInitialized) selectedPartition = previous
             if (choices.none { it.optString("id") == selectedPartition }) selectedPartition = choices.first().getString("id")
-            container.addView(Spinner(this).apply {
+            container.removeViews(3, container.childCount - 3)
+            if (pending.save) showSaveForm(choices) else showAccountPicker(choices)
+        }
+    }
+
+    private fun showAccountPicker(choices: List<JSONObject>? = null) {
+        val picker = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        container.addView(picker)
+        if (choices == null) {
+            saveForm?.visibility = View.GONE
+            updatePicker = picker
+            picker.addView(TextView(this).apply {
+                text = strings.get(R.string.autofill_update_existing)
+                textSize = 20f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+        } else {
+            picker.addView(Spinner(this).apply {
                 adapter = ArrayAdapter(this@AutofillActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { it.getString("name") })
                 setSelection(choices.indexOfFirst { it.getString("id") == selectedPartition })
                 onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                     override fun onNothingSelected(parent: AdapterView<*>?) {}
                     override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                        selectedPartition = choices[position].getString("id"); offset = 0; loadRows()
+                        selectedPartition = choices[position].getString("id")
+                        offset = 0
+                        loadRows()
                     }
                 }
             })
-            otpMode = pending.form.otpFocused || (pending.form.otp != null && pending.form.password == null && pending.form.username == null)
-            if (!pending.save && pending.form.otp != null && (pending.form.password != null || pending.form.username != null)) {
-                container.addView(Switch(this).apply { text = strings.get(R.string.autofill_otp); isChecked = otpMode
-                    setOnCheckedChangeListener { _, checked -> otpMode = checked; offset = 0; loadRows() } })
-            }
-            container.addView(EditText(this).apply {
-                hint = strings.get(R.string.autofill_search); setSingleLine()
-                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-                addTextChangedListener(object : TextWatcher {
-                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                        query = s?.toString().orEmpty().take(256); offset = 0
-                        searchTask?.let(main::removeCallbacks)
-                        searchTask = Runnable { loadRows() }.also { main.postDelayed(it, 250) }
-                    }
-                    override fun afterTextChanged(s: Editable?) {}
-                })
-            })
-            rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; container.addView(rows)
-            container.addView(Button(this).apply {
-                text = strings.get(R.string.autofill_choose_manually)
-                setOnClickListener {
-                    manualSelection = !manualSelection
-                    text = strings.get(if (manualSelection) R.string.autofill_show_recommended else R.string.autofill_choose_manually)
-                    offset = 0
-                    loadRows()
-                }
-            })
-            container.addView(Button(this).apply { text = strings.get(android.R.string.cancel); setOnClickListener { finish() } })
-            busy = false; loadRows()
         }
+        otpMode = !pending.save && (pending.form.otpFocused ||
+            (pending.form.otp != null && pending.form.password == null && pending.form.username == null))
+        if (!pending.save && pending.form.otp != null && (pending.form.password != null || pending.form.username != null)) {
+            picker.addView(Switch(this).apply { text = strings.get(R.string.autofill_otp); isChecked = otpMode
+                setOnCheckedChangeListener { _, checked -> otpMode = checked; offset = 0; loadRows() } })
+        }
+        picker.addView(EditText(this).apply {
+            hint = strings.get(R.string.autofill_search); setSingleLine()
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    query = s?.toString().orEmpty().take(256); offset = 0
+                    searchTask?.let(main::removeCallbacks)
+                    searchTask = Runnable { loadRows() }.also { main.postDelayed(it, 250) }
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        })
+        rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        picker.addView(rows)
+        picker.addView(Button(this).apply {
+            text = strings.get(R.string.autofill_choose_manually)
+            setOnClickListener {
+                if (pending.save && busy) return@setOnClickListener
+                manualSelection = !manualSelection
+                text = strings.get(if (manualSelection) R.string.autofill_show_recommended else R.string.autofill_choose_manually)
+                offset = 0
+                loadRows()
+            }
+        })
+        picker.addView(Button(this).apply {
+            text = strings.get(if (pending.save) R.string.autofill_back_to_save else android.R.string.cancel)
+            setOnClickListener { if (pending.save) closeUpdatePicker() else finish() }
+        })
+        busy = false
+        loadRows()
     }
 
-    private fun loadRows() {
-        if (!::rows.isInitialized || !active) return
+    private fun closeUpdatePicker() {
+        if (busy) return
+        val picker = updatePicker ?: return
+        listGeneration++
+        searchTask?.let(main::removeCallbacks)
+        container.removeView(picker)
+        updatePicker = null
+        updateUsername = ""
+        query = ""
+        offset = 0
+        manualSelection = false
+        notice.text = ""
+        saveForm?.visibility = View.VISIBLE
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (::pending.isInitialized && pending.save) backFromSave() else super.onBackPressed()
+    }
+
+    private fun backFromSave() {
+        if (updatePicker != null) closeUpdatePicker()
+        else if (!saveWriteInProgress) finish()
+    }
+
+    private fun restoreUpdateRows() {
+        searchTask?.let(main::removeCallbacks)
+        searchTask = null
+        loadRows(keepNotice = true)
+    }
+
+    private fun loadRows(keepNotice: Boolean = false) {
+        if (!::rows.isInitialized || !active || isFinishing) return
+        if (pending.save && (busy || updatePicker == null)) return
         rows.removeAllViews()
         val generation = ++listGeneration
         val partition = selectedPartition; val search = query; val pageOffset = offset; val totp = otpMode
         val manual = manualSelection
         var items = emptyList<JSONObject>()
         var fetchedCount = 0
-        var groups = emptyList<JSONObject>()
         execute({
             val result = NativeAgent.call("partition_request", "partition_id" to partition,
                 "request" to JSONObject().put("type", if (totp) "totp_list" else "credential_list")
@@ -342,19 +462,10 @@ class AutofillActivity : Activity() {
                 }
             }
             if (providerGet != null && allowedUsers.isNotEmpty()) items = items.filter { it.optString("username") in allowedUsers }
-            if (pending.save) {
-                val arrayGroups = NativeAgent.call("partition_request", "partition_id" to partition,
-                    "request" to JSONObject().put("type", "credential_group_list").put("scope", "login")).optJSONArray("items") ?: JSONArray()
-                groups = (0 until arrayGroups.length()).map { arrayGroups.getJSONObject(it) }
-            }
-        }) {
-            if (generation != listGeneration) return@execute
-            rows.removeAllViews(); notice.text = strings.get(
+        }, isCurrent = { generation == listGeneration && (!pending.save || !busy) }) {
+            rows.removeAllViews()
+            if (!keepNotice) notice.text = strings.get(
                 if (verifiedWebsite && !manual) R.string.autofill_verified_target else R.string.autofill_manual_notice)
-            if (pending.save) rows.addView(Button(this).apply {
-                text = strings.get(R.string.autofill_save_new)
-                setOnClickListener { saveNew(groups) }
-            })
             for (item in items) {
                 rows.addView(Button(this).apply {
                     text = if (totp) "${item.optString("issuer")} · ${item.optString("account")}" else
@@ -363,7 +474,9 @@ class AutofillActivity : Activity() {
                     setOnClickListener { confirmSelection(item, totp) }
                 })
             }
-            if (items.isEmpty()) rows.addView(TextView(this).apply { text = strings.get(R.string.autofill_no_results) })
+            if (items.isEmpty()) rows.addView(TextView(this).apply {
+                text = strings.get(if (pending.save) R.string.autofill_no_update_results else R.string.autofill_no_results)
+            })
             if (!totp && manual) {
                 if (pageOffset > 0) rows.addView(Button(this).apply { text = strings.get(R.string.autofill_previous); setOnClickListener { offset = (offset - 100).coerceAtLeast(0); loadRows() } })
                 if (fetchedCount >= 100) rows.addView(Button(this).apply { text = strings.get(R.string.autofill_next); setOnClickListener { offset += 100; loadRows() } })
@@ -376,7 +489,12 @@ class AutofillActivity : Activity() {
         val partitionAtSelection = selectedPartition
         val title = if (totp) "${item.optString("issuer")} · ${item.optString("account")}" else
             "${item.optString("title", item.optString("display_name", item.optString("origin")))} · ${item.optString("username")}"
-        val submitted = incomingUsername.ifBlank { item.optString("username") }
+        // 仅在系统未提供账号且表单值未变时保留已有账号。
+        val submitted = when {
+            !pending.save -> ""
+            updateUsername.isBlank() && updateUsername == incomingUsername -> item.optString("username")
+            else -> updateUsername
+        }
         val confirmation = strings.get(R.string.autofill_confirm, title, targetDescription()) +
             (if (!verifiedWebsite || manualSelection) "\n\n" + strings.get(R.string.autofill_manual_notice) else "") +
             if (pending.save) "\n" + strings.get(R.string.autofill_submitted_account, submitted) else ""
@@ -386,17 +504,20 @@ class AutofillActivity : Activity() {
         AlertDialog.Builder(this).setTitle(strings.get(if (pending.save) R.string.autofill_update_title else R.string.autofill_confirm_title))
             .setMessage(confirmation).apply { if (bindNative != null) setView(bindNative) }
             .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok) { _, _ ->
-                authenticate {
+                authenticate(onFailure = { if (pending.save) restoreUpdateRows() }) {
                     if (partitionAtSelection != selectedPartition) { notice.text = strings.get(R.string.autofill_operation_failed); return@authenticate }
-                    busy = true
-                    if (pending.save) execute({
-                        checkTarget()
-                        NativeAgent.call("app_credential_password_update", "credential_id" to item.getString("id"),
-                            "expected_revision" to item.getString("current_revision"),
-                            "username" to submitted,
-                            "password" to incomingPassword)
-                    }) { saved() }
-                    else fill(item, totp, partitionAtSelection, bindNative?.isChecked == true)
+                    if (pending.save) {
+                        writeCredential(onFailure = ::restoreUpdateRows) {
+                            checkTarget()
+                            NativeAgent.call("app_credential_password_update", "credential_id" to item.getString("id"),
+                                "expected_revision" to item.getString("current_revision"),
+                                "username" to submitted,
+                                "password" to incomingPassword)
+                        }
+                    } else {
+                        busy = true
+                        fill(item, totp, partitionAtSelection, bindNative?.isChecked == true)
+                    }
                 }
             }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
@@ -441,38 +562,203 @@ class AutofillActivity : Activity() {
         }
     }
 
-    private fun saveNew(groups: List<JSONObject>) {
-        if (busy) return
-        val partitionAtSelection = selectedPartition
-        val form = pending.form
-        val name = EditText(this).apply { hint = strings.get(R.string.autofill_name); setText(form.domain ?: form.packageName); importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO }
-        val user = EditText(this).apply { hint = strings.get(R.string.autofill_account); setText(incomingUsername); importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO }
-        val group = Spinner(this).apply { adapter = ArrayAdapter(this@AutofillActivity, android.R.layout.simple_spinner_dropdown_item,
-            listOf(strings.get(R.string.autofill_ungrouped)) + groups.map { it.getString("name") }) }
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 8, 24, 8); addView(name); addView(user); addView(group) }
-        AlertDialog.Builder(this).setTitle(strings.get(R.string.autofill_save_new)).setView(content)
-            .setMessage(strings.get(R.string.autofill_save_confirm, targetDescription()))
-            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok) { _, _ ->
-                val title = name.text.toString().take(256); val username = user.text.toString()
-                val groupId = groups.getOrNull(group.selectedItemPosition - 1)?.getString("id")
-                authenticate {
-                    if (partitionAtSelection != selectedPartition) { notice.text = strings.get(R.string.autofill_operation_failed); return@authenticate }
-                    busy = true
-                    execute({
-                        checkTarget()
-                        scoped("credential_save", "request_id" to java.util.UUID.randomUUID().toString(),
-                        "origin" to (form.origin?.takeIf { verifiedWebsite } ?: ""), "display_name" to title,
-                        "username" to username, "password" to incomingPassword, "group_id" to groupId) }) { saved() }
+    private fun showSaveForm(choices: List<JSONObject>) {
+        val verifiedOrigin = pending.form.origin?.takeIf { verifiedWebsite }
+        val app = appLabel()
+        val source = strings.get(R.string.autofill_source_app, app, pending.form.packageName)
+        (container.getChildAt(0) as TextView).apply {
+            text = strings.get(R.string.autofill_save_credential)
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        (container.getChildAt(1) as TextView).apply {
+            text = if (verifiedOrigin == null) source else
+                "$source\n${strings.get(R.string.autofill_source_website, verifiedOrigin)}"
+            background = getDrawable(R.drawable.passkey_card)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
+        }
+
+        val defaultName = verifiedOrigin?.let { pending.form.domain } ?: app
+        val name = saveField(defaultName, 256, InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
+        val account = saveField(incomingUsername, 32768, InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        val partition = Spinner(this).apply {
+            adapter = ArrayAdapter(this@AutofillActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { it.getString("name") })
+            setSelection(choices.indexOfFirst { it.getString("id") == selectedPartition })
+            minimumHeight = dp(48)
+        }
+        val group = Spinner(this).apply { minimumHeight = dp(48) }
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true }
+        val save = saveButton(R.string.autofill_save_action, primary = true)
+        val update = saveButton(R.string.autofill_update_existing).apply {
+            setOnClickListener {
+                if (!busy) {
+                    updateUsername = account.text.toString()
+                    showAccountPicker()
                 }
-            }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+        val retry = saveButton(R.string.autofill_retry_destination)
+        val cancel = saveButton(android.R.string.cancel).apply { setOnClickListener { backFromSave() } }
+
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addSaveField(R.string.autofill_name, name)
+            addSaveField(R.string.autofill_account, account)
+            addSaveField(R.string.autofill_password, TextView(this@AutofillActivity).apply {
+                text = "••••••••"
+                textSize = 18f
+                contentDescription = strings.get(R.string.autofill_password_hidden)
+                setPadding(0, dp(6), 0, dp(6))
+            })
+            addSaveField(R.string.autofill_save_partition, partition)
+            addSaveField(R.string.autofill_save_group, group)
+            addSpaced(progress, 8)
+            addSpaced(save, 12)
+            addSpaced(update, 8)
+            addSpaced(retry, 8)
+            addSpaced(cancel, 8)
+        }
+        saveForm = form
+        container.addView(form)
+        container.requestFocus()
+
+        var groups = emptyList<JSONObject>()
+        var destinationReady = false
+        var hasExisting = false
+        updateSaveControls = {
+            for (field in listOf(name, account, partition)) field.isEnabled = !busy
+            cancel.isEnabled = !saveWriteInProgress
+            save.isEnabled = destinationReady && !busy
+            save.alpha = if (save.isEnabled) 1f else 0.45f
+            group.isEnabled = destinationReady && !busy && groups.isNotEmpty()
+            update.isEnabled = !busy
+            update.visibility = if (destinationReady && hasExisting) View.VISIBLE else View.GONE
+            retry.visibility = if (!destinationReady && !busy) View.VISIBLE else View.GONE
+            progress.visibility = if (busy) View.VISIBLE else View.GONE
+        }
+
+        fun loadDestination() {
+            val partitionId = selectedPartition
+            destinationReady = false
+            busy = true
+            notice.text = ""
+            var fetchedGroups = emptyList<JSONObject>()
+            var foundExisting = false
+            execute({
+                val result = NativeAgent.call("partition_request", "partition_id" to partitionId,
+                    "request" to JSONObject().put("type", "credential_group_list").put("scope", "login"))
+                val rows = result.getJSONArray("items")
+                fetchedGroups = (0 until rows.length()).map { rows.getJSONObject(it) }
+                foundExisting = runCatching {
+                    val credentials = NativeAgent.call("partition_request", "partition_id" to partitionId,
+                        "request" to JSONObject().put("type", "credential_list").put("limit", 1))
+                    credentials.getJSONArray("items").length() > 0
+                }.getOrDefault(true)
+            }, isCurrent = { partitionId == selectedPartition }) {
+                groups = fetchedGroups
+                hasExisting = foundExisting
+                group.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                    listOf(strings.get(R.string.autofill_ungrouped)) + groups.map { it.getString("name") })
+                destinationReady = true
+                busy = false
+            }
+        }
+
+        partition.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val target = choices[position].getString("id")
+                if (target == selectedPartition) return
+                selectedPartition = target
+                group.adapter = ArrayAdapter(this@AutofillActivity, android.R.layout.simple_spinner_dropdown_item, emptyList<String>())
+                loadDestination()
+            }
+        }
+        retry.setOnClickListener { authenticate(unlockOnly = true) { loadDestination() } }
+        save.setOnClickListener {
+            if (busy || !destinationReady) return@setOnClickListener
+            val partitionId = selectedPartition
+            val title = name.text.toString()
+            val username = account.text.toString()
+            val groupId = groups.getOrNull(group.selectedItemPosition - 1)?.getString("id")
+            notice.text = ""
+            authenticate {
+                if (partitionId != selectedPartition) {
+                    notice.text = strings.get(R.string.autofill_operation_failed)
+                    return@authenticate
+                }
+                writeCredential {
+                    checkTarget()
+                    val request = JSONObject()
+                        .put("type", "credential_save")
+                        .put("request_id", java.util.UUID.randomUUID().toString())
+                        .put("origin", verifiedOrigin.orEmpty())
+                        .put("display_name", title)
+                        .put("username", username)
+                        .put("password", incomingPassword)
+                        .put("group_id", groupId ?: JSONObject.NULL)
+                    NativeAgent.call("partition_request", "partition_id" to partitionId, "request" to request)
+                }
+            }
+        }
+        loadDestination()
+    }
+
+    private fun saveField(value: String, maxLength: Int, variation: Int) = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_TEXT or variation
+        setSingleLine()
+        filters = arrayOf(InputFilter.LengthFilter(maxLength))
+        setText(value)
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        isSaveEnabled = false
+    }
+
+    private fun LinearLayout.addSaveField(label: Int, field: View) {
+        field.id = View.generateViewId()
+        addSpaced(TextView(this@AutofillActivity).apply {
+            text = strings.get(label)
+            labelFor = field.id
+            setTypeface(typeface, Typeface.BOLD)
+        }, 12)
+        addView(field)
+    }
+
+    private fun LinearLayout.addSpaced(child: View, top: Int) {
+        addView(child, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(top) })
+    }
+
+    private fun saveButton(label: Int, primary: Boolean = false) = Button(this).apply {
+        text = strings.get(label)
+        isAllCaps = false
+        minHeight = dp(48)
+        minimumHeight = dp(48)
+        if (primary) {
+            background = getDrawable(R.drawable.passkey_primary)
+            backgroundTintList = null
+            setTextColor(android.graphics.Color.WHITE)
+        }
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+    private fun writeCredential(onFailure: () -> Unit = {}, action: () -> Unit) {
+        saveWriteInProgress = true
+        busy = true
+        execute(action, onFailure = {
+            saveWriteInProgress = false
+            updateSaveControls?.invoke()
+            onFailure()
+        }, complete = ::saved)
     }
 
     private fun saved() {
-        busy = false
-        if (providerCreate != null) setResult(RESULT_OK, Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) })
-        notice.text = strings.get(R.string.autofill_saved)
-        AlertDialog.Builder(this).setMessage(strings.get(R.string.autofill_saved)).setPositiveButton(android.R.string.ok) { _, _ -> finish() }
-            .setOnCancelListener { finish() }.show()
+        if (providerCreate != null) {
+            setResult(RESULT_OK, Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) })
+        } else {
+            Toast.makeText(this, strings.get(R.string.autofill_saved), Toast.LENGTH_SHORT).show()
+        }
+        finish()
     }
 
     override fun onStop() {
