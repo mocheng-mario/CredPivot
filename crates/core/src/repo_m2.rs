@@ -180,9 +180,46 @@ pub fn insert_login_extended_in_partition(
     linked_ssh_key_ids: Option<&[String]>,
     linked_passkey_ids: Option<&[String]>,
 ) -> Result<LoginListRow> {
+    insert_login(conn, partition_id, origin, username, password, display_name,
+        connection_host, linked_totp_id, group_id, website_rules, linked_mfa_ids,
+        password_active_since_ms, linked_ssh_key_ids, linked_passkey_ids, None)
+}
+
+#[cfg(target_os = "android")]
+pub fn save_system_login(
+    conn: &Connection,
+    partition_id: &str,
+    request_id: Uuid,
+    origin: &str,
+    username: &str,
+    password: &str,
+    display_name: &str,
+    group_id: Option<&str>,
+) -> Result<LoginListRow> {
+    insert_login(conn, partition_id, origin, username, password, display_name,
+        "", None, group_id, None, None, None, None, None, Some(request_id))
+}
+
+fn insert_login(
+    conn: &Connection,
+    partition_id: &str,
+    origin: &str,
+    username: &str,
+    password: &str,
+    display_name: &str,
+    connection_host: &str,
+    linked_totp_id: Option<&str>,
+    group_id: Option<&str>,
+    website_rules: Option<&[crate::UriRule]>,
+    linked_mfa_ids: Option<&[String]>,
+    password_active_since_ms: Option<i64>,
+    linked_ssh_key_ids: Option<&[String]>,
+    linked_passkey_ids: Option<&[String]>,
+    request_id: Option<Uuid>,
+) -> Result<LoginListRow> {
     crate::partitions::require(conn, partition_id)?;
     let item_id = Uuid::new_v4().to_string();
-    let cred_id = Uuid::new_v4().to_string();
+    let cred_id = request_id.unwrap_or_else(Uuid::new_v4).to_string();
     let revision = new_revision();
     let ts = now_ms();
     let since = password_active_since_ms.unwrap_or(ts);
@@ -191,6 +228,22 @@ pub fn insert_login_extended_in_partition(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| CoreError::format(e.to_string()))?;
+    if request_id.is_some() {
+        // 将凭据 ID 和本次系统保存绑定。提交后即使缺少回执，重试也只会读取已保存的记录。
+        let existing: Option<bool> = tx.query_row(
+            "SELECT i.trashed=0 AND i.partition_id=?2 AND c.origin=?3 AND c.username=?4
+                AND c.secret=?5 AND c.display_name=?6 AND i.group_id IS ?7
+             FROM login_credentials c JOIN items i ON i.id=c.item_id WHERE c.id=?1",
+            params![cred_id, partition_id, origin, username, password, display_name.trim(), group_id],
+            |row| row.get(0),
+        ).optional()?;
+        if let Some(matches) = existing {
+            if !matches {
+                return Err(CoreError::Conflict);
+            }
+            return get_login_row(&tx, &cred_id);
+        }
+    }
     tx.execute(
         "INSERT INTO items (id, kind, title, trashed, group_id, current_revision, created_at_ms, updated_at_ms, partition_id)
          VALUES (?1, 'login', ?2, 0, ?3, ?4, ?5, ?5, ?6)",

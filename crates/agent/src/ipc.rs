@@ -1355,6 +1355,18 @@ async fn handle_request_inner(
             }
             v.touch_activity();
             let Some(db)=v.db.as_ref() else { return AgentResponse::err("locked","database not attached"); };
+            #[cfg(target_os = "android")]
+            if let Some(id) = request_id.strip_prefix("android-system-save:").filter(|_| peer.from_app) {
+                let Ok(id) = uuid::Uuid::parse_str(id) else {
+                    return AgentResponse::err("bad_args", "invalid Android system save request");
+                };
+                return match credpivot_core::save_system_login(db.conn(), &target, id,
+                    &origin, &username, &password, &display_name, group_id.as_deref().and_then(opt_nonempty)) {
+                    Ok(credential) => AgentResponse::ok(json!({"request_id":request_id,"saved":true,"credential":credential})),
+                    Err(credpivot_core::CoreError::Conflict) => AgentResponse::err("account_changed", "记录已改变，请刷新后重试"),
+                    Err(e) => AgentResponse::err("vault", e.to_string()),
+                };
+            }
             let cred = match credpivot_core::insert_login_extended_in_partition(db.conn(), &target,
                 &origin,
                 &username,

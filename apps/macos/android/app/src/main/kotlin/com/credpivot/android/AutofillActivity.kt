@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.service.autofill.Dataset
 import android.service.autofill.FillResponse
 import android.text.Editable
@@ -26,6 +27,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.security.MessageDigest
 import androidx.credentials.CreatePasswordRequest
 import androidx.credentials.CreatePasswordResponse
@@ -38,6 +40,38 @@ import androidx.credentials.provider.ProviderGetCredentialRequest
 
 /** 独立系统验证页，不把 Flutter 主窗口带到前台，也不通过剪贴板交付密码。 */
 class AutofillActivity : Activity() {
+    private class SaveWrite {
+        private enum class State { QUEUED, RUNNING, CANCELLED }
+
+        private val state = AtomicReference(State.QUEUED)
+        private val main = Handler(Looper.getMainLooper())
+        private var result: Result<Unit>? = null
+        private var observer: ((Result<Unit>) -> Unit)? = null
+
+        val running: Boolean get() = state.get() == State.RUNNING
+        fun start() = state.compareAndSet(State.QUEUED, State.RUNNING)
+        fun cancelQueued() = state.compareAndSet(State.QUEUED, State.CANCELLED)
+
+        fun observe(observer: ((Result<Unit>) -> Unit)?) {
+            this.observer = observer
+            result?.let { observer?.invoke(it) }
+        }
+
+        fun complete(outcome: Result<Unit>) {
+            main.post {
+                result = outcome
+                observer?.invoke(outcome)
+            }
+        }
+    }
+
+    // 跨配置变更只在进程内保留原请求和结果，避免把凭据写入系统保存状态。
+    private data class RetainedSave(
+        val request: AutofillRequests.Pending,
+        val deadline: Long,
+        val write: SaveWrite?,
+    )
+
     private val uiOwner = java.util.UUID.randomUUID().toString()
     private val strings by lazy { AndroidStrings(this) }
     private val worker = Executors.newSingleThreadExecutor()
@@ -64,7 +98,10 @@ class AutofillActivity : Activity() {
     private var saveForm: View? = null
     private var updatePicker: View? = null
     private var updateUsername = ""
-    private var saveWriteInProgress = false
+    private var saveWrite: SaveWrite? = null
+    private val saveWriteInProgress: Boolean get() = saveWrite != null
+    private var deadline = 0L
+    private var stopped = false
     private var searchTask: Runnable? = null
     private var providerCreate: ProviderCreateCredentialRequest? = null
     private var providerGet: ProviderGetCredentialRequest? = null
@@ -102,13 +139,20 @@ class AutofillActivity : Activity() {
             null, null, null, null, port = origin?.port?.takeIf { it > 0 }, secureWebsite = origin?.scheme == "https"), creation != null)
     }
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setResult(RESULT_CANCELED)
-        val request = try { receiveRequest() } catch (_: Exception) { null }
+        val retained = lastNonConfigurationInstance as? RetainedSave
+        val request = try {
+            if (retained != null && intent.hasExtra("request")) retained.request else receiveRequest()
+        } catch (_: Exception) { null }
         if (request == null) { finish(); return }
         pending = request
+        deadline = retained?.deadline ?: (SystemClock.elapsedRealtime() + 120_000)
+        saveWrite = retained?.write?.takeIf { it.running }
+        if (saveWrite == null && requestExpired()) { finish(); return }
         // 系统补入的结构若已切换到别的页面，不能继续使用原来的授权。
         @Suppress("DEPRECATION")
         val structure = intent.getParcelableExtra<android.app.assist.AssistStructure>(AutofillManager.EXTRA_ASSIST_STRUCTURE)
@@ -151,9 +195,16 @@ class AutofillActivity : Activity() {
         val retry = Button(this).apply { text = strings.get(R.string.autofill_unlock); setOnClickListener { unlock() } }
         container.addView(retry)
         container.addView(Button(this).apply { text = strings.get(R.string.autofill_master_password); setOnClickListener { authenticate("password", unlockOnly = true) { showPicker() } } })
-        container.addView(Button(this).apply { text = strings.get(android.R.string.cancel); setOnClickListener { finish() } })
-        unlock()
-        main.postDelayed({ if (active && !isFinishing) finish() }, 120_000)
+        container.addView(Button(this).apply {
+            text = strings.get(android.R.string.cancel)
+            setOnClickListener { if (pending.save) backFromSave() else finish() }
+        })
+        val write = saveWrite
+        if (write == null) unlock() else {
+            busy = true
+            observeSave(write, onFailure = ::unlock)
+        }
+        main.postDelayed(::expireRequest, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
     }
 
     private fun appLabel(): String {
@@ -689,9 +740,11 @@ class AutofillActivity : Activity() {
                 }
                 writeCredential {
                     checkTarget()
+                    val requestId = intent.getStringExtra("request") ?: intent.data?.lastPathSegment
+                        ?: throw AgentFailure("bad_args", strings.get(R.string.autofill_operation_failed))
                     val request = JSONObject()
                         .put("type", "credential_save")
-                        .put("request_id", java.util.UUID.randomUUID().toString())
+                        .put("request_id", "android-system-save:$requestId")
                         .put("origin", verifiedOrigin.orEmpty())
                         .put("display_name", title)
                         .put("username", username)
@@ -742,14 +795,51 @@ class AutofillActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
+    private fun requestExpired() = SystemClock.elapsedRealtime() >= deadline
+
+    private fun expireRequest() {
+        if (!active || isFinishing || !requestExpired()) return
+        saveWrite?.cancelQueued()
+        if (saveWrite?.running == true) return
+        endSession()
+        finish()
+    }
+
     private fun writeCredential(onFailure: () -> Unit = {}, action: () -> Unit) {
-        saveWriteInProgress = true
+        if (!active || isFinishing || saveWriteInProgress) return
+        if (requestExpired()) { expireRequest(); return }
+        val write = SaveWrite()
+        saveWrite = write
         busy = true
-        execute(action, onFailure = {
-            saveWriteInProgress = false
-            updateSaveControls?.invoke()
-            onFailure()
-        }, complete = ::saved)
+        observeSave(write, onFailure)
+        worker.execute {
+            if (write.start()) write.complete(runCatching {
+                check(!requestExpired())
+                action()
+            })
+        }
+    }
+
+    private fun observeSave(write: SaveWrite, onFailure: () -> Unit) {
+        write.observe { outcome ->
+            if (!active || isFinishing || saveWrite !== write) return@observe
+            saveWrite = null
+            write.observe(null)
+            val error = outcome.exceptionOrNull()
+            if (error == null) {
+                saved()
+                endSession()
+            } else if (stopped || requestExpired()) {
+                endSession()
+                finish()
+            } else {
+                busy = false
+                notice.text = if (error is AgentFailure && error.code == "account_changed") error.message
+                    else strings.get(R.string.autofill_operation_failed)
+                (container.parent as? ScrollView)?.smoothScrollTo(0, 0)
+                onFailure()
+            }
+        }
     }
 
     private fun saved() {
@@ -761,25 +851,49 @@ class AutofillActivity : Activity() {
         finish()
     }
 
-    override fun onStop() {
-        super.onStop()
-        NativeAgent.deactivateUiSession(uiOwner)
+    private fun endSession(afterWrite: Boolean = false) {
+        if (!active) return
         active = false; epoch.incrementAndGet(); listGeneration++
+        if (!afterWrite) NativeAgent.deactivateUiSession(uiOwner)
         searchTask?.let(main::removeCallbacks)
         if (::verification.isInitialized) verification.cancelAuthentication()
-        // 结束本页请求；若没有其他 CredPivot 前台页面，再清除共享保险库授权。
-        worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        worker.execute {
+            if (afterWrite) NativeAgent.deactivateUiSession(uiOwner)
+            try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {}
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        stopped = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        stopped = true
+        if (saveWrite?.cancelQueued() == true) {
+            saveWrite?.observe(null)
+            saveWrite = null
+        }
+        if (isChangingConfigurations && ::pending.isInitialized && pending.save && !isFinishing) {
+            saveWrite?.observe(null)
+            return
+        }
+        // 已开始的写入保留授权，直到交付提交结果。尚在排队的请求随页面取消。
+        if (!isFinishing && saveWrite?.running == true) return
+        endSession()
         if (!isFinishing) finish()
     }
 
+    @Suppress("DEPRECATION")
+    override fun onRetainNonConfigurationInstance(): Any? =
+        if (::pending.isInitialized && pending.save) RetainedSave(pending, deadline, saveWrite) else null
+
     override fun onDestroy() {
         // onCreate 中提前结束的页面可能不会经过 onStop。
-        if (active) {
-            active = false; epoch.incrementAndGet()
-            NativeAgent.deactivateUiSession(uiOwner)
-            if (::verification.isInitialized) verification.cancelAuthentication()
-            worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
-        }
+        saveWrite?.observe(null)
+        // 只让已开始的写入完成，旧页面的授权随后由同一个工作队列清除。
+        endSession(afterWrite = isChangingConfigurations && saveWrite?.running == true)
         main.removeCallbacksAndMessages(null); worker.shutdown(); super.onDestroy()
     }
 }
