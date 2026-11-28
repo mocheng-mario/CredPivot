@@ -326,22 +326,60 @@ async fn read_ssh_auth_log(vault: &Mutex<VaultSession>) -> AgentResponse {
     }
 }
 
+impl crate::protocol::AndroidSaveVault {
+    fn matches(&self, vault: &VaultSession) -> bool {
+        vault.vault_dir == self.path && vault.db.as_ref().is_some_and(|db| db.vault_id() == self.id)
+    }
+}
+
+fn android_save_vault_changed() -> AgentResponse {
+    AgentResponse::err("vault_changed", "保险库已切换，请重新发起保存")
+}
+
 pub async fn handle_request(
     st: &mut IpcState,
     req: AgentRequest,
     peer: RequestPeerContext,
 ) -> AgentResponse {
-    let (req, partition) = match req {
+    let (req, partition, save_vault) = match req {
         AgentRequest::PartitionRequest { partition_id, request } => {
             if !peer.from_app { return AgentResponse::err("forbidden","partition scope is App-only"); }
-            let v=st.vault.lock().await;
-            if !v.unlocked { return AgentResponse::err("locked","vault locked"); }
-            let Some(db)=v.db.as_ref() else { return AgentResponse::err("locked","database not attached"); };
-            if let Err(e)=credpivot_core::partitions::require(db.conn(),&partition_id) { return AgentResponse::err("vault",e.to_string().trim_start_matches("invalid format: ")); }
-            (*request,Some(partition_id))
+            (*request, Some(partition_id), None)
         }
-        request => (request,None),
+        AgentRequest::AndroidPasswordSave { vault, partition_id, request } => {
+            if !cfg!(target_os = "android") || !peer.from_app {
+                return AgentResponse::err("forbidden", "Android system save is App-only");
+            }
+            let allowed = match request.as_ref() {
+                AgentRequest::VaultManage { action: credpivot_core::VaultAction::PartitionList }
+                | AgentRequest::CredentialSuggest { .. } => partition_id.is_none(),
+                AgentRequest::CredentialGroupList { scope } => partition_id.is_some() && scope == "login",
+                AgentRequest::CredentialList { .. }
+                | AgentRequest::AppAutofillLogin { expected_revision: None, .. }
+                | AgentRequest::AppCredentialPasswordUpdate { .. } => partition_id.is_some(),
+                AgentRequest::CredentialSave { request_id, .. } => {
+                    partition_id.is_some() && request_id.starts_with("android-system-save:")
+                }
+                _ => false,
+            };
+            if !allowed { return AgentResponse::err("bad_args", "invalid Android system save request"); }
+            (*request, partition_id, Some(vault))
+        }
+        request => (request, None, None),
     };
+    if partition.is_some() || save_vault.is_some() {
+        let v = st.vault.lock().await;
+        if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
+        let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "database not attached"); };
+        if save_vault.as_ref().is_some_and(|expected| !expected.matches(&v)) {
+            return android_save_vault_changed();
+        }
+        if let Some(partition) = partition.as_deref() {
+            if let Err(e) = credpivot_core::partitions::require(db.conn(), partition) {
+                return AgentResponse::err("vault", e.to_string().trim_start_matches("invalid format: "));
+            }
+        }
+    }
     let moving_partition=matches!(&req,AgentRequest::VaultManage {action:credpivot_core::VaultAction::PartitionMoveApply {..}});
     let operation = req.operation();
     {
@@ -371,7 +409,7 @@ pub async fn handle_request(
             | credpivot_core::VaultAction::PartitionCreate {..} | credpivot_core::VaultAction::PartitionRename {..}
             | credpivot_core::VaultAction::PartitionDelete {..} | credpivot_core::VaultAction::PartitionReorder {..}
             | credpivot_core::VaultAction::PartitionMoveApply {..} | credpivot_core::VaultAction::GroupRename {..}));
-    let mut response = handle_request_inner(st, req, peer, partition.as_deref()).await;
+    let mut response = handle_request_inner(st, req, peer, partition.as_deref(), save_vault.as_ref()).await;
     if let AgentResponse::Ok {payload,..}=&mut response {
         let v=st.vault.lock().await;
         if let Some(db)=v.db.as_ref() {
@@ -465,6 +503,7 @@ async fn handle_request_inner(
     req: AgentRequest,
     peer: RequestPeerContext,
     partition: Option<&str>,
+    save_vault: Option<&crate::protocol::AndroidSaveVault>,
 ) -> AgentResponse {
     if st.shutting_down {
         return AgentResponse::err("shutting_down", "agent is shutting down");
@@ -573,7 +612,8 @@ async fn handle_request_inner(
         request @ (AgentRequest::BrowserClipboardCopy { .. } | AgentRequest::BrowserClipboardStatus { .. }
             | AgentRequest::BrowserClipboardTake | AgentRequest::BrowserClipboardDone { .. }) =>
             crate::browser_clipboard::handle(request, peer),
-        AgentRequest::PartitionRequest {..} => AgentResponse::err("bad_args","nested partition scope is not supported"),
+        AgentRequest::PartitionRequest { .. } | AgentRequest::AndroidPasswordSave { .. } =>
+            AgentResponse::err("bad_args", "nested partition scope is not supported"),
         request @ (AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
             | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
             | AgentRequest::SyncPreviewPage { .. }
@@ -1353,16 +1393,20 @@ async fn handle_request_inner(
             if !v.unlocked {
                 return AgentResponse::err("locked", "vault locked");
             }
+            if save_vault.is_some_and(|expected| !expected.matches(&v)) {
+                return android_save_vault_changed();
+            }
             v.touch_activity();
             let Some(db)=v.db.as_ref() else { return AgentResponse::err("locked","database not attached"); };
             #[cfg(target_os = "android")]
             if let Some(id) = request_id.strip_prefix("android-system-save:").filter(|_| peer.from_app) {
+                if save_vault.is_none() { return AgentResponse::err("bad_args", "missing Android system save target"); }
                 let Ok(id) = uuid::Uuid::parse_str(id) else {
                     return AgentResponse::err("bad_args", "invalid Android system save request");
                 };
                 return match credpivot_core::save_system_login(db.conn(), &target, id,
                     &origin, &username, &password, &display_name, group_id.as_deref().and_then(opt_nonempty)) {
-                    Ok(credential) => AgentResponse::ok(json!({"request_id":request_id,"saved":true,"credential":credential})),
+                    Ok(_) => AgentResponse::ok(json!({"request_id":request_id,"saved":true})),
                     Err(credpivot_core::CoreError::Conflict) => AgentResponse::err("account_changed", "记录已改变，请刷新后重试"),
                     Err(e) => AgentResponse::err("vault", e.to_string()),
                 };
@@ -1428,7 +1472,19 @@ async fn handle_request_inner(
         AgentRequest::AppCredentialPasswordUpdate { credential_id, expected_revision, username, password } => {
             let mut v = st.vault.lock().await;
             let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "vault locked"); };
-            match credpivot_core::update_login_from_browser(db.conn(), &credential_id, &expected_revision, &username, &password) {
+            let updated = if let Some(expected) = save_vault {
+                if !expected.matches(&v) { return android_save_vault_changed(); }
+                let Some(partition) = partition else { return AgentResponse::err("bad_args", "missing save partition"); };
+                credpivot_core::update_login_password_in_partition(
+                    db.conn(), partition, &credential_id, &expected_revision, &username, &password,
+                )
+            } else {
+                if cfg!(target_os = "android") {
+                    return AgentResponse::err("bad_args", "missing Android system save target");
+                }
+                credpivot_core::update_login_from_browser(db.conn(), &credential_id, &expected_revision, &username, &password)
+            };
+            match updated {
                 Ok(()) => { v.touch_activity(); AgentResponse::ok(json!({"updated":true})) },
                 Err(credpivot_core::CoreError::Conflict) => AgentResponse::err("conflict", "记录已改变，请刷新后重试"),
                 Err(_) => AgentResponse::err("vault", "密码更新失败"),

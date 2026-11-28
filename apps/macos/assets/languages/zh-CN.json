@@ -16774,6 +16774,24 @@
         "AndroidStrings.kt"
       ]
     },
+    "android.native.autofillReselectDestination": {
+      "source": "原选择已不可用，请重新选择",
+      "translation": "原选择已不可用，请重新选择",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.autofillVaultChanged": {
+      "source": "保险库已切换，请重新发起保存。",
+      "translation": "保险库已切换，请重新发起保存。",
+      "description": "Android system credential interface.",
+      "placeholders": {},
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
     "android.native.autofillNoUpdateResults": {
       "source": "没有找到匹配账号。",
       "translation": "没有找到匹配账号。",

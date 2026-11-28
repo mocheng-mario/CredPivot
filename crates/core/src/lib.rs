@@ -97,6 +97,7 @@ mod credential_management;
 mod website_rules;
 pub use website_rules::{browser_mfa_accounts, browser_mfa_allowed, browser_mfa_candidates, mfa_matches_origin, credential_matches_origin, credential_website_rules};
 pub use credential_management::UriRule;
+pub use credential_management::update_login_password_in_partition;
 pub use credential_management::{VaultAction, manage_credentials, export_logical_json, update_login_from_browser, browser_password_check, credential_origins, browser_login_candidates, record_credential_use};
 mod ssh_transfer;
 pub mod ssh_git;

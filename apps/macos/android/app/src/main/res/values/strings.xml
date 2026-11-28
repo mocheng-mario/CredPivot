@@ -55,6 +55,8 @@
     <string name="autofill_update_existing">更新已有账号</string>
     <string name="autofill_no_update_results">没有找到匹配账号。</string>
     <string name="autofill_retry_destination">重新加载保存位置</string>
+    <string name="autofill_reselect_destination">原选择已不可用，请重新选择</string>
+    <string name="autofill_vault_changed">保险库已切换，请重新发起保存。</string>
     <string name="autofill_back_to_save">返回保存表单</string>
     <string name="autofill_target">应用：%1$s\n包名：%2$s\n页面声明的网站：%3$s</string>
     <string name="autofill_native_target">无（原生应用）</string>

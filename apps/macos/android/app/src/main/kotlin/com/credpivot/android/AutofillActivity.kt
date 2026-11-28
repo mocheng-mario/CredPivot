@@ -27,7 +27,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import java.security.MessageDigest
 import androidx.credentials.CreatePasswordRequest
 import androidx.credentials.CreatePasswordResponse
@@ -35,43 +34,10 @@ import androidx.credentials.GetCredentialResponse
 import androidx.credentials.GetPasswordOption
 import androidx.credentials.PasswordCredential
 import androidx.credentials.provider.PendingIntentHandler
-import androidx.credentials.provider.ProviderCreateCredentialRequest
 import androidx.credentials.provider.ProviderGetCredentialRequest
 
 /** 独立系统验证页，不把 Flutter 主窗口带到前台，也不通过剪贴板交付密码。 */
 class AutofillActivity : Activity() {
-    private class SaveWrite {
-        private enum class State { QUEUED, RUNNING, CANCELLED }
-
-        private val state = AtomicReference(State.QUEUED)
-        private val main = Handler(Looper.getMainLooper())
-        private var result: Result<Unit>? = null
-        private var observer: ((Result<Unit>) -> Unit)? = null
-
-        val running: Boolean get() = state.get() == State.RUNNING
-        fun start() = state.compareAndSet(State.QUEUED, State.RUNNING)
-        fun cancelQueued() = state.compareAndSet(State.QUEUED, State.CANCELLED)
-
-        fun observe(observer: ((Result<Unit>) -> Unit)?) {
-            this.observer = observer
-            result?.let { observer?.invoke(it) }
-        }
-
-        fun complete(outcome: Result<Unit>) {
-            main.post {
-                result = outcome
-                observer?.invoke(outcome)
-            }
-        }
-    }
-
-    // 跨配置变更只在进程内保留原请求和结果，避免把凭据写入系统保存状态。
-    private data class RetainedSave(
-        val request: AutofillRequests.Pending,
-        val deadline: Long,
-        val write: SaveWrite?,
-    )
-
     private val uiOwner = java.util.UUID.randomUUID().toString()
     private val strings by lazy { AndroidStrings(this) }
     private val worker = Executors.newSingleThreadExecutor()
@@ -96,33 +62,38 @@ class AutofillActivity : Activity() {
         }
     private var updateSaveControls: (() -> Unit)? = null
     private var saveForm: View? = null
+    private var destinationDialog: AlertDialog? = null
     private var updatePicker: View? = null
-    private var updateUsername = ""
-    private var saveWrite: SaveWrite? = null
-    private val saveWriteInProgress: Boolean get() = saveWrite != null
-    private var deadline = 0L
+    private var systemSave: SystemPasswordSave? = null
     private var stopped = false
     private var searchTask: Runnable? = null
-    private var providerCreate: ProviderCreateCredentialRequest? = null
     private var providerGet: ProviderGetCredentialRequest? = null
-    private var submittedUsername = ""
-    private var submittedPassword = ""
     private var allowedUsers = emptySet<String>()
     private var callerFingerprint: String? = null
     private var systemCallerFingerprint: String? = null
     private var verifiedWebsite = false
     private var manualSelection = false
-    private val incomingUsername: String get() = if (providerCreate != null) submittedUsername else pending.form.username?.value.orEmpty()
-    private val incomingPassword: String get() = if (providerCreate != null) submittedPassword else pending.form.savedPassword
+    private val currentPartition: String get() = systemSave?.draft?.partitionId ?: selectedPartition
+
+    private fun bindSave(save: SystemPasswordSave): Boolean {
+        if (!save.attach(uiOwner)) return false
+        systemSave = save
+        return true
+    }
 
     private fun receiveRequest(): AutofillRequests.Pending? {
-        intent.getStringExtra("request")?.let { return AutofillRequests.take(it) }
+        intent.getStringExtra("request")?.let { token ->
+            val request = AutofillRequests.take(token) ?: return null
+            if (request.save && !bindSave(SystemPasswordSave.open(request, token))) return null
+            return request
+        }
         if (android.os.Build.VERSION.SDK_INT < 34) return null
         val creation = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)
+        val password = if (creation != null) {
+            (creation.callingRequest as? CreatePasswordRequest)?.takeIf { it.id.length <= 32768 && it.password.length <= 32768 }
+                ?: return null
+        } else null
         val info = if (creation != null) {
-            val request = creation.callingRequest as? CreatePasswordRequest ?: return null
-            if (request.id.length > 32768 || request.password.length > 32768) return null
-            providerCreate = creation; submittedUsername = request.id; submittedPassword = request.password
             creation.callingAppInfo
         } else {
             val retrieval = PendingIntentHandler.retrieveProviderGetCredentialRequest(intent) ?: return null
@@ -135,8 +106,14 @@ class AutofillActivity : Activity() {
         systemCallerFingerprint = info.signingInfo.apkContentsSigners.singleOrNull()?.let {
             PasskeyCaller.fingerprint(MessageDigest.getInstance("SHA-256").digest(it.toByteArray()))
         }
-        return AutofillRequests.Pending(AutofillForm(info.packageName, origin?.host, origin?.scheme ?: "https",
+        val request = AutofillRequests.Pending(AutofillForm(info.packageName, origin?.host, origin?.scheme ?: "https",
             null, null, null, null, port = origin?.port?.takeIf { it > 0 }, secureWebsite = origin?.scheme == "https"), creation != null)
+        if (password != null) {
+            val id = intent.data?.lastPathSegment ?: return null
+            val provider = SystemPasswordSave.ProviderPassword(password.id, password.password, systemCallerFingerprint)
+            if (!bindSave(SystemPasswordSave.open(request, id, provider))) return null
+        }
+        return request
     }
 
     @Suppress("DEPRECATION")
@@ -144,23 +121,34 @@ class AutofillActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setResult(RESULT_CANCELED)
-        val retained = lastNonConfigurationInstance as? RetainedSave
-        val request = try {
-            if (retained != null && intent.hasExtra("request")) retained.request else receiveRequest()
-        } catch (_: Exception) { null }
+        val id = intent.getStringExtra("request")
+            ?: intent.data?.lastPathSegment?.takeIf { intent.action == "password_create" }
+        val recovered = id?.let { SystemPasswordSave.find(it) }
+        if (recovered != null) {
+            if (!bindSave(recovered)) { finish(); return }
+            if (recovered.original == null) {
+                observeSave(recovered) {}
+                return
+            }
+        } else if (savedInstanceState != null && intent.action == "password_create") {
+            finish(); return
+        }
+        val request = try { recovered?.original ?: receiveRequest() } catch (_: Exception) { null }
         if (request == null) { finish(); return }
         pending = request
-        deadline = retained?.deadline ?: (SystemClock.elapsedRealtime() + 120_000)
-        saveWrite = retained?.write?.takeIf { it.running }
-        if (saveWrite == null && requestExpired()) { finish(); return }
-        // 系统补入的结构若已切换到别的页面，不能继续使用原来的授权。
-        @Suppress("DEPRECATION")
-        val structure = intent.getParcelableExtra<android.app.assist.AssistStructure>(AutofillManager.EXTRA_ASSIST_STRUCTURE)
-        if (structure != null && providerGet == null && providerCreate == null) {
-            val current = AutofillForm.parse(structure)
-            if (current == null || current.packageName != pending.form.packageName || current.origin != pending.form.origin ||
-                current.secureWebsite != pending.form.secureWebsite || current.ids.toSet() != pending.form.ids.toSet()) {
-                finish(); return
+        val save = systemSave
+        val fillDeadline = SystemClock.elapsedRealtime() + 120_000
+        if (save?.expired == true && !save.awaitingResult) { save.close(); finish(); return }
+        if (save?.fromProvider == true) systemCallerFingerprint = save.fingerprint
+        // 已提交的请求只接续回执，编辑中的请求仍校验系统补入的表单。
+        if (recovered?.awaitingResult != true) {
+            val structure = intent.getParcelableExtra<android.app.assist.AssistStructure>(AutofillManager.EXTRA_ASSIST_STRUCTURE)
+            if (structure != null && providerGet == null && save?.fromProvider != true) {
+                val current = AutofillForm.parse(structure)
+                if (current == null || current.packageName != pending.form.packageName || current.origin != pending.form.origin ||
+                    current.secureWebsite != pending.form.secureWebsite || current.ids.toSet() != pending.form.ids.toSet()) {
+                    finish(); return
+                }
             }
         }
         NativeAgent.activateUiSession(uiOwner)
@@ -199,12 +187,15 @@ class AutofillActivity : Activity() {
             text = strings.get(android.R.string.cancel)
             setOnClickListener { if (pending.save) backFromSave() else finish() }
         })
-        val write = saveWrite
-        if (write == null) unlock() else {
+        if (save?.awaitingResult != true) unlock() else {
             busy = true
-            observeSave(write, onFailure = ::unlock)
+            observeSave(save, onFailure = ::unlock)
         }
-        main.postDelayed(::expireRequest, (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+        if (save == null) {
+            main.postDelayed({ if (active && !isFinishing) finish() }, (fillDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+        } else {
+            main.postDelayed(::expireSave, save.remainingMs)
+        }
     }
 
     private fun appLabel(): String {
@@ -230,10 +221,11 @@ class AutofillActivity : Activity() {
         }
     }
 
-    private fun verifyTarget() {
+    private fun verifyTarget(saveTarget: SystemPasswordSave.Target?) {
         val form = pending.form
         val fingerprint = currentFingerprint()
-        if ((callerFingerprint != null && callerFingerprint != fingerprint) ||
+        if ((saveTarget != null && saveTarget.fingerprint != fingerprint) ||
+            (callerFingerprint != null && callerFingerprint != fingerprint) ||
             (systemCallerFingerprint != null && systemCallerFingerprint != fingerprint))
             throw AgentFailure("account_changed", strings.get(R.string.autofill_target_changed))
         callerFingerprint = fingerprint
@@ -246,9 +238,9 @@ class AutofillActivity : Activity() {
                 runCatching { PasskeyCaller.verifyAssetLinks(domain, form.packageName, fingerprint, 3000) }.isSuccess)
     }
 
-    private fun checkTarget() {
-        val fingerprint = callerFingerprint
-        if (fingerprint != null && currentFingerprint() != fingerprint)
+    private fun checkTarget(saveTarget: SystemPasswordSave.Target? = null) {
+        val fingerprint = if (saveTarget == null) callerFingerprint else saveTarget.fingerprint
+        if ((saveTarget != null || fingerprint != null) && currentFingerprint() != fingerprint)
             throw AgentFailure("account_changed", strings.get(R.string.autofill_target_changed))
     }
 
@@ -267,6 +259,10 @@ class AutofillActivity : Activity() {
                 main.post { if (active && !isFinishing && generation == epoch.get() && isCurrent()) complete() }
             } catch (error: Exception) {
                 main.post { if (active && !isFinishing && generation == epoch.get() && isCurrent()) {
+                    if (pending.save && error is AgentFailure && error.code == "vault_changed") {
+                        finishChangedVault()
+                        return@post
+                    }
                     busy = false
                     notice.text = if (error is AgentFailure && error.code in listOf("otp_fields", "account_changed")) error.message
                         else strings.get(R.string.autofill_operation_failed)
@@ -284,6 +280,7 @@ class AutofillActivity : Activity() {
         complete: () -> Unit,
     ) {
         if (busy || !active || isFinishing) return
+        if (systemSave?.expired == true) { expireSave(); return }
         busy = true
         val callback = object : MethodChannel.Result {
             override fun success(value: Any?) {
@@ -313,21 +310,27 @@ class AutofillActivity : Activity() {
 
     private fun unlock() = authenticate(unlockOnly = true) { showPicker() }
 
-    private fun autofillLogin(partition: String, id: String, revision: String? = null): JSONObject =
-        NativeAgent.call("partition_request", "partition_id" to partition, "request" to JSONObject()
+    private fun readTarget(vault: SystemPasswordSave.Vault?, partition: String?, request: JSONObject): JSONObject = when {
+        vault != null -> NativeAgent.readPasswordSave(vault, partition, request)
+        partition != null -> NativeAgent.call("partition_request", "partition_id" to partition, "request" to request)
+        else -> NativeAgent.call(request)
+    }
+
+    private fun autofillLogin(partition: String, id: String, revision: String? = null, vault: SystemPasswordSave.Vault? = null): JSONObject =
+        readTarget(vault, partition, JSONObject()
             .put("type", "app_autofill_login").put("credential_id", id).put("expected_revision", revision))
 
-    private fun selectionKey(): String? {
+    private fun selectionKey(vaultId: String? = null): String? {
         val form = pending.form
         val fingerprint = callerFingerprint ?: return null
-        val vault = NativeAgent.call("status").getString("vault_id")
+        val vault = vaultId ?: NativeAgent.call("status").getString("vault_id")
         val input = "$vault\n${form.packageName}\n$fingerprint\n${form.origin.orEmpty()}".toByteArray()
         return "autofill-" + java.security.MessageDigest.getInstance("SHA-256").digest(input).joinToString("") { "%02x".format(it) }
     }
 
-    private fun selection(): JSONObject {
+    private fun selection(vaultId: String? = null): JSONObject {
         return try {
-            val bytes = secure.read(selectionKey() ?: return JSONObject()) ?: return JSONObject()
+            val bytes = secure.read(selectionKey(vaultId) ?: return JSONObject()) ?: return JSONObject()
             try { JSONObject(bytes.toString(Charsets.UTF_8)) } finally { bytes.fill(0) }
         } catch (_: Exception) { JSONObject() }
     }
@@ -343,24 +346,38 @@ class AutofillActivity : Activity() {
 
     private fun showPicker() {
         busy = true
+        val save = systemSave
+        var target = save?.target
         var choices = emptyList<JSONObject>()
         var previous = ""
         execute({
-            verifyTarget()
-            val partitions = NativeAgent.call("vault_manage", "action" to JSONObject().put("action", "partition_list"))
+            verifyTarget(target)
+            if (save != null && target == null) {
+                target = SystemPasswordSave.Target(NativeAgent.passwordSaveVault(), callerFingerprint)
+            }
+            val vault = target?.vault
+            val partitions = readTarget(vault, null, JSONObject().put("type", "vault_manage")
+                .put("action", JSONObject().put("action", "partition_list")))
                 .getJSONArray("partitions")
             choices = (0 until partitions.length()).map { partitions.getJSONObject(it) }
-            previous = selection().optString("partition")
+            previous = selection(vault?.id).optString("partition")
         }) {
             if (choices.isEmpty()) {
                 busy = false
                 if (pending.save) notice.text = strings.get(R.string.autofill_operation_failed)
                 return@execute
             }
-            if (previous.isNotEmpty() && !::rows.isInitialized) selectedPartition = previous
-            if (choices.none { it.optString("id") == selectedPartition }) selectedPartition = choices.first().getString("id")
             container.removeViews(3, container.childCount - 3)
-            if (pending.save) showSaveForm(choices) else showAccountPicker(choices)
+            if (save != null) {
+                save.target = checkNotNull(target)
+                val preferred = previous.ifEmpty { selectedPartition }
+                val initialPartition = choices.firstOrNull { it.getString("id") == preferred } ?: choices.first()
+                showSaveForm(choices, initialPartition.getString("id"))
+            } else {
+                if (previous.isNotEmpty() && !::rows.isInitialized) selectedPartition = previous
+                if (choices.none { it.optString("id") == selectedPartition }) selectedPartition = choices.first().getString("id")
+                showAccountPicker(choices)
+            }
         }
     }
 
@@ -435,7 +452,6 @@ class AutofillActivity : Activity() {
         searchTask?.let(main::removeCallbacks)
         container.removeView(picker)
         updatePicker = null
-        updateUsername = ""
         query = ""
         offset = 0
         manualSelection = false
@@ -450,7 +466,7 @@ class AutofillActivity : Activity() {
 
     private fun backFromSave() {
         if (updatePicker != null) closeUpdatePicker()
-        else if (!saveWriteInProgress) finish()
+        else if (systemSave?.awaitingResult != true) finish()
     }
 
     private fun restoreUpdateRows() {
@@ -464,13 +480,13 @@ class AutofillActivity : Activity() {
         if (pending.save && (busy || updatePicker == null)) return
         rows.removeAllViews()
         val generation = ++listGeneration
-        val partition = selectedPartition; val search = query; val pageOffset = offset; val totp = otpMode
+        val partition = currentPartition; val search = query; val pageOffset = offset; val totp = otpMode
+        val vault = systemSave?.target?.vault
         val manual = manualSelection
         var items = emptyList<JSONObject>()
         var fetchedCount = 0
         execute({
-            val result = NativeAgent.call("partition_request", "partition_id" to partition,
-                "request" to JSONObject().put("type", if (totp) "totp_list" else "credential_list")
+            val result = readTarget(vault, partition, JSONObject().put("type", if (totp) "totp_list" else "credential_list")
                     .put("query", search).put("limit", 100).put("offset", pageOffset))
             val array = result.optJSONArray("items") ?: JSONArray()
             // 后续账号过滤或插入网站推荐会改变展示数量，分页必须以原始页为准。
@@ -479,10 +495,11 @@ class AutofillActivity : Activity() {
             if (totp) items = items.filter { "${it.optString("issuer")} ${it.optString("account")}".contains(search, true) }
             val domain = pending.form.domain
             if (verifiedWebsite && domain != null) {
-                val remembered = selection().takeIf { it.optString("partition") == partition }?.optString("login").orEmpty()
+                val remembered = selection(vault?.id).takeIf { it.optString("partition") == partition }?.optString("login").orEmpty()
                 val suggestion = try {
-                    NativeAgent.call(if (totp) "browser_mfa_suggest" else "credential_suggest", "origin" to pending.form.origin,
-                        "credential_id" to (if (totp) remembered else ""), "include_other_matches" to remembered.isEmpty())
+                    readTarget(vault, null, JSONObject().put("type", if (totp) "browser_mfa_suggest" else "credential_suggest")
+                        .put("origin", pending.form.origin).put("credential_id", if (totp) remembered else "")
+                        .put("include_other_matches", remembered.isEmpty()))
                 } catch (error: AgentFailure) {
                     if (!totp || remembered.isEmpty() || error.code == "locked") throw error
                     // 账号删除、迁移或网站规则修改后，旧记忆不能阻断独立 MFA。
@@ -500,11 +517,11 @@ class AutofillActivity : Activity() {
                     items = emptyList()
                 }
             } else if (!manual) {
-                val binding = if (domain == null && !totp) selection() else JSONObject()
+                val binding = if (domain == null && !totp) selection(vault?.id) else JSONObject()
                 val id = binding.takeIf { it.optString("partition") == partition }?.optString("login").orEmpty()
                 items = if (id.isEmpty()) emptyList() else {
                     try {
-                        val item = autofillLogin(partition, id).getJSONObject("item")
+                        val item = autofillLogin(partition, id, vault = vault).getJSONObject("item")
                         listOf(item).filter { search.isBlank() || "${it.optString("title")} ${it.optString("username")}".contains(search, true) }
                     } catch (error: AgentFailure) {
                         if (error.code != "account_changed") throw error
@@ -513,7 +530,7 @@ class AutofillActivity : Activity() {
                 }
             }
             if (providerGet != null && allowedUsers.isNotEmpty()) items = items.filter { it.optString("username") in allowedUsers }
-        }, isCurrent = { generation == listGeneration && (!pending.save || !busy) }) {
+        }, isCurrent = { generation == listGeneration && (!pending.save || (!busy && partition == currentPartition)) }) {
             rows.removeAllViews()
             if (!keepNotice) notice.text = strings.get(
                 if (verifiedWebsite && !manual) R.string.autofill_verified_target else R.string.autofill_manual_notice)
@@ -537,15 +554,15 @@ class AutofillActivity : Activity() {
 
     private fun confirmSelection(item: JSONObject, totp: Boolean) {
         if (busy) return
-        val partitionAtSelection = selectedPartition
+        val partitionAtSelection = currentPartition
+        val save = systemSave
         val title = if (totp) "${item.optString("issuer")} · ${item.optString("account")}" else
             "${item.optString("title", item.optString("display_name", item.optString("origin")))} · ${item.optString("username")}"
         // 仅在系统未提供账号且表单值未变时保留已有账号。
-        val submitted = when {
-            !pending.save -> ""
-            updateUsername.isBlank() && updateUsername == incomingUsername -> item.optString("username")
-            else -> updateUsername
-        }
+        val submitted = save?.let {
+            val username = it.draft?.username ?: it.username
+            if (username.isBlank() && username == it.username) item.optString("username") else username
+        }.orEmpty()
         val confirmation = strings.get(R.string.autofill_confirm, title, targetDescription()) +
             (if (!verifiedWebsite || manualSelection) "\n\n" + strings.get(R.string.autofill_manual_notice) else "") +
             if (pending.save) "\n" + strings.get(R.string.autofill_submitted_account, submitted) else ""
@@ -556,14 +573,14 @@ class AutofillActivity : Activity() {
             .setMessage(confirmation).apply { if (bindNative != null) setView(bindNative) }
             .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok) { _, _ ->
                 authenticate(onFailure = { if (pending.save) restoreUpdateRows() }) {
-                    if (partitionAtSelection != selectedPartition) { notice.text = strings.get(R.string.autofill_operation_failed); return@authenticate }
-                    if (pending.save) {
-                        writeCredential(onFailure = ::restoreUpdateRows) {
-                            checkTarget()
-                            NativeAgent.call("app_credential_password_update", "credential_id" to item.getString("id"),
-                                "expected_revision" to item.getString("current_revision"),
-                                "username" to submitted,
-                                "password" to incomingPassword)
+                    if (partitionAtSelection != currentPartition) { notice.text = strings.get(R.string.autofill_operation_failed); return@authenticate }
+                    if (save != null) {
+                        writeCredential(partitionAtSelection, onFailure = ::restoreUpdateRows) { password ->
+                            JSONObject().put("type", "app_credential_password_update")
+                                .put("credential_id", item.getString("id"))
+                                .put("expected_revision", item.getString("current_revision"))
+                                .put("username", submitted)
+                                .put("password", password)
                         }
                     } else {
                         busy = true
@@ -613,7 +630,11 @@ class AutofillActivity : Activity() {
         }
     }
 
-    private fun showSaveForm(choices: List<JSONObject>) {
+    private data class DestinationChoice(val id: String?, val name: String)
+
+    private fun showSaveForm(choices: List<JSONObject>, initialPartition: String) {
+        val request = systemSave ?: return
+        val vault = checkNotNull(request.target).vault
         val verifiedOrigin = pending.form.origin?.takeIf { verifiedWebsite }
         val app = appLabel()
         val source = strings.get(R.string.autofill_source_app, app, pending.form.packageName)
@@ -630,24 +651,16 @@ class AutofillActivity : Activity() {
         }
 
         val defaultName = verifiedOrigin?.let { pending.form.domain } ?: app
-        val name = saveField(defaultName, 256, InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
-        val account = saveField(incomingUsername, 32768, InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        val partition = Spinner(this).apply {
-            adapter = ArrayAdapter(this@AutofillActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { it.getString("name") })
-            setSelection(choices.indexOfFirst { it.getString("id") == selectedPartition })
-            minimumHeight = dp(48)
-        }
-        val group = Spinner(this).apply { minimumHeight = dp(48) }
+        val draft = request.draft ?: SystemPasswordSave.Draft(defaultName, request.username, initialPartition)
+            .also { request.draft = it }
+        val name = saveField(draft.name, 256, InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) { if (active) draft.name = it }
+        val account = saveField(draft.username, 32768, InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) { if (active) draft.username = it }
+        val partitions = choices.map { DestinationChoice(it.getString("id"), it.getString("name")) }
+        val partition = saveButton(R.string.autofill_save_partition)
+        val group = saveButton(R.string.autofill_save_group)
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true }
         val save = saveButton(R.string.autofill_save_action, primary = true)
-        val update = saveButton(R.string.autofill_update_existing).apply {
-            setOnClickListener {
-                if (!busy) {
-                    updateUsername = account.text.toString()
-                    showAccountPicker()
-                }
-            }
-        }
+        val update = saveButton(R.string.autofill_update_existing)
         val retry = saveButton(R.string.autofill_retry_destination)
         val cancel = saveButton(android.R.string.cancel).apply { setOnClickListener { backFromSave() } }
 
@@ -673,95 +686,130 @@ class AutofillActivity : Activity() {
         container.addView(form)
         container.requestFocus()
 
-        var groups = emptyList<JSONObject>()
-        var destinationReady = false
+        var groups = emptyList<DestinationChoice>()
+        var loadedPartition: String? = null
         var hasExisting = false
+        fun validPartition() = partitions.any { it.id == draft.partitionId }
+        fun destinationReady() = loadedPartition == draft.partitionId
+        fun validGroup() = groups.any { it.id == draft.groupId }
         updateSaveControls = {
+            val ready = destinationReady()
+            val reselect = strings.get(R.string.autofill_reselect_destination)
+            partition.text = partitions.firstOrNull { it.id == draft.partitionId }?.name ?: reselect
+            group.text = if (ready) groups.firstOrNull { it.id == draft.groupId }?.name ?: reselect
+                else strings.get(R.string.autofill_save_group)
             for (field in listOf(name, account, partition)) field.isEnabled = !busy
-            cancel.isEnabled = !saveWriteInProgress
-            save.isEnabled = destinationReady && !busy
+            cancel.isEnabled = !request.awaitingResult
+            save.isEnabled = ready && validGroup() && !busy
             save.alpha = if (save.isEnabled) 1f else 0.45f
-            group.isEnabled = destinationReady && !busy && groups.isNotEmpty()
+            group.isEnabled = ready && !busy && (groups.size > 1 || !validGroup())
             update.isEnabled = !busy
-            update.visibility = if (destinationReady && hasExisting) View.VISIBLE else View.GONE
-            retry.visibility = if (!destinationReady && !busy) View.VISIBLE else View.GONE
+            update.visibility = if (ready && hasExisting) View.VISIBLE else View.GONE
+            retry.visibility = if (!ready && validPartition() && !busy) View.VISIBLE else View.GONE
             progress.visibility = if (busy) View.VISIBLE else View.GONE
         }
 
         fun loadDestination() {
-            val partitionId = selectedPartition
-            destinationReady = false
+            val partitionId = draft.partitionId
+            loadedPartition = null
+            if (!validPartition()) {
+                busy = false
+                return
+            }
             busy = true
             notice.text = ""
             var fetchedGroups = emptyList<JSONObject>()
             var foundExisting = false
             execute({
-                val result = NativeAgent.call("partition_request", "partition_id" to partitionId,
-                    "request" to JSONObject().put("type", "credential_group_list").put("scope", "login"))
+                val result = readTarget(vault, partitionId, JSONObject().put("type", "credential_group_list").put("scope", "login"))
                 val rows = result.getJSONArray("items")
                 fetchedGroups = (0 until rows.length()).map { rows.getJSONObject(it) }
                 foundExisting = runCatching {
-                    val credentials = NativeAgent.call("partition_request", "partition_id" to partitionId,
-                        "request" to JSONObject().put("type", "credential_list").put("limit", 1))
+                    val credentials = readTarget(vault, partitionId, JSONObject().put("type", "credential_list").put("limit", 1))
                     credentials.getJSONArray("items").length() > 0
-                }.getOrDefault(true)
-            }, isCurrent = { partitionId == selectedPartition }) {
-                groups = fetchedGroups
+                }.getOrElse {
+                    if (it is AgentFailure && it.code == "vault_changed") throw it
+                    true
+                }
+            }, isCurrent = { partitionId == draft.partitionId }) {
+                groups = listOf(DestinationChoice(null, strings.get(R.string.autofill_ungrouped))) +
+                    fetchedGroups.map { DestinationChoice(it.getString("id"), it.getString("name")) }
                 hasExisting = foundExisting
-                group.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
-                    listOf(strings.get(R.string.autofill_ungrouped)) + groups.map { it.getString("name") })
-                destinationReady = true
+                loadedPartition = partitionId
                 busy = false
             }
         }
 
-        partition.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val target = choices[position].getString("id")
-                if (target == selectedPartition) return
-                selectedPartition = target
-                group.adapter = ArrayAdapter(this@AutofillActivity, android.R.layout.simple_spinner_dropdown_item, emptyList<String>())
+        group.setOnClickListener {
+            chooseDestination(R.string.autofill_save_group, groups, draft.groupId) { id ->
+                draft.groupId = id
+                notice.text = ""
+                updateSaveControls?.invoke()
+            }
+        }
+        partition.setOnClickListener {
+            chooseDestination(R.string.autofill_save_partition, partitions, draft.partitionId) { id ->
+                if (id == null || id == draft.partitionId) return@chooseDestination
+                draft.partitionId = id
+                draft.groupId = null
                 loadDestination()
             }
         }
+        update.setOnClickListener { if (!busy && destinationReady()) showAccountPicker() }
         retry.setOnClickListener { authenticate(unlockOnly = true) { loadDestination() } }
         save.setOnClickListener {
-            if (busy || !destinationReady) return@setOnClickListener
-            val partitionId = selectedPartition
-            val title = name.text.toString()
-            val username = account.text.toString()
-            val groupId = groups.getOrNull(group.selectedItemPosition - 1)?.getString("id")
+            if (busy || !destinationReady() || !validGroup()) return@setOnClickListener
+            val partitionId = draft.partitionId
+            val title = draft.name
+            val username = draft.username
+            val groupId = draft.groupId
             notice.text = ""
             authenticate {
-                if (partitionId != selectedPartition) {
+                if (partitionId != draft.partitionId || groupId != draft.groupId) {
                     notice.text = strings.get(R.string.autofill_operation_failed)
                     return@authenticate
                 }
-                writeCredential {
-                    checkTarget()
-                    val requestId = intent.getStringExtra("request") ?: intent.data?.lastPathSegment
-                        ?: throw AgentFailure("bad_args", strings.get(R.string.autofill_operation_failed))
-                    val request = JSONObject()
+                writeCredential(partitionId) { password ->
+                    JSONObject()
                         .put("type", "credential_save")
-                        .put("request_id", "android-system-save:$requestId")
+                        .put("request_id", "android-system-save:${request.id}")
                         .put("origin", verifiedOrigin.orEmpty())
                         .put("display_name", title)
                         .put("username", username)
-                        .put("password", incomingPassword)
+                        .put("password", password)
                         .put("group_id", groupId ?: JSONObject.NULL)
-                    NativeAgent.call("partition_request", "partition_id" to partitionId, "request" to request)
                 }
             }
         }
         loadDestination()
     }
 
-    private fun saveField(value: String, maxLength: Int, variation: Int) = EditText(this).apply {
+    private fun chooseDestination(label: Int, choices: List<DestinationChoice>, selectedId: String?, select: (String?) -> Unit) {
+        if (busy || !active || isFinishing || destinationDialog != null) return
+        val picker = AlertDialog.Builder(this).setTitle(strings.get(label))
+            .setSingleChoiceItems(choices.map { it.name }.toTypedArray(), choices.indexOfFirst { it.id == selectedId }) { dialog, position ->
+                if (active && !isFinishing && !busy) select(choices[position].id)
+                dialog.dismiss()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        destinationDialog = picker
+        picker.setOnDismissListener { if (destinationDialog === picker) destinationDialog = null }
+        picker.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        picker.show()
+    }
+
+    private fun saveField(value: String, maxLength: Int, variation: Int, onChanged: (String) -> Unit) = EditText(this).apply {
         inputType = InputType.TYPE_CLASS_TEXT or variation
         setSingleLine()
         filters = arrayOf(InputFilter.LengthFilter(maxLength))
         setText(value)
+        onChanged(text.toString())
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { onChanged(s?.toString().orEmpty()) }
+            override fun afterTextChanged(s: Editable?) {}
+        })
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         isSaveEnabled = false
     }
@@ -795,43 +843,44 @@ class AutofillActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
-    private fun requestExpired() = SystemClock.elapsedRealtime() >= deadline
-
-    private fun expireRequest() {
-        if (!active || isFinishing || !requestExpired()) return
-        saveWrite?.cancelQueued()
-        if (saveWrite?.running == true) return
+    private fun expireSave() {
+        val save = systemSave ?: return
+        if (!active || isFinishing || !save.expired || !save.cancelWaiting()) return
+        save.close()
         endSession()
         finish()
     }
 
-    private fun writeCredential(onFailure: () -> Unit = {}, action: () -> Unit) {
-        if (!active || isFinishing || saveWriteInProgress) return
-        if (requestExpired()) { expireRequest(); return }
-        val write = SaveWrite()
-        saveWrite = write
+    private fun writeCredential(partition: String, onFailure: () -> Unit = {}, body: (String) -> JSONObject) {
+        val save = systemSave ?: return
+        val target = save.target ?: return
+        if (!active || isFinishing) return
+        if (save.expired) { expireSave(); return }
+        val submission = save.queue() ?: return
+        val password = save.password
         busy = true
-        observeSave(write, onFailure)
+        observeSave(save, onFailure)
         worker.execute {
-            if (write.start()) write.complete(runCatching {
-                check(!requestExpired())
-                action()
+            save.complete(submission, runCatching {
+                NativeAgent.submitPasswordSave(target.vault, partition, body(password), submission) { checkTarget(target) }
             })
         }
     }
 
-    private fun observeSave(write: SaveWrite, onFailure: () -> Unit) {
-        write.observe { outcome ->
-            if (!active || isFinishing || saveWrite !== write) return@observe
-            saveWrite = null
-            write.observe(null)
+    private fun observeSave(save: SystemPasswordSave, onFailure: () -> Unit) {
+        save.observe { outcome ->
+            if (!active || isFinishing || systemSave !== save) return@observe
             val error = outcome.exceptionOrNull()
             if (error == null) {
-                saved()
+                save.close()
+                saved(save)
                 endSession()
-            } else if (stopped || requestExpired()) {
+            } else if (stopped || save.expired) {
+                save.close()
                 endSession()
                 finish()
+            } else if (error is AgentFailure && error.code == "vault_changed") {
+                finishChangedVault()
             } else {
                 busy = false
                 notice.text = if (error is AgentFailure && error.code == "account_changed") error.message
@@ -842,8 +891,15 @@ class AutofillActivity : Activity() {
         }
     }
 
-    private fun saved() {
-        if (providerCreate != null) {
+    private fun finishChangedVault() {
+        Toast.makeText(this, strings.get(R.string.autofill_vault_changed), Toast.LENGTH_SHORT).show()
+        systemSave?.close()
+        endSession()
+        finish()
+    }
+
+    private fun saved(save: SystemPasswordSave) {
+        if (save.fromProvider) {
             setResult(RESULT_OK, Intent().also { PendingIntentHandler.setCreateCredentialResponse(it, CreatePasswordResponse()) })
         } else {
             Toast.makeText(this, strings.get(R.string.autofill_saved), Toast.LENGTH_SHORT).show()
@@ -856,6 +912,8 @@ class AutofillActivity : Activity() {
         active = false; epoch.incrementAndGet(); listGeneration++
         if (!afterWrite) NativeAgent.deactivateUiSession(uiOwner)
         searchTask?.let(main::removeCallbacks)
+        destinationDialog?.dismiss()
+        destinationDialog = null
         if (::verification.isInitialized) verification.cancelAuthentication()
         worker.execute {
             if (afterWrite) NativeAgent.deactivateUiSession(uiOwner)
@@ -866,34 +924,30 @@ class AutofillActivity : Activity() {
     override fun onStart() {
         super.onStart()
         stopped = false
+        expireSave()
     }
 
     override fun onStop() {
         super.onStop()
         stopped = true
-        if (saveWrite?.cancelQueued() == true) {
-            saveWrite?.observe(null)
-            saveWrite = null
-        }
-        if (isChangingConfigurations && ::pending.isInitialized && pending.save && !isFinishing) {
-            saveWrite?.observe(null)
-            return
-        }
-        // 已开始的写入保留授权，直到交付提交结果。尚在排队的请求随页面取消。
-        if (!isFinishing && saveWrite?.running == true) return
+        val save = systemSave
+        val submitted = save?.cancelWaiting() == false
+        if (!isFinishing && (submitted || (isChangingConfigurations && save != null))) return
+        save?.close()
         endSession()
         if (!isFinishing) finish()
     }
 
-    @Suppress("DEPRECATION")
-    override fun onRetainNonConfigurationInstance(): Any? =
-        if (::pending.isInitialized && pending.save) RetainedSave(pending, deadline, saveWrite) else null
-
     override fun onDestroy() {
         // onCreate 中提前结束的页面可能不会经过 onStop。
-        saveWrite?.observe(null)
-        // 只让已开始的写入完成，旧页面的授权随后由同一个工作队列清除。
-        endSession(afterWrite = isChangingConfigurations && saveWrite?.running == true)
+        val save = systemSave
+        val submitted = save?.cancelWaiting() == false
+        if (save != null) {
+            if (!isFinishing && (isChangingConfigurations || save.awaitingResult)) save.detach(uiOwner)
+            else save.close()
+        }
+        // 页面被回收时，已提交的写入保留旧会话至完成，回执由请求对象交给重建页面。
+        endSession(afterWrite = submitted && !isFinishing)
         main.removeCallbacksAndMessages(null); worker.shutdown(); super.onDestroy()
     }
 }

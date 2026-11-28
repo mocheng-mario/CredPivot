@@ -1328,8 +1328,35 @@ pub fn update_login_from_browser(
     username: &str,
     password: &str,
 ) -> Result<()> {
+    update_login_password(conn, None, credential, expected, username, password)
+}
+
+pub fn update_login_password_in_partition(
+    conn: &Connection,
+    partition: &str,
+    credential: &str,
+    expected: &str,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    update_login_password(conn, Some(partition), credential, expected, username, password)
+}
+
+fn update_login_password(
+    conn: &Connection,
+    partition: Option<&str>,
+    credential: &str,
+    expected: &str,
+    username: &str,
+    password: &str,
+) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     let row = crate::get_login_secret(&tx, credential)?;
+    if let Some(partition) = partition {
+        if crate::partitions::item_partition(&tx, &row.item_id)? != partition {
+            return Err(CoreError::Conflict);
+        }
+    }
     check_revision(&row.current_revision, expected)?;
     if row.password != password {
         let candidate = create_candidate(&tx, credential, expected, password)?;

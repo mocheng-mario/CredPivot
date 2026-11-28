@@ -70,12 +70,17 @@ internal object NativeAgent {
 
     private fun uiSessionEnded() = AgentFailure("locked", "当前验证页面已结束，请重新发起操作")
 
-    @Synchronized fun raw(body: String): String {
+    private fun authorizedOwner(): UiOwner {
         val owner = requestOwner.get() ?: throw uiSessionEnded()
         val state = uiSessions.get()
         if (state.owners[owner.id] !== owner) throw uiSessionEnded()
         applyPendingLock(state.lockGeneration)
         if (!isActive(owner)) throw uiSessionEnded()
+        return owner
+    }
+
+    @Synchronized fun raw(body: String): String {
+        val owner = authorizedOwner()
         val response = exchange(body)
         if (!isActive(owner)) {
             lockUiSession(owner.id)
@@ -84,9 +89,39 @@ internal object NativeAgent {
         return response
     }
 
-    private fun exchange(body: String): String {
+    fun passwordSaveVault(): SystemPasswordSave.Vault {
+        val status = call("status")
+        if (!status.optBoolean("unlocked") || !status.optBoolean("database_attached")) {
+            throw AgentFailure("locked", "保险库已锁定")
+        }
+        return SystemPasswordSave.Vault(status.getString("vault_id"), status.getString("vault_path"))
+    }
+
+    private fun passwordSaveRequest(vault: SystemPasswordSave.Vault, partition: String?, body: JSONObject): JSONObject =
+        JSONObject().put("type", "android_password_save")
+            .put("vault", JSONObject().put("id", vault.id).put("path", vault.path))
+            .put("partition_id", partition)
+            .put("request", body)
+
+    fun readPasswordSave(vault: SystemPasswordSave.Vault, partition: String?, body: JSONObject): JSONObject =
+        call(passwordSaveRequest(vault, partition, body))
+
+    @Synchronized fun submitPasswordSave(
+        vault: SystemPasswordSave.Vault, partition: String, body: JSONObject, submission: SystemPasswordSave.Submission,
+        checkSource: () -> Unit,
+    ) {
+        authorizedOwner()
+        checkSource()
+        // 提交后的返回值只表示写入结果。旧页面的会话由它自己的工作队列清理。
+        payload(JSONObject(exchange(passwordSaveRequest(vault, partition, body).toString(), submission)))
+    }
+
+    private fun exchange(body: String, submission: SystemPasswordSave.Submission? = null): String {
         val bytes = body.toByteArray(Charsets.UTF_8)
-        val response = try { request(bytes) } finally { bytes.fill(0) }
+        val response = try {
+            submission?.enterAgent()
+            request(bytes)
+        } finally { bytes.fill(0) }
             ?: throw AgentFailure("ffi_error", "Agent 未返回结果")
         return try { response.toString(Charsets.UTF_8) } finally { response.fill(0) }
     }
