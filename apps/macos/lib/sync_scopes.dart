@@ -39,8 +39,40 @@ class SyncScopeTable extends StatelessWidget {
     if (direction == 'download' && !enabled) next[kind]!['upload'] = false;
     onChanged?.call(next);
   }
+
+  Widget _androidModes() {
+    final selected = scopeEnabled(policy, 'vault', 'upload') ? 'both'
+        : scopeEnabled(policy, 'vault', 'download') ? 'download' : 'off';
+    return RadioGroup<String>(
+      groupValue: selected,
+      onChanged: (mode) {
+        if (mode == null || mode == selected || onChanged == null) return;
+        final next = {for (final entry in policy.entries) entry.key: Map<String, dynamic>.from(entry.value as Map)};
+        final vault = next.putIfAbsent('vault', () => <String, dynamic>{});
+        vault['download'] = mode != 'off';
+        vault['upload'] = mode == 'both';
+        onChanged?.call(next);
+      },
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const LText('sync.scope.androidModeHelp'),
+        const SizedBox(height: 12),
+        for (final mode in ['off', 'download', 'both'])
+          Padding(padding: const EdgeInsets.only(bottom: 8), child: Card(
+            clipBehavior: Clip.antiAlias,
+            color: mode == selected ? AppColors.selected : null,
+            child: RadioListTile<String>(
+              value: mode,
+              enabled: onChanged != null,
+              selected: mode == selected,
+              title: LText('sync.scope.androidMode.$mode'),
+            ),
+          )),
+      ]),
+    );
+  }
+
   @override
-  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+  Widget build(BuildContext context) => Platform.isAndroid ? _androidModes() : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
     const LText('sync.scope.help'),
     const SizedBox(height: 12),
     Table(columnWidths: const {1: FixedColumnWidth(72), 2: FixedColumnWidth(72)},

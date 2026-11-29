@@ -156,6 +156,23 @@ class _PartitionManagementPageState extends State<PartitionManagementPage> {
   ));
 }
 
+Widget _androidMigrationDialog({required String title, required Widget content, required List<Widget> actions, Widget? summary}) {
+  return Dialog.fullscreen(child: Scaffold(
+    appBar: AppBar(title: LText(title), automaticallyImplyLeading: false),
+    resizeToAvoidBottomInset: true,
+    body: SafeArea(top: false, child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20), child: content)),
+      const Divider(height: 1),
+      Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 12), child: Column(
+        mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (summary != null) Padding(padding: const EdgeInsets.only(bottom: 4), child: summary),
+          OverflowBar(spacing: 12, overflowSpacing: 8, alignment: MainAxisAlignment.end, children: actions),
+        ],
+      )),
+    ])),
+  ));
+}
+
 Future<void> showPartitionMigration(BuildContext context, String source, {Set<String>? initialSelection}) async {
   try {
     await CredentialPartitions.instance.refresh();
@@ -175,14 +192,16 @@ Future<void> showPartitionMigration(BuildContext context, String source, {Set<St
     var groupChoice = '', newGroupName = '';
     final selected = (initialSelection ?? <String>{}).intersection(items.map((r) => r['id'].toString()).toSet());
     final proceed = await showDialog<bool>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, update) {
+      final mobile = Theme.of(ctx).platform == TargetPlatform.android;
       final visible = items.where((r) => '${r['title']} ${r['account'] ?? ''}'.toLowerCase().contains(query.toLowerCase())).toList();
       final visibleIds = visible.map((item) => item['id'].toString()).toSet();
       final selectedVisible = visibleIds.where(selected.contains).length;
       final allVisibleSelected = visibleIds.isNotEmpty && selectedVisible == visibleIds.length;
-      return AlertDialog(title: const LText('partitions.move'),
-        content: SizedBox(width: appEditDialogWidth(ctx), height: MediaQuery.sizeOf(ctx).height * .55,
-          child: CustomScrollView(slivers: [
-            SliverToBoxAdapter(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      final selectionCount = LText('partitions.selectionCount', args: {'count': visible.length, 'selected': selected.length});
+      final content = CustomScrollView(
+        keyboardDismissBehavior: mobile ? ScrollViewKeyboardDismissBehavior.onDrag : ScrollViewKeyboardDismissBehavior.manual,
+        slivers: [
+          SliverToBoxAdapter(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             AppFieldRow(label: tr('partitions.target'), child: DropdownButtonFormField<String>(initialValue: target, isExpanded: true,
               decoration: InputDecoration(),
               items: destinations.map((p) => DropdownMenuItem(value: p['id'].toString(), child: Text(p['name'].toString()))).toList(),
@@ -210,28 +229,33 @@ Future<void> showPartitionMigration(BuildContext context, String source, {Set<St
                 icon: Icon(allVisibleSelected ? Icons.deselect : Icons.select_all),
                 label: LText(allVisibleSelected ? 'partitions.deselectResults' : 'partitions.selectResults'),
               ),
-              LText('partitions.selectionCount', args: {'count': visible.length, 'selected': selected.length}),
+              if (!mobile) selectionCount,
             ]),
             if (selected.length > selectedVisible) Padding(
               padding: const EdgeInsets.only(top: 8),
               child: LText('partitions.selectedOutside', args: {'count': selected.length - selectedVisible},
                   style: Theme.of(ctx).textTheme.bodySmall)),
             const Divider(),
-            ])),
-            if (visible.isEmpty) const SliverToBoxAdapter(
-              child: Padding(padding: EdgeInsets.symmetric(vertical: 24),
-                  child: Center(child: LText('partitions.noSearchResults')))),
-            SliverList(delegate: SliverChildBuilderDelegate((_, index) {
-              final item = visible[index];
-              final id = item['id'].toString();
-              return CheckboxListTile(value: selected.contains(id), title: Text(item['title']?.toString() ?? ''),
-                subtitle: Text('${item['kind']}${item['trashed_at_ms'] != null ? ' · ${tr('partitions.trashed')}' : ''}'),
-                onChanged: (value) => update(() { if (value == true) { selected.add(id); } else { selected.remove(id); } }));
-            }, childCount: visible.length)),
           ])),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
-          FilledButton(onPressed: selected.isEmpty || (groupChoice == '__new__' && newGroupName.trim().isEmpty)
-            ? null : () => Navigator.pop(ctx, true), child: const LText('partitions.preview'))],
+          if (visible.isEmpty) const SliverToBoxAdapter(
+            child: Padding(padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: LText('partitions.noSearchResults')))),
+          SliverList.builder(itemCount: visible.length, itemBuilder: (_, index) {
+            final item = visible[index];
+            final id = item['id'].toString();
+            return CheckboxListTile(value: selected.contains(id), title: Text(item['title']?.toString() ?? ''),
+              subtitle: Text('${item['kind']}${item['trashed_at_ms'] != null ? ' · ${tr('partitions.trashed')}' : ''}'),
+              onChanged: (value) => update(() { if (value == true) { selected.add(id); } else { selected.remove(id); } }));
+          }),
+        ],
+      );
+      final actions = [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
+        FilledButton(onPressed: selected.isEmpty || (groupChoice == '__new__' && newGroupName.trim().isEmpty)
+          ? null : () => Navigator.pop(ctx, true), child: const LText('partitions.preview'))];
+      if (mobile) return _androidMigrationDialog(title: 'partitions.move', content: content, actions: actions, summary: selectionCount);
+      return AlertDialog(title: const LText('partitions.move'),
+        content: SizedBox(width: appEditDialogWidth(ctx), height: MediaQuery.sizeOf(ctx).height * .55, child: content),
+        actions: actions,
       );
     }));
     if (proceed != true || !context.mounted) return;
@@ -245,36 +269,59 @@ Future<void> showPartitionMigration(BuildContext context, String source, {Set<St
     if (!context.mounted) return;
     final affected = (preview['items'] as List).cast<Map>();
     final dependencies = (preview['dependencies'] as List? ?? const []).cast<Map>();
-    final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-      title: const LText('partitions.confirmMove'),
-      content: SizedBox(width: appEditDialogWidth(ctx), height: MediaQuery.sizeOf(ctx).height * .55,
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          LText('partitions.moveHelp', args: {'selected': ids.length, 'count': affected.length,
-            'name': destinations.firstWhere((p) => p['id'] == target)['name']}),
-          LText(targetGroupName == null ? 'partitions.confirmKeepGroups' : 'partitions.confirmTargetGroup', args: {'name': targetGroupName}),
-          const SizedBox(height: 12),
-          Expanded(child: ListView.builder(itemCount: affected.length, itemBuilder: (_, index) {
-            final item = affected[index];
-            final parts = <Object?>[item['kind'], item['account'], item['partition_name'], item['group_name']];
-            if (item['trashed'] == 1) parts.add(tr('partitions.trashed'));
-            return ListTile(
-              title: Text(item['title']?.toString() ?? ''),
-              subtitle: Text(parts.where((v) => v != null && v.toString().isNotEmpty).join(' · ')),
-            );
-          })),
-          if (dependencies.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            const Text('以下关联不会一起迁移。迁走后，跨分区的认证关联会断开，相关连接会停用。'),
-            ...dependencies.map((item) => ListTile(
-              dense: true,
-              title: Text(item['title']?.toString() ?? ''),
-              subtitle: Text([item['kind'], item['partition_name']].where((v) => v != null && v.toString().isNotEmpty).join(' · ')),
-            )),
-          ],
-        ])),
-      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
-        FilledButton(onPressed: affected.isEmpty ? null : () => Navigator.pop(ctx, true), child: const LText('partitions.confirmMove'))],
-    ));
+    final confirmed = await showDialog<bool>(context: context, builder: (ctx) {
+      final summary = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        LText('partitions.moveHelp', args: {'selected': ids.length, 'count': affected.length,
+          'name': destinations.firstWhere((p) => p['id'] == target)['name']}),
+        LText(targetGroupName == null ? 'partitions.confirmKeepGroups' : 'partitions.confirmTargetGroup', args: {'name': targetGroupName}),
+        const SizedBox(height: 12),
+      ]);
+      Widget affectedTile(BuildContext _, int index) {
+        final item = affected[index];
+        final parts = <Object?>[item['kind'], item['account'], item['partition_name'], item['group_name']];
+        if (item['trashed'] == 1) parts.add(tr('partitions.trashed'));
+        return ListTile(
+          title: Text(item['title']?.toString() ?? ''),
+          subtitle: Text(parts.where((v) => v != null && v.toString().isNotEmpty).join(' · ')),
+        );
+      }
+      const dependencyNotice = '以下关联不会一起迁移。迁走后，跨分区的认证关联会断开，相关连接会停用。';
+      Widget dependencyTile(Map item) => ListTile(
+        dense: true,
+        title: Text(item['title']?.toString() ?? ''),
+        subtitle: Text([item['kind'], item['partition_name']].where((v) => v != null && v.toString().isNotEmpty).join(' · ')),
+      );
+      final actions = [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
+        FilledButton(onPressed: affected.isEmpty ? null : () => Navigator.pop(ctx, true), child: const LText('partitions.confirmMove'))];
+      if (Theme.of(ctx).platform == TargetPlatform.android) {
+        return _androidMigrationDialog(
+          title: 'partitions.confirmMove',
+          actions: actions,
+          summary: dependencies.isEmpty ? null : const AppNotice(dependencyNotice, icon: Icons.warning_amber_rounded),
+          content: CustomScrollView(slivers: [
+            SliverToBoxAdapter(child: summary),
+            SliverList.builder(itemCount: affected.length, itemBuilder: affectedTile),
+            if (dependencies.isNotEmpty) ...[
+              const SliverToBoxAdapter(child: Divider()),
+              SliverList.builder(itemCount: dependencies.length, itemBuilder: (_, index) => dependencyTile(dependencies[index])),
+            ],
+          ]),
+        );
+      }
+      return AlertDialog(title: const LText('partitions.confirmMove'),
+        content: SizedBox(width: appEditDialogWidth(ctx), height: MediaQuery.sizeOf(ctx).height * .55,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            summary,
+            Expanded(child: ListView.builder(itemCount: affected.length, itemBuilder: affectedTile)),
+            if (dependencies.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              const Text(dependencyNotice),
+              ...dependencies.map(dependencyTile),
+            ],
+          ])),
+        actions: actions,
+      );
+    });
     if (confirmed != true || !context.mounted || !await requireTouchId(context, reason: 'partitions.confirmMove', confirmed: true)) return;
     await AgentBridge.manage({'action': 'partition_move_apply', 'item_ids': ids, 'target_partition_id': target,
       'target_group_name': targetGroupId == null ? targetGroupName : null, 'target_group_id': targetGroupId,

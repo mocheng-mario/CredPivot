@@ -281,8 +281,8 @@ class CredPivotAutofillService : AutofillService() {
             }
             val token = AutofillRequests.put(AutofillRequests.Pending(form, save = false, focusedId = focusedId, compatibilityMode = compatibilityMode))
             cancellationSignal.setOnCancelListener { AutofillRequests.cancel(token) }
-            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-                setTextViewText(android.R.id.text1, strings.get(R.string.autofill_unlock))
+            val presentation = RemoteViews(packageName, R.layout.autofill_suggestion).apply {
+                setTextViewText(android.R.id.text1, strings.get(R.string.autofill_suggestion))
             }
             val dataset = Dataset.Builder(presentation).setAuthentication(sender(token)).apply {
                 // 入口本身没有预设的账号值，用户已有输入时也应可选。

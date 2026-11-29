@@ -286,6 +286,34 @@
         "webdav_sync.dart"
       ]
     },
+    "sync.scope.androidModeHelp": {
+      "source": "设置当前连接的保险库同步方式。仅下载会保留本机尚未上传的修改，冲突时需要确认。",
+      "translation": "设置当前连接的保险库同步方式。仅下载会保留本机尚未上传的修改，冲突时需要确认。",
+      "description": "Android sync mode help.",
+      "placeholders": {},
+      "locations": ["sync_scopes.dart"]
+    },
+    "sync.scope.androidMode.off": {
+      "source": "关闭",
+      "translation": "关闭",
+      "description": "Android vault sync mode.",
+      "placeholders": {},
+      "locations": ["sync_scopes.dart"]
+    },
+    "sync.scope.androidMode.download": {
+      "source": "仅下载",
+      "translation": "仅下载",
+      "description": "Android vault sync mode.",
+      "placeholders": {},
+      "locations": ["sync_scopes.dart"]
+    },
+    "sync.scope.androidMode.both": {
+      "source": "双向同步",
+      "translation": "双向同步",
+      "description": "Android vault sync mode.",
+      "placeholders": {},
+      "locations": ["sync_scopes.dart"]
+    },
     "sync.scope.android": {
       "source": "Android 设置",
       "translation": "Android 设置",
@@ -16336,6 +16364,27 @@
         "main_android.dart"
       ]
     },
+    "android.restore.pointDate": {
+      "source": "{year}年{month}月{day}日 · {time}",
+      "translation": "{year}年{month}月{day}日 · {time}",
+      "description": "Android restore point date and local time.",
+      "placeholders": {"year": "本地年份", "month": "本地月份", "day": "本地日期", "time": "本地时间，精确到秒"},
+      "locations": ["main_android.dart"]
+    },
+    "android.restore.backupPasswordRequired": {
+      "source": "使用备份时的主密码",
+      "translation": "使用备份时的主密码",
+      "description": "Android restore point password requirement.",
+      "placeholders": {},
+      "locations": ["main_android.dart"]
+    },
+    "android.restore.currentPasswordRequired": {
+      "source": "使用当前主密码",
+      "translation": "使用当前主密码",
+      "description": "Android restore point password requirement.",
+      "placeholders": {},
+      "locations": ["main_android.dart"]
+    },
     "android.restore.done": {
       "source": "恢复完成",
       "translation": "恢复完成",
@@ -16665,6 +16714,13 @@
       "locations": [
         "AndroidStrings.kt"
       ]
+    },
+    "android.native.autofillSuggestion": {
+      "source": "用 CredPivot 填充",
+      "translation": "用 CredPivot 填充",
+      "description": "Android system autofill suggestion.",
+      "placeholders": {},
+      "locations": ["AndroidStrings.kt"]
     },
     "android.native.autofillMasterPassword": {
       "source": "使用主密码验证",

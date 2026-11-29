@@ -318,9 +318,16 @@ class _AndroidHomeState extends State<_AndroidHome> {
     _backupStage('android.backup.stage.choosePoint');
     final points = await AgentBridge.listRestorePoints();
     if (!mounted) return;
-    final selected = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) => SimpleDialog(
-      title: const LText('android.restore.points'), children: points.isEmpty ? [Padding(padding: const EdgeInsets.all(24), child: const LText('android.restore.empty'))] : points.map((point) =>
-        SimpleDialogOption(onPressed: () => Navigator.pop(ctx, point), child: Text(DateTime.fromMillisecondsSinceEpoch((point['created_at_ms'] as num).toInt()).toLocal().toString()))).toList()));
+    final selected = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) => AlertDialog(
+      title: const LText('android.restore.points'),
+      scrollable: true,
+      content: SizedBox(width: appEditDialogWidth(ctx), child: points.isEmpty
+        ? const LText('android.restore.empty')
+        : Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            for (final point in points) _restorePointTile(ctx, point),
+          ])),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel'))],
+    ));
     if (selected == null || !mounted) return;
     final requiresBackupPassword = selected['requires_password'] == true;
     _backupStage('android.backup.stage.password');
@@ -346,6 +353,18 @@ class _AndroidHomeState extends State<_AndroidHome> {
     await refresh();
     if (mounted) await _notice(tr('android.restore.done'), tr('android.restore.doneHelp'));
   });
+
+  Widget _restorePointTile(BuildContext context, Map<String, dynamic> point) {
+    final date = DateTime.fromMillisecondsSinceEpoch((point['created_at_ms'] as num).toInt());
+    final time = [date.hour, date.minute, date.second].map((value) => value.toString().padLeft(2, '0')).join(':');
+    return Card(margin: const EdgeInsets.only(bottom: 8), clipBehavior: Clip.antiAlias, child: ListTile(
+      leading: const Icon(Icons.history_outlined),
+      trailing: const Icon(Icons.chevron_right_rounded),
+      title: LText('android.restore.pointDate', args: {'year': date.year, 'month': date.month, 'day': date.day, 'time': time}),
+      subtitle: LText(point['requires_password'] == true ? 'android.restore.backupPasswordRequired' : 'android.restore.currentPasswordRequired'),
+      onTap: () => Navigator.pop(context, point),
+    ));
+  }
 
   Future<void> _hostName() async {
     final info = await AgentBridge.syncHostInfo();
