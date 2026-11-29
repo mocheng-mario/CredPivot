@@ -1,8 +1,45 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AutofillTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/passkey_window</item>
         <item name="android:colorAccent">@color/passkey_accent</item>
         <item name="android:colorControlActivated">@color/passkey_accent</item>
+    </style>
+    <style name="CredentialDialogTheme" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/passkey_window</item>
+        <item name="android:colorAccent">@color/passkey_accent</item>
+        <item name="android:backgroundDimAmount">0.42</item>
+    </style>
+    <style name="CredentialAction" parent="@android:style/Widget.Material.Button.Borderless">
+        <item name="android:background">@drawable/passkey_secondary</item>
+        <item name="android:backgroundTint">@null</item>
+        <item name="android:stateListAnimator">@null</item>
+        <item name="android:textColor">?android:attr/textColorPrimary</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingEnd">12dp</item>
+        <item name="android:paddingTop">8dp</item>
+        <item name="android:paddingBottom">8dp</item>
+    </style>
+    <style name="CredentialPrimaryAction" parent="CredentialAction">
+        <item name="android:background">@drawable/passkey_primary</item>
+        <item name="android:textColor">@android:color/white</item>
+    </style>
+    <style name="CredentialQuietAction" parent="CredentialAction">
+        <item name="android:background">?android:attr/selectableItemBackground</item>
+    </style>
+    <style name="CredentialField" parent="@android:style/Widget.Material.EditText">
+        <item name="android:background">@drawable/passkey_card</item>
+        <item name="android:backgroundTint">@null</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="android:paddingTop">10dp</item>
+        <item name="android:paddingBottom">10dp</item>
+        <item name="android:textSize">15sp</item>
     </style>
     <style name="PasskeyTheme" parent="@android:style/Theme.Material.Light.Dialog.NoActionBar">
         <item name="android:windowNoTitle">true</item>

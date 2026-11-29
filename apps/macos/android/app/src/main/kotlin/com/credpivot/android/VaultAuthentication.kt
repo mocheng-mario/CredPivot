@@ -319,7 +319,7 @@ internal class VaultAuthentication(
     private fun passwordPrompt(mode: String, result: MethodChannel.Result, signal: CancellationSignal) {
         if (signal.isCanceled || activity.isFinishing || activity.isDestroyed) { result.success(false); return }
         val density = activity.resources.displayMetrics.density
-        val input = EditText(activity).apply {
+        val input = EditText(activity, null, 0, R.style.CredentialField).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD or
                 android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -339,7 +339,8 @@ internal class VaultAuthentication(
             setPadding(pad, pad / 2, pad, 0)
             addView(input)
         }
-        val dialog = AlertDialog.Builder(activity).setTitle(strings.get(R.string.authentication_master_title)).setView(content)
+        val dialog = AlertDialog.Builder(activity, R.style.CredentialDialogTheme)
+            .setTitle(strings.get(R.string.authentication_master_title)).setView(content)
             .setNegativeButton(strings.get(android.R.string.cancel)) { _, _ -> signal.cancel() }
             .setPositiveButton(strings.get(R.string.authentication_verify), null).create()
         dialog.setCanceledOnTouchOutside(false)

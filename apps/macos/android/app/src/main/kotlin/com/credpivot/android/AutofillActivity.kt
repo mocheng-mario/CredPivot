@@ -11,11 +11,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.service.autofill.Dataset
-import android.service.autofill.FillResponse
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.autofill.AutofillManager
@@ -37,7 +37,7 @@ import androidx.credentials.provider.PendingIntentHandler
 import androidx.credentials.provider.ProviderGetCredentialRequest
 
 /** 独立系统验证页，不把 Flutter 主窗口带到前台，也不通过剪贴板交付密码。 */
-class AutofillActivity : Activity() {
+open class AutofillActivity : Activity() {
     private val uiOwner = java.util.UUID.randomUUID().toString()
     private val strings by lazy { AndroidStrings(this) }
     private val worker = Executors.newSingleThreadExecutor()
@@ -47,6 +47,7 @@ class AutofillActivity : Activity() {
     private lateinit var secure: SecureStore
     private lateinit var pending: AutofillRequests.Pending
     private lateinit var container: LinearLayout
+    private lateinit var sourceInfo: TextView
     private lateinit var notice: TextView
     private lateinit var rows: LinearLayout
     private var selectedPartition = "00000000-0000-4000-8000-000000000001"
@@ -136,6 +137,7 @@ class AutofillActivity : Activity() {
         val request = try { recovered?.original ?: receiveRequest() } catch (_: Exception) { null }
         if (request == null) { finish(); return }
         pending = request
+        manualSelection = request.compatibilityMode
         val save = systemSave
         val fillDeadline = SystemClock.elapsedRealtime() + 120_000
         if (save?.expired == true && !save.awaitingResult) { save.close(); finish(); return }
@@ -144,7 +146,7 @@ class AutofillActivity : Activity() {
         if (recovered?.awaitingResult != true) {
             val structure = intent.getParcelableExtra<android.app.assist.AssistStructure>(AutofillManager.EXTRA_ASSIST_STRUCTURE)
             if (structure != null && providerGet == null && save?.fromProvider != true) {
-                val current = AutofillForm.parse(structure)
+                val current = AutofillForm.parse(structure, request.focusedId, request.compatibilityMode)
                 if (current == null || current.packageName != pending.form.packageName || current.origin != pending.form.origin ||
                     current.secureWebsite != pending.form.secureWebsite || current.ids.toSet() != pending.form.ids.toSet()) {
                     finish(); return
@@ -154,8 +156,8 @@ class AutofillActivity : Activity() {
         NativeAgent.activateUiSession(uiOwner)
         secure = SecureStore(this)
         verification = VaultAuthentication(this, secure, worker) { epoch.get() }
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         if (pending.save) {
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             if (Build.VERSION.SDK_INT >= 33) {
                 onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
                     backFromSave()
@@ -164,29 +166,47 @@ class AutofillActivity : Activity() {
         }
         container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            if (pending.save) {
-                setPadding(dp(20), dp(20), dp(20), dp(20))
-                isFocusableInTouchMode = true
-            } else setPadding(24, 32, 24, 24)
+            setPadding(dp(20), dp(20), dp(20), dp(16))
+            isFocusableInTouchMode = true
         }
-        setContentView(ScrollView(this).apply {
-            if (pending.save) fitsSystemWindows = true
+        val scroll = if (pending.save) ScrollView(this).apply { fitsSystemWindows = true } else CredentialScroll(this)
+        setContentView(scroll.apply {
+            isVerticalScrollBarEnabled = false
             addView(container)
         })
-        container.addView(TextView(this).apply { text = strings.get(if (pending.save) R.string.autofill_save_title else R.string.autofill_title); textSize = 24f })
-        container.addView(TextView(this).apply { text = targetDescription(); setPadding(0, 16, 0, 16) })
-        notice = TextView(this).apply {
-            setPadding(0, 8, 0, 16)
-            if (pending.save) accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        if (!pending.save) {
+            val width = minOf(dp(440), resources.displayMetrics.widthPixels - dp(32)).coerceAtLeast(1)
+            window.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
         }
-        container.addView(notice)
-        val retry = Button(this).apply { text = strings.get(R.string.autofill_unlock); setOnClickListener { unlock() } }
-        container.addView(retry)
-        container.addView(Button(this).apply { text = strings.get(R.string.autofill_master_password); setOnClickListener { authenticate("password", unlockOnly = true) { showPicker() } } })
-        container.addView(Button(this).apply {
-            text = strings.get(android.R.string.cancel)
-            setOnClickListener { if (pending.save) backFromSave() else finish() }
+        container.requestFocus()
+        container.addView(TextView(this).apply {
+            text = strings.get(if (pending.save) R.string.autofill_save_credential else R.string.autofill_title)
+            textSize = 22f
+            setTypeface(typeface, Typeface.BOLD)
+            isAccessibilityHeading = true
         })
+        sourceInfo = TextView(this).apply {
+            text = if (pending.save) targetDescription() else fillSourceSummary()
+            textSize = 14f
+            background = getDrawable(R.drawable.passkey_card)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        container.addSpaced(sourceInfo, 12)
+        notice = TextView(this).apply {
+            textSize = 13f
+            setLineSpacing(dp(2).toFloat(), 1f)
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        container.addSpaced(notice, 12)
+        container.addSpaced(actionButton(R.string.autofill_unlock, R.style.CredentialPrimaryAction).apply { setOnClickListener { unlock() } }, 16)
+        container.addSpaced(actionButton(R.string.autofill_master_password).apply {
+            setOnClickListener { authenticate("password", unlockOnly = true) { showPicker() } }
+        }, 8)
+        container.addSpaced(actionButton(android.R.string.cancel, R.style.CredentialQuietAction).apply {
+            setOnClickListener { if (pending.save) backFromSave() else finish() }
+        }, 4)
         if (save?.awaitingResult != true) unlock() else {
             busy = true
             observeSave(save, onFailure = ::unlock)
@@ -203,9 +223,22 @@ class AutofillActivity : Activity() {
         return try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(name, 0)).toString() } catch (_: Exception) { name }
     }
 
+    private fun fillSourceSummary(): String {
+        val origin = pending.form.origin ?: return appLabel()
+        return if (verifiedWebsite) strings.get(R.string.autofill_source_website, origin) else origin
+    }
+
+    private fun showNotice(message: CharSequence?) {
+        notice.text = message
+        notice.visibility = if (message.isNullOrBlank()) View.GONE else View.VISIBLE
+    }
+
     private fun targetDescription(): String {
         val form = pending.form
-        return strings.get(R.string.autofill_target, appLabel(), form.packageName, form.origin ?: strings.get(R.string.autofill_native_target))
+        val website = form.origin ?: strings.get(
+            if (pending.compatibilityMode) R.string.autofill_unknown_website else R.string.autofill_native_target,
+        )
+        return strings.get(R.string.autofill_target, appLabel(), form.packageName, website)
     }
 
     @Suppress("DEPRECATION")
@@ -232,7 +265,7 @@ class AutofillActivity : Activity() {
         verifiedWebsite = false
         if (fingerprint == null) return
         val domain = form.domain ?: return
-        if (!form.secureWebsite) return
+        if (pending.compatibilityMode || !form.secureWebsite) return
         verifiedWebsite = PasskeyCaller.isTrustedBrowser(form.packageName, fingerprint) ||
             ((form.port == null || form.port == 443) && domain.contains('.') &&
                 runCatching { PasskeyCaller.verifyAssetLinks(domain, form.packageName, fingerprint, 3000) }.isSuccess)
@@ -264,8 +297,8 @@ class AutofillActivity : Activity() {
                         return@post
                     }
                     busy = false
-                    notice.text = if (error is AgentFailure && error.code in listOf("otp_fields", "account_changed")) error.message
-                        else strings.get(R.string.autofill_operation_failed)
+                    showNotice(if (error is AgentFailure && error.code in listOf("otp_fields", "account_changed")) error.message
+                        else strings.get(R.string.autofill_operation_failed))
                     if (pending.save) (container.parent as? ScrollView)?.smoothScrollTo(0, 0)
                     onFailure()
                 } }
@@ -288,14 +321,14 @@ class AutofillActivity : Activity() {
                 busy = false
                 if (value == true) complete()
                 else {
-                    notice.text = strings.get(R.string.autofill_cancelled)
+                    showNotice(strings.get(R.string.autofill_cancelled))
                     onFailure()
                 }
             }
             override fun error(code: String, message: String?, details: Any?) {
                 if (!active || isFinishing) return
                 busy = false
-                notice.text = message ?: strings.get(R.string.autofill_operation_failed)
+                showNotice(message ?: strings.get(R.string.autofill_operation_failed))
                 onFailure()
             }
             override fun notImplemented() {
@@ -364,16 +397,18 @@ class AutofillActivity : Activity() {
         }) {
             if (choices.isEmpty()) {
                 busy = false
-                if (pending.save) notice.text = strings.get(R.string.autofill_operation_failed)
+                showNotice(strings.get(R.string.autofill_operation_failed))
                 return@execute
             }
             container.removeViews(3, container.childCount - 3)
+            showNotice("")
             if (save != null) {
                 save.target = checkNotNull(target)
                 val preferred = previous.ifEmpty { selectedPartition }
                 val initialPartition = choices.firstOrNull { it.getString("id") == preferred } ?: choices.first()
                 showSaveForm(choices, initialPartition.getString("id"))
             } else {
+                sourceInfo.text = fillSourceSummary()
                 if (previous.isNotEmpty() && !::rows.isInitialized) selectedPartition = previous
                 if (choices.none { it.optString("id") == selectedPartition }) selectedPartition = choices.first().getString("id")
                 showAccountPicker(choices)
@@ -383,7 +418,7 @@ class AutofillActivity : Activity() {
 
     private fun showAccountPicker(choices: List<JSONObject>? = null) {
         val picker = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        container.addView(picker)
+        container.addSpaced(picker, 16)
         if (choices == null) {
             saveForm?.visibility = View.GONE
             updatePicker = picker
@@ -392,14 +427,16 @@ class AutofillActivity : Activity() {
                 textSize = 20f
                 setTypeface(typeface, Typeface.BOLD)
             })
-        } else {
-            picker.addView(Spinner(this).apply {
-                adapter = ArrayAdapter(this@AutofillActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { it.getString("name") })
-                setSelection(choices.indexOfFirst { it.getString("id") == selectedPartition })
-                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                    override fun onNothingSelected(parent: AdapterView<*>?) {}
-                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                        selectedPartition = choices[position].getString("id")
+        } else if (choices.size > 1) {
+            val partitions = choices.map { DestinationChoice(it.getString("id"), it.getString("name")) }
+            picker.addView(actionButton(R.string.passkey_partition).apply {
+                fun updateLabel() { text = "${partitions.first { it.id == selectedPartition }.name}  ▾" }
+                updateLabel()
+                setOnClickListener {
+                    chooseDestination(R.string.passkey_partition, partitions, selectedPartition) { id ->
+                        if (id == null || id == selectedPartition) return@chooseDestination
+                        selectedPartition = id
+                        updateLabel()
                         offset = 0
                         loadRows()
                     }
@@ -409,11 +446,18 @@ class AutofillActivity : Activity() {
         otpMode = !pending.save && (pending.form.otpFocused ||
             (pending.form.otp != null && pending.form.password == null && pending.form.username == null))
         if (!pending.save && pending.form.otp != null && (pending.form.password != null || pending.form.username != null)) {
-            picker.addView(Switch(this).apply { text = strings.get(R.string.autofill_otp); isChecked = otpMode
-                setOnCheckedChangeListener { _, checked -> otpMode = checked; offset = 0; loadRows() } })
+            picker.addSpaced(Switch(this).apply {
+                text = strings.get(R.string.autofill_otp)
+                isChecked = otpMode
+                minHeight = dp(48)
+                background = getDrawable(R.drawable.passkey_card)
+                setPaddingRelative(dp(14), dp(8), dp(14), dp(8))
+                setOnCheckedChangeListener { _, checked -> otpMode = checked; offset = 0; loadRows() }
+            }, if (picker.childCount == 0) 0 else 8)
         }
-        picker.addView(EditText(this).apply {
-            hint = strings.get(R.string.autofill_search); setSingleLine()
+        picker.addSpaced(EditText(this, null, 0, R.style.CredentialField).apply {
+            hint = strings.get(R.string.autofill_search)
+            setSingleLine()
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -424,23 +468,23 @@ class AutofillActivity : Activity() {
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
-        })
+        }, if (picker.childCount == 0) 0 else 8)
         rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        picker.addView(rows)
-        picker.addView(Button(this).apply {
-            text = strings.get(R.string.autofill_choose_manually)
-            setOnClickListener {
-                if (pending.save && busy) return@setOnClickListener
-                manualSelection = !manualSelection
-                text = strings.get(if (manualSelection) R.string.autofill_show_recommended else R.string.autofill_choose_manually)
-                offset = 0
-                loadRows()
-            }
-        })
-        picker.addView(Button(this).apply {
-            text = strings.get(if (pending.save) R.string.autofill_back_to_save else android.R.string.cancel)
+        picker.addSpaced(rows, 4)
+        if (!pending.compatibilityMode) {
+            picker.addSpaced(actionButton(R.string.autofill_choose_manually).apply {
+                setOnClickListener {
+                    if (pending.save && busy) return@setOnClickListener
+                    manualSelection = !manualSelection
+                    text = strings.get(if (manualSelection) R.string.autofill_show_recommended else R.string.autofill_choose_manually)
+                    offset = 0
+                    loadRows()
+                }
+            }, 12)
+        }
+        picker.addSpaced(actionButton(if (pending.save) R.string.autofill_back_to_save else android.R.string.cancel, R.style.CredentialQuietAction).apply {
             setOnClickListener { if (pending.save) closeUpdatePicker() else finish() }
-        })
+        }, 4)
         busy = false
         loadRows()
     }
@@ -455,7 +499,7 @@ class AutofillActivity : Activity() {
         query = ""
         offset = 0
         manualSelection = false
-        notice.text = ""
+        showNotice("")
         saveForm?.visibility = View.VISIBLE
     }
 
@@ -532,22 +576,31 @@ class AutofillActivity : Activity() {
             if (providerGet != null && allowedUsers.isNotEmpty()) items = items.filter { it.optString("username") in allowedUsers }
         }, isCurrent = { generation == listGeneration && (!pending.save || (!busy && partition == currentPartition)) }) {
             rows.removeAllViews()
-            if (!keepNotice) notice.text = strings.get(
-                if (verifiedWebsite && !manual) R.string.autofill_verified_target else R.string.autofill_manual_notice)
+            if (!keepNotice) showNotice(if (verifiedWebsite && !manual) "" else strings.get(R.string.autofill_manual_notice))
             for (item in items) {
-                rows.addView(Button(this).apply {
-                    text = if (totp) "${item.optString("issuer")} · ${item.optString("account")}" else
-                        "${item.optString("title", item.optString("display_name", item.optString("origin")))}\n${item.optString("username")} · ${item.optString("origin")}"
-                    isAllCaps = false
-                    setOnClickListener { confirmSelection(item, totp) }
-                })
+                val account = item.optString(if (totp) "account" else "username")
+                val origin = item.optString("origin")
+                val title = if (totp) item.optString("issuer") else
+                    item.optString("title").ifBlank { item.optString("display_name") }
+                val label = title.ifBlank { account.ifBlank { origin } }
+                val subtitle = listOf(account, origin.takeUnless { it == pending.form.origin }.orEmpty())
+                    .filter { it.isNotBlank() && it != label }.distinct().joinToString(" · ")
+                rows.addSpaced(credentialRow(label, subtitle) { confirmSelection(item, totp) }, 8)
             }
-            if (items.isEmpty()) rows.addView(TextView(this).apply {
+            if (items.isEmpty()) rows.addSpaced(TextView(this).apply {
                 text = strings.get(if (pending.save) R.string.autofill_no_update_results else R.string.autofill_no_results)
-            })
+                textSize = 14f
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(16), dp(12), dp(16))
+                background = getDrawable(R.drawable.passkey_card)
+            }, 8)
             if (!totp && manual) {
-                if (pageOffset > 0) rows.addView(Button(this).apply { text = strings.get(R.string.autofill_previous); setOnClickListener { offset = (offset - 100).coerceAtLeast(0); loadRows() } })
-                if (fetchedCount >= 100) rows.addView(Button(this).apply { text = strings.get(R.string.autofill_next); setOnClickListener { offset += 100; loadRows() } })
+                if (pageOffset > 0) rows.addSpaced(actionButton(R.string.autofill_previous).apply {
+                    setOnClickListener { offset = (offset - 100).coerceAtLeast(0); loadRows() }
+                }, 8)
+                if (fetchedCount >= 100) rows.addSpaced(actionButton(R.string.autofill_next).apply {
+                    setOnClickListener { offset += 100; loadRows() }
+                }, 8)
             }
         }
     }
@@ -563,17 +616,17 @@ class AutofillActivity : Activity() {
             val username = it.draft?.username ?: it.username
             if (username.isBlank() && username == it.username) item.optString("username") else username
         }.orEmpty()
-        val confirmation = strings.get(R.string.autofill_confirm, title, targetDescription()) +
+        val confirmation = strings.get(if (pending.save) R.string.autofill_confirm else R.string.autofill_fill_confirm, title, targetDescription()) +
             (if (!verifiedWebsite || manualSelection) "\n\n" + strings.get(R.string.autofill_manual_notice) else "") +
             if (pending.save) "\n" + strings.get(R.string.autofill_submitted_account, submitted) else ""
-        val bindNative = if (!pending.save && !totp && pending.form.domain == null && callerFingerprint != null && manualSelection) {
+        val bindNative = if (!pending.save && !pending.compatibilityMode && !totp && pending.form.domain == null && callerFingerprint != null && manualSelection) {
             CheckBox(this).apply { text = strings.get(R.string.autofill_bind_native); setPadding(48, 16, 32, 16) }
         } else null
-        AlertDialog.Builder(this).setTitle(strings.get(if (pending.save) R.string.autofill_update_title else R.string.autofill_confirm_title))
+        AlertDialog.Builder(this, R.style.CredentialDialogTheme).setTitle(strings.get(if (pending.save) R.string.autofill_update_title else R.string.autofill_confirm_title))
             .setMessage(confirmation).apply { if (bindNative != null) setView(bindNative) }
-            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok) { _, _ ->
+            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(strings.get(if (pending.save) android.R.string.ok else R.string.autofill_fill_action)) { _, _ ->
                 authenticate(onFailure = { if (pending.save) restoreUpdateRows() }) {
-                    if (partitionAtSelection != currentPartition) { notice.text = strings.get(R.string.autofill_operation_failed); return@authenticate }
+                    if (partitionAtSelection != currentPartition) { showNotice(strings.get(R.string.autofill_operation_failed)); return@authenticate }
                     if (save != null) {
                         writeCredential(partitionAtSelection, onFailure = ::restoreUpdateRows) { password ->
                             JSONObject().put("type", "app_credential_password_update")
@@ -592,8 +645,7 @@ class AutofillActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun fill(item: JSONObject, totp: Boolean, partition: String, bindNative: Boolean) {
-        var response: FillResponse? = null
-        var credentialResult: Intent? = null
+        var result: Intent? = null
         execute({
             checkTarget()
             val form = pending.form
@@ -601,15 +653,12 @@ class AutofillActivity : Activity() {
                 val secret = autofillLogin(partition, item.getString("id"), item.getString("current_revision"))
                 val username = secret.getString("username")
                 if (allowedUsers.isNotEmpty() && username !in allowedUsers) throw AgentFailure("account_changed", strings.get(R.string.autofill_operation_failed))
-                credentialResult = Intent().also { result -> PendingIntentHandler.setGetCredentialResponse(result,
+                result = Intent().also { intent -> PendingIntentHandler.setGetCredentialResponse(intent,
                     GetCredentialResponse(PasswordCredential(username, secret.getString("password")))) }
                 rememberLogin(item.getString("id"), partition, bindNative)
                 return@execute
             }
-            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-                setTextViewText(android.R.id.text1, if (totp) item.optString("issuer") else item.optString("username"))
-            }
-            val dataset = Dataset.Builder(presentation)
+            val dataset = Dataset.Builder()
             if (totp) {
                 val code = NativeAgent.call("vault_manage", "action" to JSONObject().put("action", "totp_status")
                     .put("id", item.getString("id")).put("min_valid_seconds", 0).put("passive", false)).getString("code")
@@ -623,9 +672,9 @@ class AutofillActivity : Activity() {
                 form.password?.let { dataset.setValue(it.id, AutofillValue.forText(secret.getString("password"))) }
                 rememberLogin(item.getString("id"), partition, bindNative)
             }
-            response = FillResponse.Builder().addDataset(dataset.build()).apply { form.saveInfo()?.let(::setSaveInfo) }.build()
+            result = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset.build())
         }) {
-            setResult(RESULT_OK, credentialResult ?: Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
+            setResult(RESULT_OK, result)
             finish()
         }
     }
@@ -638,17 +687,7 @@ class AutofillActivity : Activity() {
         val verifiedOrigin = pending.form.origin?.takeIf { verifiedWebsite }
         val app = appLabel()
         val source = strings.get(R.string.autofill_source_app, app, pending.form.packageName)
-        (container.getChildAt(0) as TextView).apply {
-            text = strings.get(R.string.autofill_save_credential)
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        (container.getChildAt(1) as TextView).apply {
-            text = if (verifiedOrigin == null) source else
-                "$source\n${strings.get(R.string.autofill_source_website, verifiedOrigin)}"
-            background = getDrawable(R.drawable.passkey_card)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
-        }
+        sourceInfo.text = if (verifiedOrigin == null) source else "$source\n${strings.get(R.string.autofill_source_website, verifiedOrigin)}"
 
         val defaultName = verifiedOrigin?.let { pending.form.domain } ?: app
         val draft = request.draft ?: SystemPasswordSave.Draft(defaultName, request.username, initialPartition)
@@ -717,7 +756,7 @@ class AutofillActivity : Activity() {
                 return
             }
             busy = true
-            notice.text = ""
+            showNotice("")
             var fetchedGroups = emptyList<JSONObject>()
             var foundExisting = false
             execute({
@@ -744,7 +783,7 @@ class AutofillActivity : Activity() {
         group.setOnClickListener {
             chooseDestination(R.string.autofill_save_group, groups, draft.groupId) { id ->
                 draft.groupId = id
-                notice.text = ""
+                showNotice("")
                 updateSaveControls?.invoke()
             }
         }
@@ -764,10 +803,10 @@ class AutofillActivity : Activity() {
             val title = draft.name
             val username = draft.username
             val groupId = draft.groupId
-            notice.text = ""
+            showNotice("")
             authenticate {
                 if (partitionId != draft.partitionId || groupId != draft.groupId) {
-                    notice.text = strings.get(R.string.autofill_operation_failed)
+                    showNotice(strings.get(R.string.autofill_operation_failed))
                     return@authenticate
                 }
                 writeCredential(partitionId) { password ->
@@ -787,7 +826,7 @@ class AutofillActivity : Activity() {
 
     private fun chooseDestination(label: Int, choices: List<DestinationChoice>, selectedId: String?, select: (String?) -> Unit) {
         if (busy || !active || isFinishing || destinationDialog != null) return
-        val picker = AlertDialog.Builder(this).setTitle(strings.get(label))
+        val picker = AlertDialog.Builder(this, R.style.CredentialDialogTheme).setTitle(strings.get(label))
             .setSingleChoiceItems(choices.map { it.name }.toTypedArray(), choices.indexOfFirst { it.id == selectedId }) { dialog, position ->
                 if (active && !isFinishing && !busy) select(choices[position].id)
                 dialog.dismiss()
@@ -800,7 +839,7 @@ class AutofillActivity : Activity() {
         picker.show()
     }
 
-    private fun saveField(value: String, maxLength: Int, variation: Int, onChanged: (String) -> Unit) = EditText(this).apply {
+    private fun saveField(value: String, maxLength: Int, variation: Int, onChanged: (String) -> Unit) = EditText(this, null, 0, R.style.CredentialField).apply {
         inputType = InputType.TYPE_CLASS_TEXT or variation
         setSingleLine()
         filters = arrayOf(InputFilter.LengthFilter(maxLength))
@@ -822,7 +861,7 @@ class AutofillActivity : Activity() {
             labelFor = field.id
             setTypeface(typeface, Typeface.BOLD)
         }, 12)
-        addView(field)
+        addSpaced(field, 6)
     }
 
     private fun LinearLayout.addSpaced(child: View, top: Int) {
@@ -830,17 +869,12 @@ class AutofillActivity : Activity() {
             .apply { topMargin = dp(top) })
     }
 
-    private fun saveButton(label: Int, primary: Boolean = false) = Button(this).apply {
+    private fun actionButton(label: Int, style: Int = R.style.CredentialAction) = Button(this, null, 0, style).apply {
         text = strings.get(label)
-        isAllCaps = false
-        minHeight = dp(48)
-        minimumHeight = dp(48)
-        if (primary) {
-            background = getDrawable(R.drawable.passkey_primary)
-            backgroundTintList = null
-            setTextColor(android.graphics.Color.WHITE)
-        }
     }
+
+    private fun saveButton(label: Int, primary: Boolean = false) = actionButton(label,
+        if (primary) R.style.CredentialPrimaryAction else R.style.CredentialAction)
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
@@ -884,8 +918,8 @@ class AutofillActivity : Activity() {
                 finishChangedVault()
             } else {
                 busy = false
-                notice.text = if (error is AgentFailure && error.code == "account_changed") error.message
-                    else strings.get(R.string.autofill_operation_failed)
+                showNotice(if (error is AgentFailure && error.code == "account_changed") error.message
+                    else strings.get(R.string.autofill_operation_failed))
                 (container.parent as? ScrollView)?.smoothScrollTo(0, 0)
                 onFailure()
             }
@@ -952,3 +986,5 @@ class AutofillActivity : Activity() {
         main.removeCallbacksAndMessages(null); worker.shutdown(); super.onDestroy()
     }
 }
+
+class AutofillSaveActivity : AutofillActivity()

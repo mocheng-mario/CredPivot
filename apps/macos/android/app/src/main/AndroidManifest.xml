@@ -30,6 +30,9 @@
         </service>
         <activity android:name="com.credpivot.android.AutofillActivity"
             android:exported="false" android:excludeFromRecents="true"
+            android:theme="@style/PasskeyTheme" />
+        <activity android:name="com.credpivot.android.AutofillSaveActivity"
+            android:exported="false" android:excludeFromRecents="true"
             android:theme="@style/AutofillTheme" />
         <provider android:name="com.credpivot.android.QrImageProvider"
             android:authorities="${applicationId}.qr-image" android:exported="false"

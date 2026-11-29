@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AutofillTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/passkey_window</item>
         <item name="android:colorAccent">@color/passkey_accent</item>
         <item name="android:colorControlActivated">@color/passkey_accent</item>
+    </style>
+    <style name="CredentialDialogTheme" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/passkey_window</item>
+        <item name="android:colorAccent">@color/passkey_accent</item>
+        <item name="android:backgroundDimAmount">0.42</item>
     </style>
     <style name="PasskeyTheme" parent="@android:style/Theme.Material.Dialog.NoActionBar">
         <item name="android:windowNoTitle">true</item>

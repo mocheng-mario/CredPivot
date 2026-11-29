@@ -352,7 +352,7 @@ class MainActivity : FlutterActivity() {
 
     private fun scanQrImage(result: MethodChannel.Result) {
         if (documentResult != null) { result.error("busy", "文件选择尚未完成", null); return }
-        AlertDialog.Builder(this).setTitle("导入 MFA 二维码")
+        AlertDialog.Builder(this, R.style.CredentialDialogTheme).setTitle("导入 MFA 二维码")
             .setItems(arrayOf("从图片选择", "拍照识别")) { _, selected ->
                 qrImage = true
                 if (selected == 0) {

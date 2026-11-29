@@ -2,11 +2,13 @@ package com.credpivot.android
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
@@ -78,7 +80,7 @@ class PasskeyActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(20), dp(20), dp(12))
         }
-        setContentView(PasskeyScroll(this).apply { isFillViewport = false; addView(root) })
+        setContentView(CredentialScroll(this).apply { addView(root) })
         root.addView(TextView(this).apply {
             text = strings.get(if (create) R.string.passkey_create else R.string.passkey_login_title)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
@@ -220,12 +222,25 @@ class PasskeyActivity : Activity() {
             if (values.none { it.getString("id") == partition }) partition = values.first().getString("id")
             if (values.size > 1) {
                 rows.addView(sectionLabel(strings.get(R.string.passkey_partition)))
-                rows.addView(spaced(Spinner(this).apply {
-                    adapter = ArrayAdapter(this@PasskeyActivity, android.R.layout.simple_spinner_dropdown_item, values.map { it.getString("name") })
-                    setSelection(values.indexOfFirst { it.getString("id") == partition })
-                    onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                        override fun onNothingSelected(parent: AdapterView<*>?) {}
-                        override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { partition = values[position].getString("id"); showEntries() }
+                val names = values.map { it.getString("name") }.toTypedArray()
+                rows.addView(spaced(Button(this, null, 0, R.style.CredentialAction).apply {
+                    fun selectedIndex() = values.indexOfFirst { it.getString("id") == partition }
+                    fun updateLabel() { text = "${names[selectedIndex()]}  ▾" }
+                    updateLabel()
+                    setOnClickListener {
+                        if (!active || busy || isFinishing) return@setOnClickListener
+                        AlertDialog.Builder(this@PasskeyActivity, R.style.CredentialDialogTheme)
+                            .setTitle(strings.get(R.string.passkey_partition))
+                            .setSingleChoiceItems(names, selectedIndex()) { dialog, index ->
+                                dialog.dismiss()
+                                if (active && !busy && !isFinishing && index != selectedIndex()) {
+                                    partition = values[index].getString("id")
+                                    updateLabel()
+                                    showEntries()
+                                }
+                            }
+                            .setNegativeButton(android.R.string.cancel, null)
+                            .show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     }
                 }, 8))
             }
@@ -283,9 +298,12 @@ class PasskeyActivity : Activity() {
                 for ((index, label) in labels.withIndex()) {
                     val option = RadioButton(this).apply {
                         id = View.generateViewId(); text = label; tag = index
-                        setPadding(dp(4), dp(8), dp(4), dp(8))
+                        background = getDrawable(R.drawable.passkey_row)
+                        minHeight = dp(48)
+                        setPaddingRelative(dp(12), dp(8), dp(12), dp(8))
                     }
-                    choices.addView(option)
+                    choices.addView(option, RadioGroup.LayoutParams(RadioGroup.LayoutParams.MATCH_PARENT, RadioGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { topMargin = dp(6) })
                     if (index == 0) choices.check(option.id)
                 }
                 rows.addView(choices)
@@ -305,9 +323,10 @@ class PasskeyActivity : Activity() {
                     val credentialId = entry.getString("credential_id")
                     val username = entry.optString("username")
                     val name = entry.optString("display_name")
-                    val row = accountRow(username.ifBlank { name }, if (name == username) "" else name) { selectCredential(credentialId) }
+                    val row = credentialRow(username.ifBlank { name.ifBlank { strings.get(R.string.passkey_accounts) } },
+                        if (name == username) "" else name) { selectCredential(credentialId) }
                     loginRows += credentialId to row
-                    rows.addView(row)
+                    rows.addView(spaced(row, 8))
                 }
                 confirmButton.visibility = if (entries.length() == 0) View.GONE else View.VISIBLE
                 selectCredential(if (entries.length() == 1) entries.getJSONObject(0).getString("credential_id") else "")
@@ -339,7 +358,7 @@ class PasskeyActivity : Activity() {
         val association = if (!create) "" else "\n\n" + (
             if (login == null) strings.get(R.string.passkey_no_account)
             else strings.get(R.string.passkey_linked_account, "${login.getString("title")} · ${login.getString("username")} · ${login.getString("origin")}"))
-        AlertDialog.Builder(this).setTitle(strings.get(if (create) R.string.passkey_create else R.string.passkey_login_title))
+        AlertDialog.Builder(this, R.style.CredentialDialogTheme).setTitle(strings.get(if (create) R.string.passkey_create else R.string.passkey_login_title))
             .setMessage(site.text.toString() + association).setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(android.R.string.ok) { _, _ -> authenticate {
                 finishSelection(credential, linkedLoginId, selectedPartition)
@@ -448,45 +467,13 @@ class PasskeyActivity : Activity() {
         setTextColor(themeColor(android.R.attr.textColorSecondary, 0xFF5C5F6A.toInt()))
     }
 
-    private fun accountRow(title: String, subtitle: String, onClick: () -> Unit) = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        background = getDrawable(R.drawable.passkey_row)
-        setPadding(dp(16), dp(14), dp(16), dp(14))
-        isClickable = true
-        isFocusable = true
-        minimumHeight = dp(56)
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
-        setOnClickListener { onClick() }
-        addView(TextView(this@PasskeyActivity).apply {
-            text = title.ifBlank { strings.get(R.string.passkey_accounts) }
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTextColor(themeColor(android.R.attr.textColorPrimary, 0xFF1C1B1F.toInt()))
-        })
-        if (subtitle.isNotBlank()) addView(TextView(this@PasskeyActivity).apply {
-            text = subtitle
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(2), 0, 0)
-            setTextColor(themeColor(android.R.attr.textColorSecondary, 0xFF5C5F6A.toInt()))
-        })
-    }
-
-    private fun primaryButton(label: String, onClick: () -> Unit) = Button(this).apply {
+    private fun primaryButton(label: String, onClick: () -> Unit) = Button(this, null, 0, R.style.CredentialPrimaryAction).apply {
         text = label
-        isAllCaps = false
-        setTextColor(0xFFFFFFFF.toInt())
-        background = getDrawable(R.drawable.passkey_primary)
-        backgroundTintList = null
-        minHeight = dp(48)
         setOnClickListener { onClick() }
     }
 
-    private fun secondaryButton(label: String, onClick: () -> Unit) = Button(this).apply {
+    private fun secondaryButton(label: String, onClick: () -> Unit) = Button(this, null, 0, R.style.CredentialAction).apply {
         text = label
-        isAllCaps = false
-        setTextColor(getColor(R.color.passkey_accent))
-        background = getDrawable(R.drawable.passkey_secondary)
-        backgroundTintList = null
-        minHeight = dp(48)
         setOnClickListener { onClick() }
     }
 
@@ -501,16 +488,49 @@ class PasskeyActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
-    private class PasskeyScroll(context: android.content.Context) : ScrollView(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val maxHeight = (resources.displayMetrics.heightPixels * 0.72f).toInt()
-            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
-        }
-    }
-
     private fun themeColor(attr: Int, fallback: Int): Int {
         val value = TypedValue()
         if (!theme.resolveAttribute(attr, value, true)) return fallback
         return if (value.resourceId != 0) getColor(value.resourceId) else value.data
     }
+}
+
+internal class CredentialScroll(context: Context) : ScrollView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val mode = MeasureSpec.getMode(heightMeasureSpec)
+        if (mode == MeasureSpec.EXACTLY) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
+        }
+        val screenLimit = (resources.displayMetrics.heightPixels * 0.72f).toInt()
+        val maxHeight = if (mode == MeasureSpec.UNSPECIFIED) screenLimit
+            else minOf(screenLimit, MeasureSpec.getSize(heightMeasureSpec))
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
+    }
+}
+
+internal fun Context.credentialRow(title: String, subtitle: String, select: () -> Unit) = LinearLayout(this).apply {
+    fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+    orientation = LinearLayout.VERTICAL
+    background = context.getDrawable(R.drawable.passkey_row)
+    setPaddingRelative(dp(16), dp(12), dp(16), dp(12))
+    minimumHeight = dp(56)
+    isFocusable = true
+    isScreenReaderFocusable = true
+    setOnClickListener { select() }
+    addView(TextView(context).apply {
+        text = title
+        setTextAppearance(android.R.style.TextAppearance_Material_Subhead)
+        setTypeface(typeface, Typeface.BOLD)
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+    })
+    if (subtitle.isNotBlank()) addView(TextView(context).apply {
+        setTextAppearance(android.R.style.TextAppearance_Material_Caption)
+        text = subtitle
+        textSize = 13f
+        setPadding(0, dp(2), 0, 0)
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+    })
 }

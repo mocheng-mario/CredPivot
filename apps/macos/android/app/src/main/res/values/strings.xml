@@ -60,6 +60,7 @@
     <string name="autofill_back_to_save">返回保存表单</string>
     <string name="autofill_target">应用：%1$s\n包名：%2$s\n页面声明的网站：%3$s</string>
     <string name="autofill_native_target">无（原生应用）</string>
+    <string name="autofill_unknown_website">浏览器未提供网站</string>
     <string name="autofill_verify_reason">验证后选择要填充或保存的账号</string>
     <string name="autofill_cancelled">已取消验证。点击验证按钮或重新选择记录可手动重试。</string>
     <string name="autofill_operation_failed">操作未完成。请重新验证后重试；记录可能已修改或保险库已锁定。</string>
@@ -76,6 +77,8 @@
     <string name="autofill_previous">上一页</string>
     <string name="autofill_next">下一页</string>
     <string name="autofill_confirm_title">确认交付凭据</string>
+    <string name="autofill_fill_action">填充</string>
+    <string name="autofill_fill_confirm">记录：%1$s\n\n%2$s</string>
     <string name="autofill_update_title">确认更新当前密码</string>
     <string name="autofill_confirm">记录：%1$s\n\n%2$s\n\n是否继续？更新密码会保留原密码历史及其他关联资料。</string>
     <string name="autofill_name">记录名称</string>

@@ -16,10 +16,17 @@ import java.util.UUID
 @RequiresApi(34)
 class CredPivotCredentialService : CredentialProviderService() {
     private val strings by lazy { AndroidStrings(this) }
-    private fun pending(action: String, option: String = ""): PendingIntent = PendingIntent.getActivity(this, 0,
-        Intent(this, if (action.startsWith("password_")) AutofillActivity::class.java else PasskeyActivity::class.java).setAction(action)
+    private fun pending(action: String, option: String = ""): PendingIntent {
+        val activity = when (action) {
+            "password_create" -> AutofillSaveActivity::class.java
+            "password_get" -> AutofillActivity::class.java
+            else -> PasskeyActivity::class.java
+        }
+        val intent = Intent(this, activity).setAction(action)
             .setData(Uri.parse("credpivot-internal://passkey/${UUID.randomUUID()}"))
-            .putExtra("option", option), PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            .putExtra("option", option)
+        return PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
 
     override fun onBeginCreateCredentialRequest(request: BeginCreateCredentialRequest, cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<BeginCreateCredentialResponse, CreateCredentialException>) {
