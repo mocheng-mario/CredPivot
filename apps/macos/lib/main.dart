@@ -514,6 +514,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
       final recovery = created.recoveryKey;
       _retainRecoveryKey(recovery, vaultId: created.vaultId);
       _createTemplate = null;
+      if (created.autoUnlockFailed && mounted && recovery.isNotEmpty) {
+        // 只交付本次显式建库返回的恢复码，常规锁定页面仍需解锁才能查看。
+        await _showCreatedRecoveryKey(recovery);
+      }
+      if (!mounted) return;
       if (created.templateFailed) {
         _appendLog(tr('sync.template.applyFailed'));
       } else if (usedTemplate) {
@@ -533,35 +538,46 @@ class _VaultHomePageState extends State<VaultHomePage> {
       }
       await _refreshStatus();
       final session = _status['vault_lock_generation'];
-      if (!mounted || !_unlocked || !_hasPendingRecoveryKey ||
-          (created.lockGeneration != null && created.lockGeneration != session)) {
-        if (hostNameError != null) throw hostNameError;
-        return;
+      if (!created.autoUnlockFailed && mounted && _unlocked && _hasPendingRecoveryKey &&
+          (created.lockGeneration == null || created.lockGeneration == session)) {
+        await _showCreatedRecoveryKey(recovery, session: session is num ? session.toInt() : null, autoUnlocked: true);
       }
-      final acknowledged = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const LText('vault.createVault.text.item3'),
-          content: SelectableText(recovery),
-          actions: [
-            if (session is num) TextButton(
-              onPressed: () async {
-                try {
-                  await AgentBridge.copyConcealed(recovery, session: session.toInt());
-                } catch (error) { vaultMessage(ctx, error); return; }
-                if (ctx.mounted) {
-                  ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: LText('common.copied')));
-                }
-              },
-              child: const LText('common.copy'),
-            ),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const LText('vault.createVault.text.item4')),
-          ],
-        ),
-      );
-      if (acknowledged == true && _pendingRecoveryKey == recovery) _retainRecoveryKey('');
       if (hostNameError != null) throw hostNameError;
     });
+  }
+
+  Future<void> _showCreatedRecoveryKey(String recovery, {int? session, bool autoUnlocked = false}) async {
+    final acknowledged = await showDialog<bool>(
+      context: context,
+      barrierDismissible: autoUnlocked,
+      builder: (ctx) => AlertDialog(
+        title: const LText('vault.createVault.text.item3'),
+        content: autoUnlocked ? SelectableText(recovery) : Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const LText('vault.createVault.unlockFailed'),
+            const SizedBox(height: 12),
+            SelectableText(recovery),
+          ],
+        ),
+        actions: [
+          if (session != null) TextButton(
+            onPressed: () async {
+              try {
+                await AgentBridge.copyConcealed(recovery, session: session);
+              } catch (error) { vaultMessage(ctx, error); return; }
+              if (ctx.mounted) {
+                ScaffoldMessenger.of(ctx).showSnackBar(const SnackBar(content: LText('common.copied')));
+              }
+            },
+            child: const LText('common.copy'),
+          ),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const LText('vault.createVault.text.item4')),
+        ],
+      ),
+    );
+    if (acknowledged == true && _pendingRecoveryKey == recovery) _retainRecoveryKey('');
   }
 
   Future<void> _editSyncHostName() async {

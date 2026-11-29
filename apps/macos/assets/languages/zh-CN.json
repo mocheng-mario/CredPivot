@@ -8928,6 +8928,13 @@
         "main.dart"
       ]
     },
+    "vault.createVault.unlockFailed": {
+      "source": "保险库已创建，自动解锁失败。请先保存恢复密钥，再用主密码重试解锁。",
+      "translation": "保险库已创建，自动解锁失败。请先保存恢复密钥，再用主密码重试解锁。",
+      "description": "创建成功但无法自动解锁时，在首次交付恢复密钥的窗口显示。",
+      "placeholders": {},
+      "locations": ["main.dart"]
+    },
     "vault.errors.chooseEmptyDirectory": {
       "source": "请选择空目录",
       "translation": "请选择空目录",

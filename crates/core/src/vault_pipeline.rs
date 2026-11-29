@@ -9,7 +9,7 @@ use crate::password_change::rewrap_master_password;
 use crate::snapshot::{pack_snapshot_from_dir, unpack_snapshot_to_dir};
 use crate::vault_init::{create_vault_config, NewVaultMaterial};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -86,13 +86,15 @@ pub fn bootstrap_app_vault_dir(dir: &Path, master_password: &str) -> Result<NewV
 }
 
 fn bootstrap_vault(dir: &Path, master_password: &str, default_ssh: bool) -> Result<NewVaultMaterial> {
+    // 去掉末尾的 `/.`，避免把目录自身的点条目传给 rename。
+    let normalized: PathBuf = dir.components().collect();
     // 建库原先允许指向空目录的符号链接，整体发布时应替换实际目录。
     let resolved;
-    let dir = if dir.is_symlink() {
-        resolved = dir.canonicalize().map_err(|e| CoreError::io(e.to_string()))?;
+    let dir = if normalized.is_symlink() {
+        resolved = normalized.canonicalize().map_err(|e| CoreError::io(e.to_string()))?;
         resolved.as_path()
     } else {
-        dir
+        normalized.as_path()
     };
     publish_vault_to_empty_dir(dir, |staging| {
         let material = create_vault_config(master_password)?;

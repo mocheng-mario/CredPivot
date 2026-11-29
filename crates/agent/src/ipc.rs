@@ -1258,6 +1258,7 @@ async fn handle_request_inner(
                     AgentResponse::ok(json!({
                         "created": true,
                         "recovery_key": recovery_display,
+                        "unlocked": vault.unlocked,
                         "template_failed": template_failed,
                         "vault_id": vault_id,
                         "vault_lock_generation": crate::paths::read_vault_lock_generation(),
