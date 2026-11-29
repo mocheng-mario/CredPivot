@@ -161,7 +161,17 @@ fn cmd_init(target_dir: &PathBuf) -> i32 {
         eprintln!("{error}");
         return 1;
     }
-    let material = bootstrap_vault_dir(target_dir, &pw).expect("bootstrap");
+    let material = match bootstrap_vault_dir(target_dir, &pw) {
+        Ok(material) => material,
+        Err(credpivot_core::CoreError::VaultTargetParentPermission) => {
+            eprintln!("创建保险库需要在父目录中创建和替换目录，请选择父目录可写、且允许替换的空目录。");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("创建保险库失败：{error}");
+            return 1;
+        }
+    };
     println!("vault_id={}", material.config.vault_id);
     println!("recovery_key={}", material.recovery_display);
     0

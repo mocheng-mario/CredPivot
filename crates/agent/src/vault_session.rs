@@ -331,6 +331,7 @@ impl VaultSession {
     pub fn create_vault(&mut self, password: &str) -> Result<(String, String)> {
         let material = bootstrap_app_vault_dir(&self.vault_dir, password).map_err(|error| match error {
             CoreError::TargetDirectoryNotEmpty => AgentError::VaultTargetNotEmpty,
+            CoreError::VaultTargetParentPermission => AgentError::VaultTargetParentPermission,
             error => AgentError::Vault(error.to_string()),
         })?;
         self.vmk = Some(material.vmk);

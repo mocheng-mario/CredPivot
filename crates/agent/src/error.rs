@@ -22,6 +22,8 @@ pub enum AgentError {
     Vault(String),
     #[error("vault target directory not empty")]
     VaultTargetNotEmpty,
+    #[error("vault target parent permission denied")]
+    VaultTargetParentPermission,
     // 记录标识只通过 App 的结构化错误上下文返回，不拼入日志文案。
     #[error("sync record validation failed: {message}")]
     SyncRecord { message: String, record: serde_json::Value },

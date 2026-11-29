@@ -6,6 +6,8 @@ pub enum CoreError {
     Format(String),
     #[error("invalid format: target directory not empty")]
     TargetDirectoryNotEmpty,
+    #[error("the vault target requires permission to write to its parent and replace the target directory")]
+    VaultTargetParentPermission,
     #[error("authentication failed")]
     Auth,
     #[error("limit exceeded: {0}")]

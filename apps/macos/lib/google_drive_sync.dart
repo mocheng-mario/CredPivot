@@ -61,6 +61,9 @@ class GoogleDriveSync {
   static const _maxVersion = 64 * 1024;
   static const retainedSnapshots = 5;
   static const _importantHistoryAge = Duration(days: 30);
+  static const _protectedSnapshotKind = 'protected-snapshot-v1';
+  static const _protectedSnapshotPrefix = 'protected-';
+  static const _protectedSnapshotFields = 'id,name,parents,mimeType,appProperties,ownedByMe,trashed,createdTime';
   static final _identifier = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
   static final _snapshotPath = RegExp(r'^snapshots/credpivot_[A-Za-z0-9_-]+\.ovb$');
 
@@ -582,6 +585,46 @@ class GoogleDriveSync {
         bytes: body.takeBytes());
   }
 
+  bool _isProtectedSnapshot(Map<String, dynamic> file, String folder) {
+    final name = file['name'], parents = file['parents'], properties = file['appProperties'];
+    return name is String && name.startsWith(_protectedSnapshotPrefix) &&
+        _snapshotPath.hasMatch('snapshots/${name.substring(_protectedSnapshotPrefix.length)}') &&
+        parents is List && parents.contains(folder) &&
+        file['mimeType'] == 'application/octet-stream' && file['trashed'] == false &&
+        properties is Map && properties['credpivot'] == _protectedSnapshotKind;
+  }
+
+  Future<void> _verifySnapshot(int generation, GoogleDriveConnection session,
+      String id, Object? expectedHash, Map<String, dynamic> file) async {
+    if (file['id'] != id || expectedHash is! String) throw error('sync.errors.integrity');
+    var checksum = file['sha256Checksum'];
+    if (checksum == null) {
+      final saved = await _drive(generation, session, 'GET', '/drive/v3/files/$id',
+          query: {'alt': 'media'}, limit: _maxSnapshot);
+      _expect(saved, {200}, failure: 'sync.errors.integrity');
+      checksum = await _hash(saved.bytes);
+    }
+    if (checksum != expectedHash) throw error('sync.errors.integrity');
+  }
+
+  Future<void> _copyProtectedSnapshot(int generation, GoogleDriveConnection session,
+      String folder, _DriveVersion previous, String id) async {
+    final snapshot = previous.head['snapshot'];
+    if (snapshot is! String || !_snapshotPath.hasMatch(snapshot)) throw error('sync.errors.integrity');
+    final name = '$_protectedSnapshotPrefix${snapshot.split('/').last}';
+    // 旧版清理只认识版本链里的快照 ID 和标记为 snapshot-v1 的文件。
+    final reply = await _drive(generation, session, 'POST', '/drive/v3/files/${previous.snapshotId}/copy',
+        query: {'fields': '$_protectedSnapshotFields,sha256Checksum', 'ignoreDefaultVisibility': 'true'},
+        contentType: 'application/json', bytes: utf8.encode(jsonEncode({
+          'id': id, 'name': name, 'parents': [folder],
+          'appProperties': {'credpivot': _protectedSnapshotKind},
+        })));
+    _expect(reply, {200, 201}, failure: 'sync.errors.upload');
+    final file = reply.object;
+    if (file['name'] != name || !_isProtectedSnapshot(file, folder)) throw error('sync.errors.integrity');
+    await _verifySnapshot(generation, session, id, previous.head['sha256'], file);
+  }
+
   Future<Map<String, dynamic>> _publish(int generation, GoogleDriveConnection session, Map<String, dynamic> config,
       Map<String, dynamic> args) async {
     if (args['location'] != config['location']) throw error('sync.errors.configuration');
@@ -596,7 +639,7 @@ class GoogleDriveSync {
       _check(generation);
       return approval['preserve_previous'] == true;
     }
-    await authorize();
+    final shouldProtectPrevious = await authorize();
     await _verifyFolder(generation, session, config);
     final current = await _tip(generation, session, config);
     if (current?.id != args['etag'] || current?.head['revision'] != head['parent'] ||
@@ -605,30 +648,30 @@ class GoogleDriveSync {
     }
     final slot = current?.nextId ?? _id(config['root_id']);
     final sequence = (current?.sequence ?? 0) + 1;
-    final ids = await _ids(generation, session, 2);
+    final protectPrevious = shouldProtectPrevious && current != null;
+    final ids = await _ids(generation, session, protectPrevious ? 3 : 2);
     final snapshot = ids[0], next = ids[1];
     final folder = _id(config['folder_id']);
-    await authorize();
+    final backupId = protectPrevious ? ids[2] : null;
+    if (await authorize() && current != null && backupId == null) {
+      throw error('sync.errors.remoteChanged');
+    }
+    if (current != null && backupId != null) {
+      await _copyProtectedSnapshot(generation, session, folder, current, backupId);
+      await authorize();
+    }
     final uploaded = await _create(generation, session, {
       'id': snapshot, 'name': (head['snapshot'] as String).split('/').last, 'parents': [folder],
       'appProperties': {'credpivot': 'snapshot-v1', 'slot': slot},
     }, archive, 'application/octet-stream');
     _expect(uploaded, {200, 201}, failure: 'sync.errors.upload');
-    final uploadedFile = uploaded.object;
-    if (uploadedFile['id'] != snapshot) throw error('sync.errors.integrity');
-    var checksum = uploadedFile['sha256Checksum'];
-    if (checksum == null) {
-      final saved = await _drive(generation, session, 'GET', '/drive/v3/files/$snapshot',
-          query: {'alt': 'media'}, limit: _maxSnapshot);
-      _expect(saved, {200}, failure: 'sync.errors.integrity');
-      checksum = await _hash(saved.bytes);
+    await _verifySnapshot(generation, session, snapshot, head['sha256'], uploaded.object);
+    if (await authorize() && current != null && backupId == null) {
+      throw error('sync.errors.remoteChanged');
     }
-    if (checksum != head['sha256']) throw error('sync.errors.integrity');
-    final preservePrevious = (await authorize()) && current != null;
     final record = {
       'format': 'credpivot-drive-v1', 'head': head, 'snapshot_id': snapshot, 'next_id': next,
       'sequence': sequence, 'previous_id': current?.id, 'folder_id': folder, 'root_id': config['root_id'],
-      if (preservePrevious) 'preserve_previous': true,
     };
     // 每个已发布版本指定唯一的后继文件 ID。Drive 以同一 ID 创建时只允许一个请求成功。
     final committed = await _create(generation, session, {
@@ -649,12 +692,13 @@ class GoogleDriveSync {
     if (committed.object['id'] != slot) throw error('sync.errors.integrity');
     final visible = await _readVersion(generation, session, config, slot);
     if (visible == null || visible.head['mac'] != head['mac'] || visible.snapshotId != snapshot ||
-        visible.nextId != next || visible.preservePrevious != preservePrevious) {
+        visible.nextId != next) {
       throw error('sync.errors.integrity');
     }
     _latest = visible;
     _latestLocation = config['location'] as String;
-    return {'published': true, 'etag': slot};
+    return {'published': true, 'etag': slot,
+      if (backupId != null) 'remote_backup_path': 'https://drive.google.com/file/d/$backupId/view'};
   }
 
   Future<Map<String, dynamic>> _cleanup(int generation, GoogleDriveConnection session,
@@ -707,7 +751,52 @@ class GoogleDriveSync {
     }
     _prunedThrough = (location: location, sequence: max(prunedThrough, limit), deferred: deferred);
     await _cleanupUnpublishedSnapshots(generation, session, config, tip);
+    await _cleanupProtectedSnapshots(generation, session, folder);
     return {'completed': true};
+  }
+
+  bool _importantHistoryExpired(Object? createdTime, String? responseDate) {
+    final created = createdTime is String ? DateTime.tryParse(createdTime) : null;
+    if (created == null || responseDate == null) return false;
+    try {
+      return created.isBefore(HttpDate.parse(responseDate).subtract(_importantHistoryAge));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _cleanupProtectedSnapshots(int generation, GoogleDriveConnection session, String folder) async {
+    final expired = <String>{};
+    String? page;
+    do {
+      final reply = await _drive(generation, session, 'GET', '/drive/v3/files', query: {
+        'q': "'$folder' in parents and trashed = false and appProperties has { key='credpivot' and value='$_protectedSnapshotKind' }",
+        'fields': 'nextPageToken,files(id,ownedByMe,createdTime)', 'pageSize': '100',
+        if (page != null) 'pageToken': page,
+      });
+      _expect(reply, {200}, failure: 'sync.cleanup.incomplete');
+      final result = reply.object;
+      final files = result['files'] ?? const [];
+      if (files is! List) throw error('sync.cleanup.incomplete');
+      for (final file in files.whereType<Map>()) {
+        if (file['ownedByMe'] == true && _importantHistoryExpired(file['createdTime'], reply.date)) {
+          expired.add(_id(file['id']));
+        }
+      }
+      page = result['nextPageToken'] as String?;
+    } while (page != null);
+    // 分页完成后再清理，删除前重查归属、目录、标记和服务器时间。
+    for (final id in expired) {
+      final path = '/drive/v3/files/$id';
+      final reply = await _drive(generation, session, 'GET', path, query: {'fields': _protectedSnapshotFields});
+      if (reply.status == 404) continue;
+      _expect(reply, {200}, failure: 'sync.cleanup.incomplete');
+      final file = reply.object;
+      if (file['id'] != id || file['ownedByMe'] != true || !_isProtectedSnapshot(file, folder) ||
+          !_importantHistoryExpired(file['createdTime'], reply.date)) continue;
+      final removed = await _drive(generation, session, 'DELETE', path);
+      _expect(removed, {200, 204, 404}, failure: 'sync.cleanup.incomplete');
+    }
   }
 
   Future<void> _cleanupUnpublishedSnapshots(int generation, GoogleDriveConnection session,
@@ -766,13 +855,7 @@ class GoogleDriveSync {
     if (file['name'] != snapshot.split('/').last || file['mimeType'] != 'application/octet-stream') {
       throw error('sync.cleanup.incomplete');
     }
-    if (important) {
-      final created = DateTime.tryParse(file['createdTime']?.toString() ?? '');
-      DateTime? serverTime;
-      try { serverTime = HttpDate.parse(reply.date ?? ''); } catch (_) { /* 时间不可验证时保留快照。 */ }
-      if (created == null || serverTime == null ||
-          !created.isBefore(serverTime.subtract(_importantHistoryAge))) return false;
-    }
+    if (important && !_importantHistoryExpired(file['createdTime'], reply.date)) return false;
     var checksum = file['sha256Checksum'];
     if (checksum == null) {
       final content = await _drive(generation, session, 'GET', path,

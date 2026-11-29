@@ -1265,6 +1265,8 @@ async fn handle_request_inner(
                 }
                 Err(AgentError::VaultTargetNotEmpty) =>
                     AgentResponse::err("vault_target_not_empty", "vault.errors.chooseEmptyDirectory"),
+                Err(AgentError::VaultTargetParentPermission) =>
+                    AgentResponse::err("vault_target_parent_permission", "vault.errors.targetParentPermission"),
                 Err(e) => AgentResponse::err("vault_create", e.to_string()),
             }
         }

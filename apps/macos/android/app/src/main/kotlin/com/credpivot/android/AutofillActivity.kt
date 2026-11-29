@@ -724,6 +724,7 @@ class AutofillActivity : Activity() {
                 val result = readTarget(vault, partitionId, JSONObject().put("type", "credential_group_list").put("scope", "login"))
                 val rows = result.getJSONArray("items")
                 fetchedGroups = (0 until rows.length()).map { rows.getJSONObject(it) }
+                    .filter { it.optString("partition_id") == partitionId }
                 foundExisting = runCatching {
                     val credentials = readTarget(vault, partitionId, JSONObject().put("type", "credential_list").put("limit", 1))
                     credentials.getJSONArray("items").length() > 0

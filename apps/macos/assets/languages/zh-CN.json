@@ -8938,6 +8938,13 @@
         "main_android.dart"
       ]
     },
+    "vault.errors.targetParentPermission": {
+      "source": "创建保险库需要在父目录中创建和替换目录。请选择父目录可写、且允许替换的空目录。",
+      "translation": "创建保险库需要在父目录中创建和替换目录。请选择父目录可写、且允许替换的空目录。",
+      "description": "原子创建保险库时无法在父目录中发布目标的提示。",
+      "placeholders": {},
+      "locations": ["agent_bridge.dart", "main_android.dart"]
+    },
     "vault.errors.operationFailed": {
       "source": "{label} 失败: {error}",
       "translation": "{label} 失败: {error}",

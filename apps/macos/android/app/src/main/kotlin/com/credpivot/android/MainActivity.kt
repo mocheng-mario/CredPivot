@@ -313,11 +313,10 @@ class MainActivity : FlutterActivity() {
         if (!manager.hasEnabledAutofillServices() && runCatching {
             startActivityForResult(Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, app), 101)
         }.isSuccess) return true
-        // 已启用时仍可进入系统管理页，避免直接退回设置首页。
-        if (android.os.Build.VERSION.SDK_INT >= 34 && runCatching {
-            startActivity(Intent("android.settings.CREDENTIAL_PROVIDER", app))
-        }.isSuccess) return true
-        return runCatching { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }.isSuccess
+        // 定向入口不可用时，由 Flutter 展示自动填充的手动设置路径。
+        return android.os.Build.VERSION.SDK_INT >= 35 && runCatching {
+            startActivity(Intent(Settings.ACTION_CREDENTIAL_PROVIDER, app))
+        }.isSuccess
     }
 
     private fun requireUnlocked() {

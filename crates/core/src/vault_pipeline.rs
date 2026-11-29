@@ -32,6 +32,14 @@ fn cleanup_failed_target(dir: &Path) {
     }
 }
 
+fn vault_publish_error(error: std::io::Error) -> CoreError {
+    if matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) {
+        CoreError::VaultTargetParentPermission
+    } else {
+        CoreError::io(error.to_string())
+    }
+}
+
 fn publish_vault_to_empty_dir<T>(
     target: &Path,
     prepare: impl FnOnce(&Path) -> Result<T>,
@@ -47,9 +55,9 @@ fn publish_vault_to_empty_dir<T>(
     ensure_empty_target(target)?;
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| CoreError::io(e.to_string()))?;
+    fs::create_dir_all(parent).map_err(vault_publish_error)?;
     let temporary = tempfile::Builder::new().prefix(".credpivot-vault-").tempdir_in(parent)
-        .map_err(|e| CoreError::io(e.to_string()))?;
+        .map_err(vault_publish_error)?;
     let staging = temporary.path().join("vault");
     let mut directory = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -62,7 +70,7 @@ fn publish_vault_to_empty_dir<T>(
     sync_rebuilt_directory(&staging)?;
     ensure_empty_target(target)?;
     // rename 拒绝覆盖非空目录；失败清理只涉及本次创建的临时目录。
-    fs::rename(&staging, target).map_err(|e| CoreError::io(e.to_string()))?;
+    fs::rename(&staging, target).map_err(vault_publish_error)?;
     let _ = fs::File::open(parent).and_then(|file| file.sync_all());
     Ok(prepared)
 }

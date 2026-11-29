@@ -237,6 +237,8 @@ class AgentBridge {
         return tr('agent.diagnosticMessage.text.item6');
       case 'log_config':
         return tr('agent.diagnosticMessage.text.item7');
+      case 'vault_target_parent_permission':
+        return tr('vault.errors.targetParentPermission');
       default:
         return tr('agent.diagnosticMessage.text.item8');
     }
