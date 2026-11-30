@@ -405,11 +405,15 @@ class GoogleDriveSync {
     }
   }
 
-  Future<GoogleDriveConnection> _configuredConnection(int generation, Map<String, dynamic> config) async {
+  Future<GoogleDriveConnection> _configuredConnection(int generation, Map<String, dynamic> config,
+      {bool compatibilityOnly = false}) async {
     if (_connectionLocation == config['location'] && _connection != null) return _connection!;
     String? refresh;
     if (Platform.isMacOS) {
-      refresh = await _channel.invokeMethod<String>('googleDriveReadToken', {'location': config['location']});
+      refresh = await _channel.invokeMethod<String>('googleDriveReadToken', {
+        'location': config['location'],
+        if (compatibilityOnly) 'compatibility_only': true,
+      });
       if (refresh == null) throw error('sync.googleDrive.authorization');
     }
     _check(generation);
@@ -988,8 +992,13 @@ class GoogleDriveSync {
     if (method == 'webdavBootstrapTemplate') return {};
     final bootstrap = method == 'webdavBootstrapRead';
     final config = bootstrap ? args : settings;
+    final compatibilityOnly = method == 'webdavRead' && args['compatibility_only'] == true;
+    if (compatibilityOnly) {
+      await _agent({'type': 'sync_compatibility_access', 'location': config['location']});
+      _check(generation);
+    }
     final session = bootstrap ? args['drive_connection'] as GoogleDriveConnection
-        : await _configuredConnection(generation, config);
+        : await _configuredConnection(generation, config, compatibilityOnly: compatibilityOnly);
     if (bootstrap) {
       final state = await _agent({'type': 'status'});
       if (state['vault_exists'] != false || state['unlocked'] == true) throw error('sync.bootstrap.existing');

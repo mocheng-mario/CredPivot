@@ -59,7 +59,8 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
   Future<Map<String, dynamic>> agent(Map<String, dynamic> args) async => AgentBridge.payloadOf(await AgentBridge.request(args));
 
   String message(Object problem) {
-    final reason = problem is AgentException ? tr(problem.message.replaceFirst('invalid format: ', '')) :
+    final reason = problem is AgentException ? (problem.isSyncSchemaMismatch
+      ? AgentBridge.friendlyMessage(problem) : tr(problem.message.replaceFirst('invalid format: ', ''))) :
       problem is PlatformException ? problem.message ?? tr(problem.code) : tr('sync.errors.operation');
     final details = problem is AgentException ? problem.details : null;
     final record = details?['record'];

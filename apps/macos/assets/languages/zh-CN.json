@@ -15127,15 +15127,76 @@
       ]
     },
     "sync.errors.schemaVersion": {
-      "source": "远端使用不同的数据结构版本。当前本地数据已升级，请保留备份后重新接入新的远端同步空间，并让所有设备使用同一版本 App。",
-      "translation": "远端使用不同的数据结构版本。当前本地数据已升级，请保留备份后重新接入新的远端同步空间，并让所有设备使用同一版本 App。",
-      "description": "Credential partitions, group rename and atomic migration of related records.",
+      "source": "本机与远端的数据结构版本不兼容。请保留现有连接和备份，检查两端版本后重试同步。",
+      "translation": "本机与远端的数据结构版本不兼容。请保留现有连接和备份，检查两端版本后重试同步。",
+      "description": "同步结构版本不兼容的通用提示",
       "placeholders": {},
       "locations": [
-        "credential_partitions.dart",
-        "credential_group_ui.dart",
-        "partitions.rs",
+        "agent_bridge.dart",
         "sync.rs"
+      ]
+    },
+    "sync.errors.schemaRemoteNewer": {
+      "source": "本机 Schema {local}，远端 Schema {remote}。请升级本机 CredPivot 后重试同步。",
+      "translation": "本机 Schema {local}，远端 Schema {remote}。请升级本机 CredPivot 后重试同步。",
+      "description": "同步快照兼容性检查",
+      "placeholders": {
+        "local": "本机结构版本",
+        "remote": "远端结构版本"
+      },
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "sync.errors.schemaRemoteOlder": {
+      "source": "本机 Schema {local}，远端 Schema {remote}。请保留现有连接和备份，等远端升级到兼容版本后再试。",
+      "translation": "本机 Schema {local}，远端 Schema {remote}。请保留现有连接和备份，等远端升级到兼容版本后再试。",
+      "description": "同步快照兼容性检查",
+      "placeholders": {
+        "local": "本机结构版本",
+        "remote": "远端结构版本"
+      },
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "sync.compatibility.check": {
+      "source": "检查同步兼容性",
+      "translation": "检查同步兼容性",
+      "description": "同步快照兼容性检查",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.compatibility.checking": {
+      "source": "正在检查远端快照兼容性",
+      "translation": "正在检查远端快照兼容性",
+      "description": "同步快照兼容性检查",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.compatibility.empty": {
+      "source": "远端没有可检查的保险库快照。",
+      "translation": "远端没有可检查的保险库快照。",
+      "description": "同步快照兼容性检查",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.compatibility.passed": {
+      "source": "本机 Schema {local}，远端 Schema {remote}。远端快照已通过读取和兼容性校验。",
+      "translation": "本机 Schema {local}，远端 Schema {remote}。远端快照已通过读取和兼容性校验。",
+      "description": "同步快照兼容性检查",
+      "placeholders": {
+        "local": "本机结构版本",
+        "remote": "远端结构版本"
+      },
+      "locations": [
+        "webdav_sync.dart"
       ]
     },
     "settings.security.autoUnlockOnWake": {
@@ -19511,6 +19572,8 @@
       "description": "WebDAV master password change state and confirmation.",
       "placeholders": {},
       "locations": [
+        "android_webdav.dart",
+        "CredPivotPlatform.swift",
         "webdav_sync.dart",
         "sync.rs"
       ]

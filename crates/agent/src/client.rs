@@ -28,7 +28,10 @@ pub async fn call_in_process(
     state: &Arc<Mutex<IpcState>>,
     req: AgentRequest,
 ) -> AgentResponse {
-    expire_idle_session(state).await;
+    // 自检仅判断会话是否过期，避免触发锁库时写入恢复点。
+    if !req.is_sync_compatibility_request() {
+        expire_idle_session(state).await;
+    }
     // 日志扫描不能占着进程内 IPC 锁，否则验证、状态和授权确认都要排队。
     #[cfg(not(target_os = "android"))]
     if req.is_ssh_auth_log() {

@@ -27,6 +27,8 @@ pub enum AgentError {
     // 记录标识只通过 App 的结构化错误上下文返回，不拼入日志文案。
     #[error("sync record validation failed: {message}")]
     SyncRecord { message: String, record: serde_json::Value },
+    #[error("sync schema mismatch (local {local}, remote {remote})")]
+    SyncSchemaMismatch { local: i32, remote: i32 },
 }
 
 impl From<std::io::Error> for AgentError {

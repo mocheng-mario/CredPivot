@@ -517,7 +517,8 @@ async fn handle_request_inner(
         | AgentRequest::SettingsTemplateGet | AgentRequest::SettingsTemplatePreview { .. }
         | AgentRequest::AppAutofillLogin { .. }
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
-        | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
+        | AgentRequest::SyncStatus | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
+        | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
         | AgentRequest::SyncPreviewPage { .. }
         | AgentRequest::SyncGoogleDriveConfigure { .. }
         | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect
@@ -535,7 +536,7 @@ async fn handle_request_inner(
         return AgentResponse::err("forbidden", "authentication control is App-only");
     }
     // 连接、取消及周期状态查询必须保持轻量；恢复点已有独立定时任务，不能挡住验证弹窗。
-    if !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
+    if !req.is_sync_compatibility_request() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
         | AgentRequest::BrowserExtensionId { .. }
@@ -615,7 +616,8 @@ async fn handle_request_inner(
         AgentRequest::PartitionRequest { .. } | AgentRequest::AndroidPasswordSave { .. } =>
             AgentResponse::err("bad_args", "nested partition scope is not supported"),
         request @ (AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
-            | AgentRequest::SyncStatus | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
+            | AgentRequest::SyncStatus | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
+            | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
             | AgentRequest::SyncPreviewPage { .. }
             | AgentRequest::SyncGoogleDriveConfigure { .. }
             | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect) => {
@@ -640,6 +642,8 @@ async fn handle_request_inner(
                 Err(AgentError::Vault(message))=>AgentResponse::err("sync_error",message),
                 Err(AgentError::SyncRecord { message, record }) =>
                     AgentResponse::err_with_details("sync_error", message, json!({"record":record})),
+                Err(AgentError::SyncSchemaMismatch { local, remote }) => AgentResponse::err_with_details(
+                    "sync_error", "sync.errors.schemaVersion", json!({"local_schema_version":local,"remote_schema_version":remote})),
                 Err(_)=>AgentResponse::err("sync_error","sync.errors.operation"),
             }
         }

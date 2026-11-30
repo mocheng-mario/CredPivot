@@ -305,7 +305,17 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
   private func unlocked() -> Bool {
     LocalVaultUnlock.request(["type":"status"])?["unlocked"] as? Bool == true
   }
+  private func compatibilityAccess() throws -> [String: Any] {
+    let response = LocalVaultUnlock.response(["type":"sync_compatibility_access"])
+    if let payload = response?["payload"] as? [String: Any], response?["type"] as? String == "ok" { return payload }
+    throw WebDAVFailure(response?["message"] as? String ?? "sync.errors.operation")
+  }
   private func transferAllowed(_ config: [String: Any]) -> Bool {
+    if config["_compatibility_only"] as? Bool == true {
+      guard let location = config["location"] as? String,
+            let access = try? compatibilityAccess(), let webdav = access["webdav"] as? [String: Any] else { return false }
+      return webdav["location"] as? String == location
+    }
     if config["_bootstrap_read_only"] as? Bool == true {
       guard let status = LocalVaultUnlock.request(["type":"status"]) else { return false }
       return status["vault_exists"] as? Bool == false && status["unlocked"] as? Bool != true
@@ -459,9 +469,10 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
   private func request(_ config: [String: Any], _ path: String, method: String = "GET", data: Data? = nil,
                        headers: [String: String] = [:], limit: Int = 64 * 1024 * 1024,
                        listingPage: URL? = nil) async throws -> WebDAVTransfer.Reply {
+    let compatibilityOnly = config["_compatibility_only"] as? Bool == true
     guard transferAllowed(config) else { throw WebDAVFailure("sync.errors.locked") }
     try requireScope(config,method:method)
-    if config["_bootstrap_read_only"] as? Bool == true, method != "GET" { throw WebDAVFailure("sync.errors.operation") }
+    if (compatibilityOnly || config["_bootstrap_read_only"] as? Bool == true), method != "GET" { throw WebDAVFailure("sync.errors.operation") }
     guard config["_transfer_generation"] as? Int == generation else { throw WebDAVFailure(cancellationKey) }
     try authorizePublish(config)
     guard let root = config["root"] as? String, let base = URL(string:root),
@@ -517,7 +528,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     guard transferAllowed(config) else { throw WebDAVFailure("sync.errors.locked") }
     guard currentGeneration == generation else { throw WebDAVFailure(cancellationKey) }
     try authorizePublish(config)
-    if (method == "GET" || method == "DELETE") && reply.response.statusCode == 404 { recordProbe(config,path:path,pending:false) }
+    if !compatibilityOnly, (method == "GET" || method == "DELETE") && reply.response.statusCode == 404 { recordProbe(config,path:path,pending:false) }
     switch reply.response.statusCode {
     case 401: throw WebDAVFailure("sync.errors.unauthorized", status:401)
     case 403: throw WebDAVFailure("sync.errors.forbidden", status:403)
@@ -940,7 +951,11 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     }
   }
   private func validSnapshot(_ head: [String: Any]) throws -> String {
-    guard head["format"] as? String == "credpivot-sync", let version = head["version"] as? Int, [1, 2].contains(version),
+    guard head["format"] as? String == "credpivot-sync", let version = head["version"] as? Int else {
+      throw WebDAVFailure("sync.errors.format")
+    }
+    if version > 2 { throw WebDAVFailure("sync.errors.clientUpgrade") }
+    guard [1, 2].contains(version),
           let path = head["snapshot"] as? String,
           path.range(of:"^snapshots/credpivot_[A-Za-z0-9_-]+\\.ovb$", options:.regularExpression) != nil,
           path.count <= 180 else { throw WebDAVFailure("sync.errors.format") }
@@ -956,7 +971,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
             let head = try JSONSerialization.jsonObject(with:reply.data) as? [String: Any] else { throw WebDAVFailure("sync.errors.format") }
       let tag: String?
       let canUpload = try scopeAllowed(config,writing:true)
-      if config["_bootstrap_read_only"] as? Bool == true || !canUpload || blockedWrites.contains(config["location"] as? String ?? "") { tag = try? etag(reply) }
+      if config["_compatibility_only"] as? Bool == true || config["_bootstrap_read_only"] as? Bool == true || !canUpload || blockedWrites.contains(config["location"] as? String ?? "") { tag = try? etag(reply) }
       else { tag = try etag(reply) }
       let path = try validSnapshot(head)
       let snapshot = try await request(config,path,limit:maxSnapshot)
@@ -1496,12 +1511,14 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
   }
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any] ?? [:]
+    let compatibilityOnly = call.method == "webdavRead" && args["compatibility_only"] as? Bool == true
     let bootstrap = ["webdavBootstrapRead", "webdavBootstrapTemplate"].contains(call.method)
     if bootstrap {
       guard let state = LocalVaultUnlock.request(["type":"status"]), state["vault_exists"] as? Bool == false, state["unlocked"] as? Bool != true else {
         result(FlutterError(code:"sync.bootstrap.existing",message:NativePresentation.tr("sync.bootstrap.existing"),details:nil)); return
       }
-    } else if !unlocked() { result(FlutterError(code:"locked",message:NativePresentation.tr("sync.errors.locked"),details:nil)); return }
+    } else if !compatibilityOnly && !unlocked() { result(FlutterError(code:"locked",message:NativePresentation.tr("sync.errors.locked"),details:nil)); return }
     if call.method == "webdavSettings" {
       var value = settings() ?? [:]
       if let location = value["location"] as? String {
@@ -1516,7 +1533,16 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       defer { busy = false }
       var testChecks: [[String: Any]] = []
       do {
-        let args = call.arguments as? [String: Any] ?? [:]
+        if compatibilityOnly {
+          let access = try compatibilityAccess()
+          guard var config = access["webdav"] as? [String: Any], let policy = access["policy"] else {
+            throw WebDAVFailure("sync.errors.configuration")
+          }
+          config["_compatibility_only"] = true
+          config["_sync_policy"] = policy
+          config["_transfer_generation"] = generation
+          result(try await read(config, knownETag: nil)); return
+        }
         if bootstrap {
           let next = try normalized(args)
           guard let password = args["password"] as? String, !password.isEmpty else { throw WebDAVFailure("sync.errors.passwordMissing") }
@@ -1624,7 +1650,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         if try scopeAllowed(config,writing:true) { await retryProbeCleanup(config) }
         switch call.method {
         case "webdavProbe": writeCapabilities = try await probe(config); result(["ok":true])
-        case "webdavRead": result(try await read(config,knownETag:args["etag"] as? String))
+        case "webdavRead": result(try await read(config, knownETag: args["etag"] as? String))
         case "webdavPublish": result(try await publish(config,args:args))
         case "webdavCleanup": result(try await cleanup(config,args:args))
         case "webdavSyncSettings": result(await syncSettings(config))
@@ -2206,8 +2232,18 @@ final class CredPivotPlatform: NSObject {
       }
       result(SHA256.hash(data: bytes.data).map { String(format: "%02x", $0) }.joined())
     case "googleDriveReadToken", "googleDriveWriteToken":
-      guard agentIsUnlocked(), let args = call.arguments as? [String: Any], let location = args["location"] as? String,
+      guard let args = call.arguments as? [String: Any], let location = args["location"] as? String,
             location.utf8.count == 64, location.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+        result(FlutterError(code: "sync.errors.locked", message: nil, details: nil)); return
+      }
+      let compatibilityOnly = call.method == "googleDriveReadToken" && args["compatibility_only"] as? Bool == true
+      if compatibilityOnly {
+        let access = LocalVaultUnlock.response(["type":"sync_compatibility_access", "location":location])
+        guard access?["type"] as? String == "ok" else {
+          let key = access?["message"] as? String ?? "sync.errors.operation"
+          result(FlutterError(code:key, message:NativePresentation.tr(key), details:nil)); return
+        }
+      } else if !agentIsUnlocked() {
         result(FlutterError(code: "sync.errors.locked", message: nil, details: nil)); return
       }
       var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
@@ -2324,7 +2360,7 @@ final class CredPivotPlatform: NSObject {
         }
         return
       }
-      if ["vault_export_bundle", "vault_inspect_bundle", "vault_import_bundle", "vault_verify_ovb"].contains(requestType) {
+      if ["vault_export_bundle", "vault_inspect_bundle", "vault_import_bundle", "vault_verify_ovb", "sync_check_compatibility"].contains(requestType) {
         DispatchQueue.global(qos: .userInitiated).async {
           let response = credpivotAgentRequestJsonString(json)
           DispatchQueue.main.async {
@@ -2890,12 +2926,15 @@ enum LocalVaultUnlock {
   }
 
   static func request(_ body: [String: Any]) -> [String: Any]? {
+    guard let result = response(body), result["type"] as? String == "ok" else { return nil }
+    return result["payload"] as? [String: Any]
+  }
+
+  static func response(_ body: [String: Any]) -> [String: Any]? {
     guard let data = try? JSONSerialization.data(withJSONObject: body),
           let json = String(data: data, encoding: .utf8),
-          let response = credpivotAgentRequestJsonString(json).data(using: .utf8),
-          let result = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
-          result["type"] as? String == "ok" else { return nil }
-    return result["payload"] as? [String: Any]
+          let response = credpivotAgentRequestJsonString(json).data(using: .utf8) else { return nil }
+    return try? JSONSerialization.jsonObject(with: response) as? [String: Any]
   }
 
   private static func query(_ account: String) -> [String: Any] {

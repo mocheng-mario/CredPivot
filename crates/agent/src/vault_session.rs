@@ -267,6 +267,11 @@ impl VaultSession {
         self.unlocked && (self.last_activity.elapsed() > self.idle_timeout || self.master_password_required())
     }
 
+    pub(crate) fn idle_expired_with_settings(&self, settings: &credpivot_core::AppSettings) -> bool {
+        self.unlocked && (self.last_activity.elapsed() > Duration::from_secs(settings.vault_idle_seconds)
+            || self.master_password_reason_with_settings(settings).is_some())
+    }
+
     /// 丢掉内存中的密钥，不写恢复点。重置前使用，避免把即将删除的库再备份一份。
     pub fn discard_secrets(&mut self) {
         self.terminal_connections.clear();
@@ -394,12 +399,16 @@ impl VaultSession {
     }
 
     pub fn master_password_reason(&self) -> Option<&'static str> {
+        self.master_password_reason_with_settings(&self.settings)
+    }
+
+    fn master_password_reason_with_settings(&self, settings: &credpivot_core::AppSettings) -> Option<&'static str> {
         let now = authentication_time_ms();
         let policy = &self.local_unlock_policy;
         if policy.last_master_ms == 0 || policy.last_unlock_ms == 0 { Some("policy_missing") }
         else if now < policy.last_master_ms || now < policy.last_unlock_ms { Some("clock_changed") }
-        else if now.saturating_sub(policy.last_master_ms) >= self.settings.master_password_days * 86_400_000 { Some("master_period") }
-        else if now.saturating_sub(policy.last_unlock_ms) >= self.settings.master_password_idle_hours * 3_600_000 { Some("unlock_idle") }
+        else if now.saturating_sub(policy.last_master_ms) >= settings.master_password_days * 86_400_000 { Some("master_period") }
+        else if now.saturating_sub(policy.last_unlock_ms) >= settings.master_password_idle_hours * 3_600_000 { Some("unlock_idle") }
         else { None }
     }
 

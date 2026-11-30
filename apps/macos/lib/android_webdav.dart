@@ -121,8 +121,14 @@ class AndroidWebDav {
     for (final client in _clients.toList()) { client.close(force: true); }
   }
 
-  Future<void> _check(int epoch, {Map<String, dynamic>? publishing}) async {
+  Future<void> _check(int epoch, {Map<String, dynamic>? publishing, String? compatibilityLocation}) async {
     if (epoch != _epoch) _fail(_cancellationKey);
+    if (compatibilityLocation != null) {
+      final access = await _agent({'type': 'sync_compatibility_access'});
+      if ((access['webdav'] as Map?)?['location'] != compatibilityLocation) _fail('sync.errors.configuration');
+      if (epoch != _epoch) _fail(_cancellationKey);
+      return;
+    }
     final state = await _agent({'type': 'status'});
     if (_bootstrapRead) {
       if (state['vault_exists'] != false || state['unlocked'] == true) _fail('sync.bootstrap.existing');
@@ -139,7 +145,8 @@ class AndroidWebDav {
 
   Future<String> _password(Map<String, dynamic> config) async {
     if (config['_password'] is String) return config['_password'] as String;
-    final password = await _channel.invokeMethod<String>('androidSecureRead', config['location']);
+    final method = config['_compatibility_only'] == true ? 'androidSecureReadForSyncCheck' : 'androidSecureRead';
+    final password = await _channel.invokeMethod<String>(method, config['location']);
     if (password == null || password.isEmpty) _fail('sync.errors.passwordMissing');
     return password;
   }
@@ -204,11 +211,12 @@ class AndroidWebDav {
   Future<_DavReply> _request(Map<String, dynamic> config, String path, int epoch,
       {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024 * 1024,
       Map<String, dynamic>? publishing}) async {
+    final location = config['location'] as String;
+    final compatibilityLocation = config['_compatibility_only'] == true ? location : null;
+    if ((_bootstrapRead || compatibilityLocation != null) && method != 'GET') _fail('sync.errors.operation');
     final writing = !['GET', 'HEAD', 'PROPFIND'].contains(method);
     if (!await _scopeAllowed(config, writing: writing)) _fail('sync.policy.disabled');
-    if (_bootstrapRead && method != 'GET') _fail('sync.errors.operation');
-    await _check(epoch, publishing: publishing);
-    final location = config['location'] as String;
+    await _check(epoch, publishing: publishing, compatibilityLocation: compatibilityLocation);
     if (writing) {
       await _loadProbeJournal();
       if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
@@ -242,7 +250,7 @@ class AndroidWebDav {
         }
         return _DavReply(response.statusCode, buffer.takeBytes(), response.headers);
       })().timeout(const Duration(seconds: 45));
-      await _check(epoch, publishing: publishing);
+      await _check(epoch, publishing: publishing, compatibilityLocation: compatibilityLocation);
       if (reply.status == 401) _fail('sync.errors.unauthorized', details: {'http_status': reply.status});
       if (reply.status == 403) _fail('sync.errors.forbidden', details: {'http_status': reply.status});
       if (reply.status == 429) {
@@ -512,8 +520,9 @@ class AndroidWebDav {
   }
 
   String _snapshot(Map<String, dynamic> head) {
-    final path = head['snapshot'];
-    if (head['format'] != 'credpivot-sync' || ![1, 2].contains(head['version']) || path is! String || path.length > 180 ||
+    final path = head['snapshot'], version = head['version'];
+    if (head['format'] == 'credpivot-sync' && version is int && version > 2) _fail('sync.errors.clientUpgrade');
+    if (head['format'] != 'credpivot-sync' || ![1, 2].contains(version) || path is! String || path.length > 180 ||
         !RegExp(r'^snapshots/credpivot_[A-Za-z0-9_-]+\.ovb$').hasMatch(path)) { _fail('sync.errors.format'); }
     return path;
   }
@@ -534,7 +543,7 @@ class AndroidWebDav {
   }
 
   Future<Map<String, dynamic>> _read(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
-    final readOnly = _bootstrapRead || !await _probeJournalReadable() ||
+    final readOnly = config['_compatibility_only'] == true || _bootstrapRead || !await _probeJournalReadable() ||
         _blockedWrites.contains(config['location']) || !await _scopeAllowed(config, writing: true);
     for (var attempt = 0; attempt < 3; attempt++) {
       final reply = await _request(config, 'head.json', epoch, headers: attempt == 0 && args['etag'] is String ? {'If-None-Match': args['etag'] as String} : {}, limit: 64 * 1024);
@@ -825,8 +834,16 @@ class AndroidWebDav {
     _busy = true;
     _bootstrapRead = method == 'webdavBootstrapRead' || method == 'webdavBootstrapTemplate';
     final epoch = _epoch, args = arguments ?? <String, dynamic>{};
+    final compatibilityOnly = method == 'webdavRead' && args['compatibility_only'] == true;
     final checks = <Map<String, dynamic>>[];
     try {
+      if (compatibilityOnly) {
+        final access = await _agent({'type': 'sync_compatibility_access'});
+        final webdav = access['webdav'], policy = access['policy'];
+        if (webdav is! Map || policy is! Map) _fail('sync.errors.configuration');
+        final config = {...Map<String, dynamic>.from(webdav), '_sync_policy': policy, '_compatibility_only': true};
+        return await _read(config, const {}, epoch);
+      }
       await _check(epoch);
       if (_bootstrapRead) {
         final draft = await _normalize(args);
@@ -922,7 +939,7 @@ class AndroidWebDav {
       if (method == 'webdavPublishTemplate') return await _publishTemplate(config, epoch);
       _fail('sync.errors.operation');
     } on PlatformException catch (error) {
-      await _logFailure(method, error);
+      if (!compatibilityOnly) await _logFailure(method, error);
       if (method == 'webdavTest') {
         final details = error.details is Map ? Map<String, dynamic>.from(error.details as Map) : <String, dynamic>{};
         final key = const {'endpoint': 'directoryEndpoint', 'target': 'directoryTarget',
@@ -933,7 +950,7 @@ class AndroidWebDav {
       }
       rethrow;
     } catch (error) {
-      await _logFailure(method, error);
+      if (!compatibilityOnly) await _logFailure(method, error);
       rethrow;
     } finally { _bootstrapRead = false; _busy = false; }
   }

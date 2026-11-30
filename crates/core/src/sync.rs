@@ -1139,19 +1139,50 @@ fn decode_remote(
     } else {
         return Err(CoreError::format("sync.errors.remotePassword"));
     });
-    verify_head(head, &vmk)?;
-    let envelope: Envelope = serde_json::from_slice(&plain).map_err(|_| invalid())?;
-    if envelope.schema_version != crate::SCHEMA_USER_VERSION {
-        return Err(CoreError::format("sync.errors.schemaVersion"));
-    }
+    verify_head(head, &vmk).map_err(|_| CoreError::format("sync.errors.integrity"))?;
+    let envelope = match serde_json::from_slice::<Envelope>(&plain) {
+        Ok(envelope) if envelope.schema_version == crate::SCHEMA_USER_VERSION => envelope,
+        _ => {
+            // 同一同步协议中的新版快照可能已更改 document 的结构。
+            // 仅从已认证、与入口匹配的外层字段判断 Schema，兼容时仍要求完整解析。
+            #[derive(Deserialize)]
+            struct Metadata<'a> {
+                format: &'a str,
+                version: u32,
+                schema_version: i32,
+                generation: &'a str,
+                revision: &'a str,
+                parent: Option<&'a str>,
+                #[serde(rename = "vault_json")]
+                _vault_json: serde::de::IgnoredAny,
+                #[serde(rename = "document")]
+                _document: serde::de::IgnoredAny,
+            }
+            let metadata: Metadata<'_> = serde_json::from_slice(&plain).map_err(|_| invalid())?;
+            if metadata.schema_version > 0
+                && metadata.schema_version != crate::SCHEMA_USER_VERSION
+                && metadata.format == FORMAT
+                && metadata.version == head.version
+                && metadata.generation == head.generation
+                && metadata.revision == head.revision
+                && metadata.parent == head.parent.as_deref()
+                && header.vault_id.to_string() == head.vault_id
+            {
+                return Err(CoreError::SyncSchemaMismatch {
+                    local: crate::SCHEMA_USER_VERSION,
+                    remote: metadata.schema_version,
+                });
+            }
+            return Err(invalid());
+        }
+    };
     let config = crate::parse_config(&envelope.vault_json)?;
-    config.verify_mac(&vmk)?;
+    config.verify_mac(&vmk).map_err(|_| CoreError::format("sync.errors.integrity"))?;
     if encoded(&config.key_slots)? != encoded(&header.slots)? {
         return Err(invalid());
     }
     if envelope.format != FORMAT
         || envelope.version != head.version
-        || envelope.schema_version != crate::SCHEMA_USER_VERSION
         || !valid_host_name(&envelope.host_name)
         || envelope.generation != head.generation
         || envelope.revision != head.revision
@@ -1163,6 +1194,22 @@ fn decode_remote(
     }
     validate_document(&envelope.document)?;
     Ok((envelope, config, vmk))
+}
+
+pub fn check_compatibility(
+    conn: &Connection,
+    location: &str,
+    head: &Head,
+    bytes: &[u8],
+    vmk: &[u8; 32],
+) -> Result<i32> {
+    let state = binding(conn)?.filter(|state| state.location == location)
+        .ok_or_else(|| CoreError::format("sync.errors.initialRequired"))?;
+    if read_state::<bool>(conn, "bootstrap_pending")? == Some(true) {
+        return Err(CoreError::format("sync.errors.initialRequired"));
+    }
+    let (envelope, _, _) = decode_remote(bytes, head, vmk, "", state.previous_remote_vmk.as_deref())?;
+    Ok(envelope.schema_version)
 }
 
 pub fn prepare(

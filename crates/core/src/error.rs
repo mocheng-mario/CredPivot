@@ -18,6 +18,8 @@ pub enum CoreError {
     BadSecret,
     #[error("revision conflict")]
     Conflict,
+    #[error("sync schema mismatch (local {local}, remote {remote})")]
+    SyncSchemaMismatch { local: i32, remote: i32 },
     /// 仅含白名单记录标识；错误的显示文案不自动展开名称、账号等私有元数据。
     #[error("record validation failed: {source}")]
     RecordValidation {

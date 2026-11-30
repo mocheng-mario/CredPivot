@@ -42,6 +42,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   String templateError = '';
   DateTime? templateUploadedAt;
   String progress = '', lastResult = '';
+  String compatibilityResult = '';
   Map<String, dynamic>? errorRecord;
   Future<void> Function(String message)? onFailure;
   bool _showingFailure = false;
@@ -130,6 +131,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       templateUploadedAt = null;
       progress = '';
       lastResult = '';
+      compatibilityResult = '';
       _attention = false;
       _invoke('webdavCancel').catchError((Object _) => <String, dynamic>{});
     } else {
@@ -170,6 +172,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final hostInfo = await AgentBridge.syncHostInfo();
     if (epoch != _epoch || !unlocked) return;
     if (settings['location'] != nextSettings['location']) {
+      compatibilityResult = '';
       templateError = '';
       templateUploadedAt = null;
       scopeDraft = null;
@@ -255,7 +258,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
                   'sync.errors.remoteChanged',
                   'sync.errors.localChanged'
                 ].contains(e.code));
-        if (localChanged) preview = {};
+        if (localChanged || (e is AgentException && e.isSyncSchemaMismatch)) preview = {};
         _attention = !retryable;
         final serverDelay = e is PlatformException && e.details is Map
             ? (e.details as Map)['retry_after']
@@ -293,13 +296,11 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   String _operationError(Object error) {
-    if (error is AgentException) {
-      return error.code == 'sync_error'
-          ? tr(error.message)
-          : AgentBridge.friendlyMessage(error);
-    }
+    if (error is AgentException) return AgentBridge.friendlyMessage(error);
     if (error is PlatformException) {
-      return error.message ?? tr('sync.errors.network');
+      final message = error.message;
+      if (error.code == 'sync_error' && message != null) return tr(message);
+      return message ?? tr('sync.errors.network');
     }
     return tr('sync.errors.operation');
   }
@@ -407,6 +408,51 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           }
         } finally { await _syncSettings(epoch); }
       });
+
+  Future<void> checkCompatibility() async {
+    if (!unlocked || busy || _showingFailure || !connected || !vaultDownload || scopesChanged) return;
+    final epoch = _epoch;
+    final location = settings['location'] as String;
+    bool isCurrent() => epoch == _epoch && unlocked && settings['location'] == location && connected && vaultDownload;
+    busy = true;
+    progress = 'sync.compatibility.checking';
+    compatibilityResult = '';
+    notifyListeners();
+    try {
+      // 独立读取，避免进入会确认待发布任务或自动应用的同步流程。
+      final remote = await _native('webdavRead', {'compatibility_only': true});
+      if (!isCurrent()) return;
+      if (remote['location'] != location) throw AgentException('sync_error', 'sync.errors.configuration');
+      if (remote['empty'] == true) {
+        await _agent({'type': 'sync_compatibility_access', 'location': location});
+        if (!isCurrent()) return;
+        compatibilityResult = tr('sync.compatibility.empty');
+        return;
+      }
+      final result = await _agent({
+        'type': 'sync_check_compatibility',
+        'location': location,
+        'head': remote['head'],
+        'remote_ovb': remote['remote_ovb'],
+      });
+      if (!isCurrent()) return;
+      compatibilityResult = tr('sync.compatibility.passed', args: {
+        'local': result['local_schema_version'],
+        'remote': result['remote_schema_version'],
+      });
+    } catch (error) {
+      if (!isCurrent()) return;
+      compatibilityResult = _operationError(error);
+      if (error is AgentException && error.isSyncSchemaMismatch) {
+        _attention = true;
+        preview = {};
+      }
+    } finally {
+      busy = false;
+      progress = '';
+      notifyListeners();
+    }
+  }
 
   void updateScopes(Map<String, dynamic> selected) {
     scopeDraft = sameSyncScopes(selected, policy) ? null : selected;
@@ -1761,6 +1807,10 @@ class WebDavSyncPage extends StatelessWidget {
                             AppNotice(sync.failureMessage),
                             const SizedBox(height: 16)
                           ],
+                          if (sync.compatibilityResult.isNotEmpty) ...[
+                            AppNotice(sync.compatibilityResult),
+                            const SizedBox(height: 16),
+                          ],
                           if (sync.cleanupNotice.isNotEmpty) ...[
                             AppNotice(sync.cleanupNotice),
                             const SizedBox(height: 16)
@@ -1846,6 +1896,11 @@ class WebDavSyncPage extends StatelessWidget {
                           ],
                           const SizedBox(height: 20),
                           Wrap(spacing: 10, runSpacing: 10, children: [
+                            if (sync.connected && sync.vaultDownload)
+                              OutlinedButton(
+                                onPressed: sync.busy || sync.scopesChanged ? null : sync.checkCompatibility,
+                                child: const LText('sync.compatibility.check'),
+                              ),
                             if (sync.connected && sync.vaultDownload)
                               OutlinedButton(
                                   onPressed: sync.busy || sync.scopesChanged || sync.needsPassword || sync.status['password_state'] == 'pending_publish'

@@ -210,6 +210,14 @@ class AgentBridge {
           (e.message.contains('agent_not_started') || e.message.contains('agent not started')));
 
   static String friendlyMessage(AgentException e) {
+    if (e.isSyncSchemaMismatch) {
+      final local = e.details?['local_schema_version'];
+      final remote = e.details?['remote_schema_version'];
+      if (local is int && remote is int && remote != local) {
+        return tr(remote > local ? 'sync.errors.schemaRemoteNewer' : 'sync.errors.schemaRemoteOlder',
+          args: {'local': local, 'remote': remote});
+      }
+    }
     if (e.code == 'sync_error') return tr(e.message);
     if (e.code == 'auth_required') return tr('agent.friendlyMessage.text');
     if (isAgentNotStartedError(e)) {
@@ -933,6 +941,7 @@ class AgentException implements Exception {
   final String code;
   final String message;
   final Map<String, dynamic>? details;
+  bool get isSyncSchemaMismatch => code == 'sync_error' && message == 'sync.errors.schemaVersion';
   @override
   String toString() => '$code: $message';
 }

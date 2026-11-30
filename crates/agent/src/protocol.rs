@@ -23,6 +23,8 @@ pub enum AgentRequest {
     Ping,
     Status,
     SyncStatus,
+    SyncCompatibilityAccess { location: Option<String> },
+    SyncCheckCompatibility { location: String, head: credpivot_core::sync::Head, remote_ovb: String },
     SyncPolicyGet { #[serde(default)] location: String },
     SyncPolicySet { #[serde(default)] location: String, policy: credpivot_core::sync_policy::SyncPolicy },
     SyncControlAuthorize,
@@ -368,6 +370,10 @@ pub enum AgentRequest {
 }
 
 impl AgentRequest {
+    pub(crate) fn is_sync_compatibility_request(&self) -> bool {
+        matches!(self, Self::SyncCompatibilityAccess { .. } | Self::SyncCheckCompatibility { .. })
+    }
+
     #[cfg(not(target_os = "android"))]
     pub fn is_ssh_auth_log(&self) -> bool {
         matches!(self, Self::VaultManage { action: credpivot_core::VaultAction::SshAuthLog })
@@ -381,6 +387,8 @@ impl AgentRequest {
             Self::Ping => "ping",
             Self::Status => "status",
             Self::SyncStatus => "sync_status",
+            Self::SyncCompatibilityAccess { .. } => "sync_compatibility_access",
+            Self::SyncCheckCompatibility { .. } => "sync_check_compatibility",
             Self::SyncPolicyGet { .. } => "sync_policy_get",
             Self::SyncPolicySet { .. } => "sync_policy_set",
             Self::SyncControlAuthorize => "sync_control_authorize",

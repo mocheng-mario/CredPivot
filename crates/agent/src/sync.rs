@@ -11,6 +11,9 @@ use zeroize::Zeroizing;
 
 fn vault_error(e: credpivot_core::CoreError) -> AgentError {
     let e = match e {
+        credpivot_core::CoreError::SyncSchemaMismatch { local, remote } => {
+            return AgentError::SyncSchemaMismatch { local, remote };
+        }
         credpivot_core::CoreError::RecordValidation { record, source } => {
             return match vault_error(*source) {
                 AgentError::Vault(message) => AgentError::SyncRecord { message, record },
@@ -47,6 +50,24 @@ fn apply_error(error: credpivot_core::CoreError, stage: &'static str) -> AgentEr
         }
         error => error,
     }
+}
+
+fn compatibility_settings(vault: &VaultSession) -> Result<credpivot_core::AppSettings> {
+    let settings = credpivot_core::read_app_settings()
+        .map_err(|_| AgentError::Vault("sync.errors.settingsRead".into()))?;
+    if !vault.unlocked || vault.idle_expired_with_settings(&settings) {
+        return Err(AgentError::Vault("sync.errors.locked".into()));
+    }
+    Ok(settings)
+}
+
+fn compatibility_policy(location: &str) -> Result<credpivot_core::sync_policy::SyncPolicy> {
+    let policy = credpivot_core::sync_policy::get(location)
+        .map_err(|_| AgentError::Vault("sync.policy.invalid".into()))?;
+    if !policy.vault.download {
+        return Err(AgentError::Vault("sync.policy.disabled".into()));
+    }
+    Ok(policy)
 }
 
 pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<Value> {
@@ -98,7 +119,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
         },
         request => request,
     };
-    if !vault.unlocked {
+    if !vault.unlocked && !request.is_sync_compatibility_request() {
         return Err(AgentError::Locked);
     }
     match request {
@@ -171,6 +192,28 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 vault.sync_plan = None;
             }
             Ok(json!({"saved": true}))
+        }
+        AgentRequest::SyncCompatibilityAccess { location } => {
+            let settings = compatibility_settings(vault)?;
+            let configured = settings.sync_location()
+                .filter(|configured| location.as_deref().is_none_or(|location| location == *configured))
+                .ok_or_else(|| AgentError::Vault("sync.errors.configuration".into()))?;
+            let policy = compatibility_policy(configured)?;
+            Ok(json!({"webdav":settings.webdav,"policy":policy}))
+        }
+        AgentRequest::SyncCheckCompatibility { location, head, remote_ovb } => {
+            if compatibility_settings(vault)?.sync_location() != Some(location.as_str()) {
+                return Err(AgentError::Vault("sync.errors.configuration".into()));
+            }
+            let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
+            let vmk = vault.vmk.as_ref().ok_or(AgentError::Locked)?;
+            compatibility_policy(&location)?;
+            if remote_ovb.len() > sync::MAX_SYNC_BYTES * 4 / 3 + 8 {
+                return Err(AgentError::Vault("sync.errors.responseTooLarge".into()));
+            }
+            let bytes = STANDARD.decode(remote_ovb).map_err(|_| AgentError::Vault("sync.errors.format".into()))?;
+            let remote = sync::check_compatibility(db.conn(), &location, &head, &bytes, vmk).map_err(vault_error)?;
+            Ok(json!({"local_schema_version":credpivot_core::SCHEMA_USER_VERSION,"remote_schema_version":remote}))
         }
         AgentRequest::SyncPrepare {
             location,

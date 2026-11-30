@@ -211,9 +211,15 @@ class MainActivity : FlutterActivity() {
             call.method == "copyConcealed" -> copySecret(call, result)
             call.method == "isMainWindowForeground" -> result.success(hasWindowFocus())
             call.method == "residentMemoryBytes" -> result.success(android.os.Debug.getPss().toLong() * 1024)
-            call.method == "androidSecureRead" -> work(result) {
-                requireUnlocked()
-                val bytes = secure.read("webdav-${call.arguments as String}")
+            call.method == "androidSecureRead" || call.method == "androidSecureReadForSyncCheck" -> work(result) {
+                val location = call.arguments as String
+                if (call.method == "androidSecureReadForSyncCheck") {
+                    val access = NativeAgent.call("sync_compatibility_access")
+                    if (access.optJSONObject("webdav")?.optString("location") != location) {
+                        throw AgentFailure("sync_error", "sync.errors.configuration")
+                    }
+                } else requireUnlocked()
+                val bytes = secure.read("webdav-$location")
                 bytes?.let { try { it.toString(Charsets.UTF_8) } finally { it.fill(0) } }
             }
             call.method == "androidSecureWrite" -> work(result) {
