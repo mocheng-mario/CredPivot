@@ -25,6 +25,7 @@ let unsupportedFillDenyRegex = false;
 let siteAccessPattern = '';
 let loadHomeOnReturn = false;
 let disposeGenerator = null;
+let loginFillCheckRead = 0;
 
 $("ver").textContent = `v${chrome.runtime.getManifest().version}`;
 
@@ -48,6 +49,27 @@ function setStatus(message, state = "idle") {
     $("status").scrollIntoView({block: "nearest"});
   }
 }
+
+async function refreshLoginFillCheck() {
+  const tabId = targetTab?.id;
+  if (!tabId) return;
+  const read = ++loginFillCheckRead;
+  const result = await chrome.runtime.sendMessage({type:"login_fill_check", tab_id:tabId}).catch(() => null);
+  if (read !== loginFillCheckRead || tabId !== targetTab?.id) return;
+  const check = result?.check;
+  const row = $("loginFillCheck");
+  const stage = {page:"识别页面", match:"匹配账号", authorize:"本机授权", write:"写入字段"}[check?.stage];
+  const outcome = {running:"进行中", passed:"已填充", partial:"仅填入部分字段", failed:"失败"}[check?.status];
+  row.hidden = !stage || !outcome;
+  row.textContent = row.hidden ? "" : `最近一次密码填充 · ${stage} · ${outcome}${check.code ? `（${check.code}）` : ""}`;
+}
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (sender.id === chrome.runtime.id && !sender.tab && message?.type === "login_fill_check_changed" &&
+      message.tab_id === targetTab?.id) {
+    void refreshLoginFillCheck();
+  }
+});
 
 function showError(result) {
   const code = result?.code ?? result?.raw?.code;
@@ -725,6 +747,7 @@ async function init() {
 }
 
 async function loadHome() {
+  void refreshLoginFillCheck();
   await refreshSiteAccess();
   if (targetOrigin) {
     const policy = await chrome.runtime.sendMessage({type:"fill_site_state", origin: targetOrigin});

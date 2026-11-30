@@ -33,6 +33,70 @@ const NATIVE_REQUEST_TIMEOUT_MS = 30_000;
 const mfaResults = new Map();
 let nativeGateGeneration = 0;
 
+const loginFillChecks = new Map();
+const loginFillAuthorizationCodes = new Set([
+  "app_unreachable", "agent_unavailable", "agent_timeout", "host_outdated", "native_connection",
+  "peer_denied", "browser_parent_denied", "protocol_mismatch", "locked", "auth_required",
+  "extension_gate_required", "extension_gate_cancelled", "extension_gate_paused",
+]);
+const loginFillPageCodes = new Set([
+  "origin_mismatch", "frame_mismatch", "document_mismatch", "target_changed", "no_login_fields",
+  "not_found", "request_gone", "forbidden",
+]);
+
+function notifyLoginFillCheck(tabId) {
+  void chrome.runtime.sendMessage({type:"login_fill_check_changed", tab_id:tabId}).catch(() => {});
+}
+
+function clearLoginFillCheck(tabId) {
+  if (loginFillChecks.delete(tabId)) notifyLoginFillCheck(tabId);
+}
+
+async function readLoginFillCheck(tabId) {
+  const check = loginFillChecks.get(tabId);
+  if (!check) return null;
+  if (check.documentId) {
+    const page = await chrome.tabs.sendMessage(tabId, {type:"login_fill_check_document"}, {frameId:0}).catch(() => null);
+    if (loginFillChecks.get(tabId) !== check) return null;
+    if (page?.documentId !== check.documentId) {
+      clearLoginFillCheck(tabId);
+      return null;
+    }
+  }
+  return {stage:check.stage, status:check.status, code:check.code};
+}
+
+async function runCheckedLoginFill(tabId, credentialId) {
+  // 只保存阶段、状态和固定错误码。文档 ID 仅用于判定结果是否仍属于当前页面。
+  const check = {documentId:null, stage:"page", status:"running", code:null};
+  loginFillChecks.set(tabId, check);
+  notifyLoginFillCheck(tabId);
+  function update(stage, status, code, documentId) {
+    // 导航、关闭标签页或发起新请求后，迟到的响应不能恢复旧诊断。
+    if (loginFillChecks.get(tabId) !== check) return;
+    check.stage = stage;
+    check.status = status;
+    check.code = code;
+    if (documentId) check.documentId = documentId;
+    notifyLoginFillCheck(tabId);
+  }
+  function finishFailure(code) {
+    const authorization = loginFillAuthorizationCodes.has(code);
+    update(authorization ? "authorize" : check.stage, "failed",
+      authorization || loginFillPageCodes.has(code) ? code : "stage_failed");
+  }
+  try {
+    const result = await runFillLoginOnTab(tabId, sendNative, credentialId, undefined,
+      (stage, documentId) => update(stage, "running", null, documentId));
+    if (result?.ok) update(check.stage, result.partial ? "partial" : "passed", null);
+    else finishFailure(result?.raw?.code ?? result?.code ?? result?.deliver?.reason);
+    return result;
+  } catch (error) {
+    finishFailure(error?.nativeConnection ? "native_connection" : error?.code);
+    throw error;
+  }
+}
+
 /** @type {chrome.runtime.Port | null} */
 let nativePort = null;
 /** @type {string | null} */
@@ -118,6 +182,7 @@ async function rememberSelectedMfa(tabId, origin, credentialId, totpId) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  clearLoginFillCheck(tabId);
   dropSaveOffer(tabId);
   void cancelMfa(tabId, sendNative).catch(() => {});
   mfaResults.delete(tabId);
@@ -863,6 +928,7 @@ chrome.tabs.onUpdated?.addListener((tabId,change,tab) => {
   if (tab.active && (change.url || change.status === 'complete')) void refreshInlineMenus().catch(() => {});
   if (change.url) void cancelMfaIfOriginChanged(tabId, change.url, sendNative).catch(() => {});
   if (!change.url && change.status !== 'loading') return;
+  clearLoginFillCheck(tabId);
   for (const record of inlineSessions.values()) if (record.tabId === tabId) cancelInline(record);
 });
 chrome.tabs.onActivated?.addListener(({tabId,windowId}) => {
@@ -1002,6 +1068,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       if (fromOptions && !["agent_status", "browser_settings_sync", "browser_settings_save"].includes(msg.type)) {
         sendResponse({ok:false,code:"forbidden",message:"请从扩展面板操作"}); return;
+      }
+      if (msg.type === "login_fill_check") {
+        const check = Number.isInteger(msg.tab_id) ? await readLoginFillCheck(msg.tab_id) : null;
+        sendResponse({ok:true, check});
+        return;
       }
       if (msg.type === 'generator_context') {
         const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
@@ -1290,7 +1361,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "缺少 tab_id" });
           return;
         }
-        const result = await runFillLoginOnTab(tabId, sendNative, msg.credential_id);
+        const result = await runCheckedLoginFill(tabId, msg.credential_id);
         // 后台负责记录，popup 因指纹验证失焦关闭后仍能保留本次成功使用的账号。
         if (result.ok) {
           try {

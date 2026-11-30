@@ -150,7 +150,7 @@ async function consumeLoginSecrets(tabId, ctx, credentialId, sendNative, binding
   return { secrets };
 }
 
-export async function runFillLoginOnTab(tabId, sendNative, selectedId, binding) {
+export async function runFillLoginOnTab(tabId, sendNative, selectedId, binding, reportStage) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab?.url || !tab.url.startsWith("http")) {
     return { ok: false, error: "请在普通 http(s) 网页标签页中使用填充" };
@@ -159,9 +159,11 @@ export async function runFillLoginOnTab(tabId, sendNative, selectedId, binding) 
   const { ctx, error } = await loadPageContext(tabId, origin,binding);
   if (error) return error;
 
+  reportStage?.("match", ctx.documentId);
   const suggested = await suggestFirstCredential(ctx.origin, sendNative, selectedId);
   if (suggested.error) return suggested.error;
 
+  reportStage?.("authorize");
   const consumed = await consumeLoginSecrets(tabId, ctx, suggested.credentialId, sendNative,binding);
   if (consumed.error) return consumed.error;
   let username = consumed.secrets?.username;
@@ -173,6 +175,7 @@ export async function runFillLoginOnTab(tabId, sendNative, selectedId, binding) 
 
   let deliver;
   try {
+    reportStage?.("write");
     if (binding) {
       const current = await loadPageContext(tabId,origin,binding);
       if (current.error) return current.error;

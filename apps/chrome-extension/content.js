@@ -427,6 +427,7 @@
     if (msg.type === 'mfa_select_region') { selectMfaRegion().then(respond); return true; }
     if (msg.type === 'mfa_select_cancel') { regionFinish?.({ok: false, cancelled: true}); respond({ok: true}); return; }
     if (msg.type === 'fill_context') { respond(context(msg)); return; }
+    if (msg.type === 'login_fill_check_document') { respond({documentId}); return; }
     if (msg.type === 'inline_menu_context') {
       const target = bind(contextInput, msg.mode);
       respond({...context({target_id:target?.id}), menuTarget:target?.id || null}); return;
