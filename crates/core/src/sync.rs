@@ -1196,20 +1196,40 @@ fn decode_remote(
     Ok((envelope, config, vmk))
 }
 
+pub fn has_pending_upload(conn: &Connection, location: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key='pending')
+            AND EXISTS(SELECT 1 FROM sync_state WHERE key='binding' AND json_extract(value,'$.location')=?1)",
+        [location],
+        |row| row.get(0),
+    )?)
+}
+
+/// 返回远端 Schema 和待发布版本比对结果。没有本地待发布记录时比对结果为空。
 pub fn check_compatibility(
     conn: &Connection,
     location: &str,
     head: &Head,
     bytes: &[u8],
     vmk: &[u8; 32],
-) -> Result<i32> {
+) -> Result<(i32, Option<bool>)> {
     let state = binding(conn)?.filter(|state| state.location == location)
         .ok_or_else(|| CoreError::format("sync.errors.initialRequired"))?;
     if read_state::<bool>(conn, "bootstrap_pending")? == Some(true) {
         return Err(CoreError::format("sync.errors.initialRequired"));
     }
-    let (envelope, _, _) = decode_remote(bytes, head, vmk, "", state.previous_remote_vmk.as_deref())?;
-    Ok(envelope.schema_version)
+    let schema_version = decode_remote(bytes, head, vmk, "", state.previous_remote_vmk.as_deref())?.0.schema_version;
+    // 与正式确认使用相同的完整入口比较，只读取待发布入口，避免反序列化整份待发布文档。
+    let pending_head: Option<String> = conn.query_row(
+        "SELECT json_extract(value,'$.head') FROM sync_state WHERE key='pending'",
+        [],
+        |row| row.get(0),
+    ).optional()?;
+    let pending_matches_remote = pending_head
+        .map(|value| serde_json::from_str::<Head>(&value).map(|pending| pending == *head))
+        .transpose()
+        .map_err(|_| invalid())?;
+    Ok((schema_version, pending_matches_remote))
 }
 
 pub fn prepare(

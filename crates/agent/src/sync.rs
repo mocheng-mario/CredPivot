@@ -193,13 +193,19 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             }
             Ok(json!({"saved": true}))
         }
-        AgentRequest::SyncCompatibilityAccess { location } => {
+        AgentRequest::SyncCompatibilityAccess { location, include_pending_upload } => {
             let settings = compatibility_settings(vault)?;
             let configured = settings.sync_location()
                 .filter(|configured| location.as_deref().is_none_or(|location| location == *configured))
                 .ok_or_else(|| AgentError::Vault("sync.errors.configuration".into()))?;
             let policy = compatibility_policy(configured)?;
-            Ok(json!({"webdav":settings.webdav,"policy":policy}))
+            let pending_upload = if include_pending_upload {
+                let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
+                Some(sync::has_pending_upload(db.conn(), configured).map_err(vault_error)?)
+            } else {
+                None
+            };
+            Ok(json!({"webdav":settings.webdav,"policy":policy,"pending_upload":pending_upload}))
         }
         AgentRequest::SyncCheckCompatibility { location, head, remote_ovb } => {
             if compatibility_settings(vault)?.sync_location() != Some(location.as_str()) {
@@ -212,8 +218,13 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 return Err(AgentError::Vault("sync.errors.responseTooLarge".into()));
             }
             let bytes = STANDARD.decode(remote_ovb).map_err(|_| AgentError::Vault("sync.errors.format".into()))?;
-            let remote = sync::check_compatibility(db.conn(), &location, &head, &bytes, vmk).map_err(vault_error)?;
-            Ok(json!({"local_schema_version":credpivot_core::SCHEMA_USER_VERSION,"remote_schema_version":remote}))
+            let (remote, pending_matches_remote) = sync::check_compatibility(db.conn(), &location, &head, &bytes, vmk)
+                .map_err(vault_error)?;
+            Ok(json!({
+                "local_schema_version":credpivot_core::SCHEMA_USER_VERSION,
+                "remote_schema_version":remote,
+                "pending_matches_remote":pending_matches_remote,
+            }))
         }
         AgentRequest::SyncPrepare {
             location,

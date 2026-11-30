@@ -15199,6 +15199,33 @@
         "webdav_sync.dart"
       ]
     },
+    "sync.compatibility.pendingMatch": {
+      "source": "远端当前版本与本机待发布版本一致。",
+      "translation": "远端当前版本与本机待发布版本一致。",
+      "description": "待发布版本只读核对",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.compatibility.pendingDifferent": {
+      "source": "远端当前版本与本机待发布版本不同。",
+      "translation": "远端当前版本与本机待发布版本不同。",
+      "description": "待发布版本只读核对",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.compatibility.pendingUnverified": {
+      "source": "暂时无法核实本机待发布版本在远端的状态。",
+      "translation": "暂时无法核实本机待发布版本在远端的状态。",
+      "description": "待发布版本只读核对",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
     "settings.security.autoUnlockOnWake": {
       "source": "唤醒时主动验证",
       "translation": "唤醒时主动验证",

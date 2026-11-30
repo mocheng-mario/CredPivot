@@ -43,6 +43,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   DateTime? templateUploadedAt;
   String progress = '', lastResult = '';
   String compatibilityResult = '';
+  String compatibilityPendingResult = '';
   Map<String, dynamic>? errorRecord;
   Future<void> Function(String message)? onFailure;
   bool _showingFailure = false;
@@ -132,6 +133,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       progress = '';
       lastResult = '';
       compatibilityResult = '';
+      compatibilityPendingResult = '';
       _attention = false;
       _invoke('webdavCancel').catchError((Object _) => <String, dynamic>{});
     } else {
@@ -173,6 +175,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (epoch != _epoch || !unlocked) return;
     if (settings['location'] != nextSettings['location']) {
       compatibilityResult = '';
+      compatibilityPendingResult = '';
       templateError = '';
       templateUploadedAt = null;
       scopeDraft = null;
@@ -195,6 +198,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       scopeDraft = null;
       scopeSaveError = '';
     }
+    if (nextStatus['pending_upload'] != true) compatibilityPendingResult = '';
     status = {...nextStatus, ...hostInfo};
     notifyListeners();
   }
@@ -220,7 +224,12 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       {bool vaultOperation = true, bool scheduleNext = true}) async {
     if (busy || !unlocked || _showingFailure) return;
     busy = true;
-    if (vaultOperation) { error = ''; errorRecord = null; lastResult = ''; }
+    if (vaultOperation) {
+      error = '';
+      errorRecord = null;
+      lastResult = '';
+      compatibilityPendingResult = '';
+    }
     progress = 'sync.progress.working';
     notifyListeners();
     final epoch = _epoch;
@@ -414,9 +423,21 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final epoch = _epoch;
     final location = settings['location'] as String;
     bool isCurrent() => epoch == _epoch && unlocked && settings['location'] == location && connected && vaultDownload;
+    Future<void> checkPendingWithoutRemote() async {
+      final access = await _agent({
+        'type': 'sync_compatibility_access',
+        'location': location,
+        'include_pending_upload': true,
+      });
+      if (isCurrent() && access['pending_upload'] == true) {
+        compatibilityPendingResult = tr('sync.compatibility.pendingUnverified');
+      }
+    }
+
     busy = true;
     progress = 'sync.compatibility.checking';
     compatibilityResult = '';
+    compatibilityPendingResult = '';
     notifyListeners();
     try {
       // 独立读取，避免进入会确认待发布任务或自动应用的同步流程。
@@ -424,7 +445,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       if (!isCurrent()) return;
       if (remote['location'] != location) throw AgentException('sync_error', 'sync.errors.configuration');
       if (remote['empty'] == true) {
-        await _agent({'type': 'sync_compatibility_access', 'location': location});
+        await checkPendingWithoutRemote();
         if (!isCurrent()) return;
         compatibilityResult = tr('sync.compatibility.empty');
         return;
@@ -440,12 +461,23 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         'local': result['local_schema_version'],
         'remote': result['remote_schema_version'],
       });
+      final pendingMatchesRemote = result['pending_matches_remote'];
+      if (pendingMatchesRemote is bool) {
+        compatibilityPendingResult = tr(pendingMatchesRemote
+            ? 'sync.compatibility.pendingMatch'
+            : 'sync.compatibility.pendingDifferent');
+      }
     } catch (error) {
       if (!isCurrent()) return;
       compatibilityResult = _operationError(error);
       if (error is AgentException && error.isSyncSchemaMismatch) {
         _attention = true;
         preview = {};
+      }
+      try {
+        await checkPendingWithoutRemote();
+      } catch (_) {
+        // 无法读取本机待发布状态时，保留原自检错误。
       }
     } finally {
       busy = false;
@@ -1808,7 +1840,11 @@ class WebDavSyncPage extends StatelessWidget {
                             const SizedBox(height: 16)
                           ],
                           if (sync.compatibilityResult.isNotEmpty) ...[
-                            AppNotice(sync.compatibilityResult),
+                            AppNotice([
+                              sync.compatibilityResult,
+                              if (sync.compatibilityPendingResult.isNotEmpty)
+                                sync.compatibilityPendingResult,
+                            ].join('\n')),
                             const SizedBox(height: 16),
                           ],
                           if (sync.cleanupNotice.isNotEmpty) ...[

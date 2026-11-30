@@ -23,7 +23,11 @@ pub enum AgentRequest {
     Ping,
     Status,
     SyncStatus,
-    SyncCompatibilityAccess { location: Option<String> },
+    SyncCompatibilityAccess {
+        location: Option<String>,
+        #[serde(default)]
+        include_pending_upload: bool,
+    },
     SyncCheckCompatibility { location: String, head: credpivot_core::sync::Head, remote_ovb: String },
     SyncPolicyGet { #[serde(default)] location: String },
     SyncPolicySet { #[serde(default)] location: String, policy: credpivot_core::sync_policy::SyncPolicy },
