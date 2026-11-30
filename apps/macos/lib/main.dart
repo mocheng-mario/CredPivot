@@ -119,6 +119,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   bool _showMasterPassword = false;
   String _unlockMessage = '';
   int _pageIndex = 0;
+  bool _openPageSection = false;
   final Set<int> _visitedPages = {0};
 
   bool get _vaultExists => _status['vault_exists'] == true;
@@ -223,6 +224,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
     if (mounted) {
       setState(() {
         _status = {..._status, 'unlocked': false};
+        _openPageSection = false;
         _showMasterPassword = false;
         _unlockMessage = '';
         _operationMessage = '';
@@ -326,6 +328,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
     CredentialPartitions.instance.setUnlocked(payload['unlocked'] == true);
     _memoryBytes = memoryBytes;
     if (payload['unlocked'] != true) {
+      _openPageSection = false;
       clearSensitiveAuthGrace();
       if (_unlocked) {
         vaultRootNavigatorKey.currentState?.popUntil((route) => route.isFirst);
@@ -876,10 +879,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
     if (action == 'new') await showNewCredentialMenu(context);
   }
 
-  void _selectPage(int index) {
+  void _selectPage(int index, {bool openSection = false}) {
     if (_status.isEmpty || (_vaultExists && !_unlocked)) return;
     setState(() {
       _pageIndex = index;
+      _openPageSection = openSection;
       _visitedPages.add(index);
     });
   }
@@ -1114,7 +1118,9 @@ class _VaultHomePageState extends State<VaultHomePage> {
             key: ValueKey(AgentBridge.activePartitionId),
             unlocked: _unlocked, onUnlock: () => _selectPage(0));
       case 2:
-        return BrowserConnectionPage(active: _pageIndex == 2, busy: _busy);
+        return BrowserConnectionPage(
+            active: _pageIndex == 2, busy: _busy,
+            openExtensions: _pageIndex == 2 && _openPageSection);
       case 3:
         return SecurityCenterTab(key: ValueKey(_status['vault_id']));
       case passwordGeneratorPageIndex:
@@ -1127,7 +1133,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
             busy: _busy,
             onRestartAgent: _restartAgent,
             onRelaunchApp: _relaunchApp,
-            onOpenSettings: () => _selectPage(5));
+            onOpenSettings: () => _selectPage(5, openSection: true));
       case 6:
         return ShortcutsPage(active: _pageIndex == 6, busy: _busy);
       case 7:
@@ -1138,6 +1144,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
         return SettingsPage(
             active: _pageIndex == 5,
             busy: _busy,
+            openLogs: _pageIndex == 5 && _openPageSection,
             onConfigureSsh: _unlocked ? _appendSshIdentityAgent : null,
             onRemoveSsh: _removeSshIdentityAgent,
             onOpenVault: _openVaultDir,
@@ -1261,11 +1268,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
                           icon: const Icon(Icons.key_outlined),
                           label: const LText('vault.vaultOverview.text.item10')),
                       OutlinedButton.icon(
-                          onPressed: () => _selectPage(2),
+                          onPressed: () => _selectPage(2, openSection: true),
                           icon: const Icon(Icons.language_rounded),
                           label: const LText('vault.vaultOverview.text.item11')),
                       TextButton(
-                          onPressed: () => _selectPage(3),
+                          onPressed: () => _selectPage(vaultTransferPageIndex),
                           child: const LText('vault.vaultOverview.text.item12')),
                     ]),
                   ],

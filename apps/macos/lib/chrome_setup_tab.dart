@@ -8,9 +8,15 @@ import 'app_ui.dart';
 enum _BrowserSection { extensions, sync }
 
 class BrowserConnectionPage extends StatefulWidget {
-  const BrowserConnectionPage({super.key, required this.active, required this.busy});
+  const BrowserConnectionPage({
+    super.key,
+    required this.active,
+    required this.busy,
+    this.openExtensions = false,
+  });
 
   final bool active, busy;
+  final bool openExtensions;
 
   @override
   State<BrowserConnectionPage> createState() => _BrowserConnectionPageState();
@@ -18,6 +24,14 @@ class BrowserConnectionPage extends StatefulWidget {
 
 class _BrowserConnectionPageState extends State<BrowserConnectionPage> {
   _BrowserSection _section = _BrowserSection.extensions;
+
+  @override
+  void didUpdateWidget(covariant BrowserConnectionPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.openExtensions && !oldWidget.openExtensions) {
+      _section = _BrowserSection.extensions;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

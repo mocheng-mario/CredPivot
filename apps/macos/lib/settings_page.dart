@@ -19,10 +19,12 @@ class SettingsPage extends StatefulWidget {
       required this.onOpenVault,
       required this.onConfigureSsh,
       required this.onRemoveSsh,
-      this.busy = false});
+      this.busy = false,
+      this.openLogs = false});
 
   final bool active;
   final bool busy;
+  final bool openLogs;
   final Future<void> Function() onSaved;
   final Future<void> Function() onOpenVault;
   final Future<void> Function()? onConfigureSsh;
@@ -33,6 +35,7 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  static const _logsSection = 'logs';
   final _form = GlobalKey<FormState>();
   final _numbers = <String, TextEditingController>{};
   final _terminal = TextEditingController();
@@ -136,7 +139,7 @@ class _SettingsPageState extends State<SettingsPage> {
       'settings.build.text.item28', 'settings.build.text.item29', 'settings.build.text.item30', 'settings.build.text.item31',
       'restore_interval_hours', 'restore_keep_count',
     ]),
-    'logs': (title: 'diagnostics.build.title', icon: Icons.article_outlined, terms: [
+    _logsSection: (title: 'diagnostics.build.title', icon: Icons.article_outlined, terms: [
       'settings.build.description.item2', 'settings.build.text.item32', 'settings.build.text.item33',
       'settings.build.text.item34', 'settings.build.text.item35', 'settings.build.text.item36', 'settings.build.text.item37',
       'log_level', 'log_max_mb', 'log_backup_count', 'debug', 'info', 'warn', 'error',
@@ -268,6 +271,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    if (widget.openLogs) _selectedSection = _logsSection;
     for (final key in _visibleNumericKeys) {
       _numbers[key] = TextEditingController();
     }
@@ -278,6 +282,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void didUpdateWidget(covariant SettingsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.openLogs && !oldWidget.openLogs) _selectSection(_logsSection);
     if (widget.active && !oldWidget.active && !_busy) {
       if (_dirty) {
         _refreshSshStatus();
@@ -836,7 +841,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       _number('restore_keep_count', tr('settings.build.text.item30'),
                           tr('settings.build.text.item31'), tr('common.units.copies'), 1, 100),
                     ]))),
-                _section('logs', AppPanel(
+                _section(_logsSection, AppPanel(
                     title: tr('diagnostics.build.title'),
                     subtitle: tr('settings.build.description.item2'),
                     icon: Icons.article_outlined,
