@@ -39,13 +39,15 @@ const loginFillAuthorizationCodes = new Set([
   "peer_denied", "browser_parent_denied", "protocol_mismatch", "locked", "auth_required",
   "extension_gate_required", "extension_gate_cancelled", "extension_gate_paused",
 ]);
-const loginFillPageCodes = new Set([
-  "origin_mismatch", "frame_mismatch", "document_mismatch", "target_changed", "no_login_fields",
-  "not_found", "request_gone", "forbidden",
+const loginFillFailureCodes = new Set([
+  ...loginFillAuthorizationCodes, "origin_mismatch", "frame_mismatch", "document_mismatch",
+  "target_changed", "inline_session_expired",
+  "no_login_fields", "not_found", "request_gone", "forbidden",
 ]);
 
 function notifyLoginFillCheck(tabId) {
-  void chrome.runtime.sendMessage({type:"login_fill_check_changed", tab_id:tabId}).catch(() => {});
+  try { void chrome.runtime.sendMessage({type:"login_fill_check_changed", tab_id:tabId}).catch(() => {}); }
+  catch (_) { /* 弹窗通知失败不影响填充。 */ }
 }
 
 function clearLoginFillCheck(tabId) {
@@ -66,9 +68,13 @@ async function readLoginFillCheck(tabId) {
   return {stage:check.stage, status:check.status, code:check.code};
 }
 
-async function runCheckedLoginFill(tabId, credentialId) {
+function loginFillFailureCode(response) {
+  return response?.diagnostic_code ?? response?.raw?.code ?? response?.code ?? response?.deliver?.reason;
+}
+
+async function runWithLoginFillCheck(tabId, run, documentId = null) {
   // 只保存阶段、状态和固定错误码。文档 ID 仅用于判定结果是否仍属于当前页面。
-  const check = {documentId:null, stage:"page", status:"running", code:null};
+  const check = {documentId, stage:"page", status:"running", code:null};
   loginFillChecks.set(tabId, check);
   notifyLoginFillCheck(tabId);
   function update(stage, status, code, documentId) {
@@ -81,18 +87,16 @@ async function runCheckedLoginFill(tabId, credentialId) {
     notifyLoginFillCheck(tabId);
   }
   function finishFailure(code) {
-    const authorization = loginFillAuthorizationCodes.has(code);
-    update(authorization ? "authorize" : check.stage, "failed",
-      authorization || loginFillPageCodes.has(code) ? code : "stage_failed");
+    const stage = loginFillAuthorizationCodes.has(code) ? "authorize" : check.stage;
+    update(stage, "failed", loginFillFailureCodes.has(code) ? code : "stage_failed");
   }
   try {
-    const result = await runFillLoginOnTab(tabId, sendNative, credentialId, undefined,
-      (stage, documentId) => update(stage, "running", null, documentId));
+    const result = await run((stage, documentId) => update(stage, "running", null, documentId));
     if (result?.ok) update(check.stage, result.partial ? "partial" : "passed", null);
-    else finishFailure(result?.raw?.code ?? result?.code ?? result?.deliver?.reason);
+    else finishFailure(loginFillFailureCode(result));
     return result;
   } catch (error) {
-    finishFailure(error?.nativeConnection ? "native_connection" : error?.code);
+    finishFailure(error?.nativeConnection ? "native_connection" : loginFillFailureCode(error));
     throw error;
   }
 }
@@ -510,16 +514,20 @@ function cancelInline(record, close = true) {
 async function checkInline(record, allowNativePrompt = false) {
   if (inlineRecord(record.token) !== record) throw inlineError('请求已取消');
   const tab = await chrome.tabs.get(record.tabId);
-  if (!tab?.active || tab.url !== record.url) throw inlineError('页面或标签页已改变，请重新填充');
+  if (!tab?.active || tab.url !== record.url) throw inlineError('页面或标签页已改变，请重新填充','document_mismatch');
   if (!allowNativePrompt && !(await chrome.windows.get(record.windowId)).focused) throw inlineError('请回到原来的浏览器窗口重新填充');
   const page = await requestPageContext(record.tabId,record.targetId);
-  if (page?.documentId !== record.documentId || page.url !== record.url || page.targetId !== record.targetId || !page.targetValid) {
-    throw inlineError('页面或目标输入框已改变，请重新填充');
+  if (page?.documentId !== record.documentId || page.url !== record.url) {
+    throw inlineError('页面或目标输入框已改变，请重新填充','document_mismatch');
+  }
+  if (page.targetId !== record.targetId || !page.targetValid) {
+    throw inlineError('页面或目标输入框已改变，请重新填充','target_changed');
   }
   if (inlineRecord(record.token) !== record) throw inlineError('请求已取消');
 }
-async function authoriseInline(record, verify = false, automatic = false) {
+async function authoriseInline(record, verify = false, automatic = false, reportStage) {
   await checkInline(record);
+  reportStage?.('authorize');
   if (record.authorised) {
     await checkInlineAuthorisation(record); return;
   }
@@ -630,15 +638,19 @@ async function inlineMetadata(record, accountId) {
     manual_account_selection:response.payload?.manual_account_selection === true,
     account_id:record.accountId,selected_id:record.mode === 'login' ? record.accountId : record.selectedMfa,more:record.more};
 }
-async function fillInline(record, id) {
+async function fillInline(record, id, reportStage) {
   const binding = {documentId:record.documentId,url:record.url,targetId:record.targetId,
     validate:async () => { await checkInline(record); await checkInlineAuthorisation(record); }};
   await checkInline(record);
   const result = record.mode === 'login'
-    ? await runFillLoginOnTab(record.tabId,sendNative,id,binding)
+    ? await runFillLoginOnTab(record.tabId,sendNative,id,binding,reportStage)
     : await runFillOtpFromVaultOnTab(record.tabId, sendNative, record.accountId, id,
       {binding, rememberSelection: rememberSelectedMfa, trackFill: trackMfaFill});
-  if (!result?.ok) throw inlineSafeError(result);
+  if (!result?.ok) {
+    const error = inlineSafeError(result);
+    if (reportStage) error.diagnostic_code = loginFillFailureCode(result);
+    throw error;
+  }
   record.completed = true;
   if (record.mode === 'login') {
     try { await rememberSelectedAccount(record.tabId, record.origin, id); }
@@ -648,6 +660,18 @@ async function fillInline(record, id) {
     message:result.partial ? '仅填入了当前步骤可用的字段。进入下一步后，可继续使用同一账号。' :
       record.mode === 'otp' ? 'MFA 验证码已填充，请在网页确认后继续。' : '账号与密码已填充，请在网页确认后继续。'};
 }
+
+async function fillInlineSelection(record, message, reportStage) {
+  await authoriseInline(record,false,false,reportStage);
+  const previousAccount = record.accountId;
+  reportStage?.('match');
+  await inlineMetadata(record);
+  if (record.mode === 'otp' && previousAccount !== record.accountId) throw inlineError('账号候选已改变，请重新读取候选并选择 MFA');
+  const id = typeof message.candidate_id === 'string' ? message.candidate_id : '';
+  if (!record.candidates.some((row) => row.id === id)) throw inlineError('此记录已不适用于当前网站，请刷新候选',reportStage ? 'not_found' : undefined);
+  return await fillInline(record,id,reportStage);
+}
+
 async function setInlineHidden(origin, hidden) {
   if (hidden) {
     const settings = await addExactDeny("fill", origin);
@@ -821,18 +845,16 @@ async function handleInlineMessage(message, sender) {
       cancelInline(record); return {ok:true};
     }
     if (!['inline_load','inline_connect','inline_account','inline_more','inline_fill'].includes(message.type)) throw inlineError('未知操作');
+    if (message.type === 'inline_fill') {
+      if (record.mode !== 'login') return await fillInlineSelection(record,message);
+      return await runWithLoginFillCheck(record.tabId,
+        (reportStage) => fillInlineSelection(record,message,reportStage), record.documentId);
+    }
     const automatic = message.type === 'inline_load' && message.automatic === true;
     await authoriseInline(record,message.type === 'inline_connect' || automatic,automatic);
     if (message.type === 'inline_more') record.includeOther = true;
-    const previousAccount = record.accountId;
     const metadata = await inlineMetadata(record,message.type === 'inline_account' ? message.credential_id : undefined);
     if (message.type === 'inline_account') await rememberSelectedAccount(record.tabId,record.origin,record.accountId);
-    if (message.type === 'inline_fill') {
-      if (record.mode === 'otp' && previousAccount !== record.accountId) throw inlineError('账号候选已改变，请重新读取候选并选择 MFA');
-      const id = typeof message.candidate_id === 'string' ? message.candidate_id : '';
-      if (!record.candidates.some((row) => row.id === id)) throw inlineError('此记录已不适用于当前网站，请刷新候选');
-      return await fillInline(record,id);
-    }
     const firstLoad = ['inline_load','inline_connect'].includes(message.type) && !record.autoUsed;
     record.autoUsed = true;
     // 密码框保留生成器入口；其他位置只有一个无歧义候选时仍可直接填充。
@@ -1361,7 +1383,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "缺少 tab_id" });
           return;
         }
-        const result = await runCheckedLoginFill(tabId, msg.credential_id);
+        const result = await runWithLoginFillCheck(tabId,
+          (reportStage) => runFillLoginOnTab(tabId, sendNative, msg.credential_id, undefined, reportStage));
         // 后台负责记录，popup 因指纹验证失焦关闭后仍能保留本次成功使用的账号。
         if (result.ok) {
           try {

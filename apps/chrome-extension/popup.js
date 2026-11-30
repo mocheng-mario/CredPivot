@@ -60,8 +60,13 @@ async function refreshLoginFillCheck() {
   const row = $("loginFillCheck");
   const stage = {page:"识别页面", match:"匹配账号", authorize:"本机授权", write:"写入字段"}[check?.stage];
   const outcome = {running:"进行中", passed:"已填充", partial:"仅填入部分字段", failed:"失败"}[check?.status];
+  const reason = {
+    target_changed:"目标输入框已改变", document_mismatch:"页面已改变",
+    inline_session_expired:"网页内填充会话已过期", extension_gate_required:"需要本机身份验证",
+    locked:"保险库已锁定",
+  }[check?.code] ?? check?.code;
   row.hidden = !stage || !outcome;
-  row.textContent = row.hidden ? "" : `最近一次密码填充 · ${stage} · ${outcome}${check.code ? `（${check.code}）` : ""}`;
+  row.textContent = row.hidden ? "" : `最近一次手动密码填充 · ${stage} · ${outcome}${reason ? `（${reason}）` : ""}`;
 }
 
 chrome.runtime.onMessage.addListener((message, sender) => {

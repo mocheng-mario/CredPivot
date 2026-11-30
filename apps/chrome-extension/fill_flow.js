@@ -55,6 +55,7 @@ async function loadPageContext(tabId, origin, binding) {
         ok: false,
         error: "无法与页面通信",
         detail: String(e),
+        ...(binding ? {diagnostic_code:e?.nativeConnection ? "native_connection" : e?.code} : {}),
       },
     };
   }
@@ -64,9 +65,12 @@ async function loadPageContext(tabId, origin, binding) {
   if (ctx.origin !== origin) {
     return { error: { ok: false, error: "页面 origin 不一致" } };
   }
-  if (binding && (ctx.documentId !== binding.documentId || ctx.url !== binding.url ||
-      ctx.targetId !== binding.targetId || ctx.targetValid !== true)) {
-    return {error:{ok:false,error:"页面或目标输入框已改变，请重新填充"}};
+  if (binding) {
+    const documentChanged = ctx.documentId !== binding.documentId || ctx.url !== binding.url;
+    if (documentChanged || ctx.targetId !== binding.targetId || ctx.targetValid !== true) {
+      return {error:{ok:false,error:"页面或目标输入框已改变，请重新填充",
+        diagnostic_code:documentChanged ? "document_mismatch" : "target_changed"}};
+    }
   }
   return { ctx };
 }
