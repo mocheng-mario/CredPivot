@@ -14,6 +14,7 @@ import 'sync_scopes.dart';
 import 'theme_color_picker.dart';
 import 'android_diagnostics.dart';
 import 'vault_setup.dart';
+import 'vault_transfer_tools.dart';
 import 'webdav_bootstrap.dart';
 
 Future<void> main() async {
@@ -302,6 +303,19 @@ class _AndroidHomeState extends State<_AndroidHome> {
     if (saved != null && mounted) await _notice(tr('android.backup.exportedTitle'), tr('android.backup.exportedBody'));
   });
 
+  Future<void> _verifyOvb() => _backupOperation('vaultTransfer.verifyOvb', () async {
+    final startedGeneration = generation;
+    bool isUnlocked() => unlocked && generation == startedGeneration;
+    final verified = await verifyOvbBackup(
+      context,
+      isUnlocked: isUnlocked,
+      onStageChanged: _backupStage,
+    );
+    if (verified && mounted && isUnlocked()) {
+      await _notice(tr('vaultTransfer.verifyOvb'), tr('vaultTransfer.verifyOvbSuccess'));
+    }
+  });
+
   Future<void> _changePassword() async {
     final old = await _askPassword(tr('android.password.current'));
     if (old == null || !mounted) return;
@@ -492,6 +506,12 @@ class _AndroidHomeState extends State<_AndroidHome> {
     AppPanel(title: tr('android.backup.title'), icon: Icons.inventory_2_outlined,
       subtitle: tr('android.backup.description'), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         FilledButton.icon(onPressed: busy ? null : _export, icon: const Icon(Icons.file_download_outlined), label: const LText('android.backup.exportReason')),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: busy ? null : _verifyOvb,
+          icon: const Icon(Icons.verified_user_outlined),
+          label: const LText('vaultTransfer.verifyOvb'),
+        ),
         const SizedBox(height: 12), OutlinedButton.icon(onPressed: busy ? null : _restore, icon: const Icon(Icons.restore), label: const LText('android.backup.restore')),
         const SizedBox(height: 12), OutlinedButton.icon(onPressed: busy ? null : _restorePoint, icon: const Icon(Icons.history), label: const LText('android.restore.points')),
         const SizedBox(height: 12), OutlinedButton.icon(onPressed: busy ? null : _changePassword, icon: const Icon(Icons.password), label: const LText('android.password.change')),

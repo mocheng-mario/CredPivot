@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'agent_bridge.dart';
 import 'app_ui.dart';
@@ -11,7 +13,13 @@ enum VaultTransferTool {
   String get label => 'vaultTools.maintenance.$name';
 }
 
-Future<(bool, String)?> askOvbRecoveryCredential(BuildContext context) async {
+Future<(bool, String)?> askOvbRecoveryCredential(BuildContext context) =>
+    _askOvbCredential(context, verifying: false);
+
+Future<(bool, String)?> _askOvbCredential(
+  BuildContext context, {
+  required bool verifying,
+}) async {
   final input = TextEditingController();
   final form = GlobalKey<FormState>();
   ModalRoute<(bool, String)>? route;
@@ -26,27 +34,32 @@ Future<(bool, String)?> askOvbRecoveryCredential(BuildContext context) async {
         }
 
         return AlertDialog(
-          title: const LText('vaultTransfer.restoreOvb'),
+          title: LText(verifying ? 'vaultTransfer.verifyOvb' : 'vaultTransfer.restoreOvb'),
+          scrollable: verifying,
           content: SizedBox(width: appEditDialogWidth(context), child: Form(key: form,
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              const AppNotice('vaultTransfer.restoreOvbHelp'),
-              CheckboxListTile(contentPadding: EdgeInsets.zero, value: useRecovery,
-                title: const LText('bundle.useRecovery'), onChanged: (value) => update(() {
-                  useRecovery = value == true;
-                  input.clear();
-                  form.currentState?.reset();
-                })),
+              AppNotice(verifying ? 'vaultTransfer.verifyOvbHelp' : 'vaultTransfer.restoreOvbHelp'),
+              if (!verifying)
+                CheckboxListTile(contentPadding: EdgeInsets.zero, value: useRecovery,
+                  title: const LText('bundle.useRecovery'), onChanged: (value) => update(() {
+                    useRecovery = value == true;
+                    input.clear();
+                    form.currentState?.reset();
+                  })),
               TextFormField(controller: input, obscureText: true, autofocus: true,
                 autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
                 decoration: InputDecoration(labelText: tr(useRecovery ? 'vault.fields.recoveryKey' : 'bundle.sourcePassword')),
-                validator: (value) => (useRecovery ? value?.trim() : value)?.isNotEmpty == true ? null : tr(useRecovery
-                  ? 'vault.recoverOvb.recoveryKeyRequired' : 'vault.recoverOvb.passwordRequired'),
+                validator: (value) {
+                  if ((useRecovery ? value?.trim() : value)?.isNotEmpty == true) return null;
+                  if (verifying) return tr('android.backup.stage.password');
+                  return tr(useRecovery ? 'vault.recoverOvb.recoveryKeyRequired' : 'vault.recoverOvb.passwordRequired');
+                },
                 onFieldSubmitted: (_) => submit()),
             ]),
           )),
           actions: [
             TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.cancel')),
-            FilledButton(onPressed: submit, child: const LText('common.restore')),
+            FilledButton(onPressed: submit, child: LText(verifying ? 'auth.verify' : 'common.restore')),
           ],
         );
       });
@@ -54,6 +67,38 @@ Future<(bool, String)?> askOvbRecoveryCredential(BuildContext context) async {
   } finally {
     await route?.completed;
     input.dispose();
+  }
+}
+
+Future<bool> verifyOvbBackup(
+  BuildContext context, {
+  required bool Function() isUnlocked,
+  void Function(String)? onStageChanged,
+}) async {
+  if (!context.mounted || !isUnlocked()) return false;
+  onStageChanged?.call('android.backup.stage.chooseFile');
+  final path = await AgentBridge.pickOpenFile();
+  if (path == null) return false;
+  try {
+    if (!context.mounted || !isUnlocked()) return false;
+    onStageChanged?.call('android.backup.stage.password');
+    final credentials = await _askOvbCredential(context, verifying: true);
+    if (credentials == null || !context.mounted || !isUnlocked()) return false;
+    onStageChanged?.call('vaultTransfer.verifyOvbChecking');
+    await AgentBridge.verifyOvb(path, credentials.$2);
+    return context.mounted && isUnlocked();
+  } on AgentException catch (error) {
+    if (error.code == 'locked' || !context.mounted || !isUnlocked()) return false;
+    rethrow;
+  } finally {
+    // Android 的选择器返回缓存副本，macOS 返回原文件路径。
+    if (Platform.isAndroid) {
+      try {
+        await File(path).delete();
+      } on PathNotFoundException {
+        // 锁库时原生端可能已经清理了副本。
+      }
+    }
   }
 }
 
@@ -240,6 +285,19 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
     if (mounted) await _loadAll();
   }
 
+  Future<void> _verifyOvb() async {
+    try {
+      final verified = await verifyOvbBackup(context, isUnlocked: () => widget.unlocked);
+      if (!verified || !mounted || !widget.unlocked) return;
+      setState(() => _log = tr('vaultTransfer.verifyOvbSuccess'));
+      await _loadAll();
+    } on AgentException catch (error) {
+      if (!mounted || !widget.unlocked) return;
+      if (error.code != 'vault') rethrow;
+      setState(() => _log = tr('vaultTransfer.verifyOvbFailed'));
+    }
+  }
+
   Future<void> _transferJson(VaultTransferTool tool) async {
     await showVaultTransferTool(context, tool, onRecoveryKey: widget.onRecoveryKey);
     if (mounted) await widget.onChanged();
@@ -345,6 +403,7 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
                 await widget.onExportOvb();
                 if (mounted) await _loadAll();
               }),
+              _action('vaultTransfer.verifyOvb', Icons.verified_user_outlined, _verifyOvb),
             ],
             _action('vaultTransfer.restoreBundle', Icons.restore_outlined, () => _bundle(importing: true)),
             _action('vaultTransfer.restoreOvb', Icons.restore_outlined, widget.onRecoverOvb),

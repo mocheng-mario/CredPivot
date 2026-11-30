@@ -77,6 +77,53 @@
         "vault_transfer_tools.dart"
       ]
     },
+    "vaultTransfer.verifyOvb": {
+      "source": "验证 OVB 解密",
+      "translation": "验证 OVB 解密",
+      "description": "OVB 解密验证入口及对话框标题",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart",
+        "main_android.dart"
+      ]
+    },
+    "vaultTransfer.verifyOvbHelp": {
+      "source": "请输入导出这份 OVB 时使用的主密码。",
+      "translation": "请输入导出这份 OVB 时使用的主密码。",
+      "description": "OVB 解密验证的密码说明",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.verifyOvbChecking": {
+      "source": "正在验证 OVB 解密",
+      "translation": "正在验证 OVB 解密",
+      "description": "OVB 解密验证进度",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
+    "vaultTransfer.verifyOvbSuccess": {
+      "source": "所选 OVB 已通过解密校验。",
+      "translation": "所选 OVB 已通过解密校验。",
+      "description": "OVB 解密验证成功提示",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart",
+        "main_android.dart"
+      ]
+    },
+    "vaultTransfer.verifyOvbFailed": {
+      "source": "无法验证所选 OVB。请确认它是当前保险库的备份，并使用导出时的主密码。",
+      "translation": "无法验证所选 OVB。请确认它是当前保险库的备份，并使用导出时的主密码。",
+      "description": "OVB 解密验证失败提示",
+      "placeholders": {},
+      "locations": [
+        "vault_transfer_tools.dart"
+      ]
+    },
     "vaultTransfer.migrationHelp": {
       "source": "从其他密码管理器导入凭据，或通过 CredPivot 明文 JSON 和保险库目录迁移数据。",
       "translation": "从其他密码管理器导入凭据，或通过 CredPivot 明文 JSON 和保险库目录迁移数据。",
