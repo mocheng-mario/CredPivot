@@ -341,6 +341,10 @@ pub enum AgentRequest {
         codes: Vec<String>,
     },
     RestorePointsList,
+    RestorePointVerify {
+        created_at_ms: i64,
+        password: Option<String>,
+    },
     RestorePointRecover {
         created_at_ms: i64,
         target_dir: String,
@@ -374,6 +378,10 @@ pub enum AgentRequest {
 }
 
 impl AgentRequest {
+    pub(crate) fn is_read_only_vault_check(&self) -> bool {
+        self.is_sync_compatibility_request() || matches!(self, Self::RestorePointsList | Self::RestorePointVerify { .. })
+    }
+
     pub(crate) fn is_sync_compatibility_request(&self) -> bool {
         matches!(self, Self::SyncCompatibilityAccess { .. } | Self::SyncCheckCompatibility { .. })
     }
@@ -500,6 +508,7 @@ impl AgentRequest {
             Self::RecoveryCodesCreate { .. } => "recovery_codes_create",
             Self::RecoveryCodesUpdate { .. } => "recovery_codes_update",
             Self::RestorePointsList => "restore_points_list",
+            Self::RestorePointVerify { .. } => "restore_point_verify",
             Self::RestorePointRecover { .. } => "restore_point_recover",
             Self::VaultMigrate { .. } => "vault_migrate",
             Self::VaultSecurityRebuild { .. } => "vault_security_rebuild",

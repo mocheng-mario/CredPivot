@@ -102,6 +102,67 @@ Future<bool> verifyOvbBackup(
   }
 }
 
+Future<String?> _askRestorePointPassword(BuildContext context, {bool verifying = false}) async {
+  final controller = TextEditingController();
+  final form = GlobalKey<FormState>();
+  ModalRoute<String>? route;
+  try {
+    return await showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        route = ModalRoute.of<String>(ctx);
+        return AlertDialog(
+          title: LText(verifying ? 'restorePoint.verify.action' : 'credentials.recoverPoint.text'),
+          content: Form(key: form, child: SizedBox(width: appEditDialogWidth(ctx), child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: appFormFields([
+              LText(verifying ? 'restorePoint.verify.passwordRequired' : 'credentials.recoverPoint.text.item2'),
+              AppFieldRow(label: tr('credentials.recoverPoint.text.item3'), child: TextFormField(controller: controller, obscureText: true, autofocus: true,
+                autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
+                validator: (value) => (value ?? '').isEmpty ? tr('vault.recoverOvb.passwordRequired') : null,
+                decoration: InputDecoration())),
+            ]),
+          ))),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel')),
+            FilledButton(onPressed: () {
+              if (form.currentState?.validate() == true) Navigator.pop(ctx, controller.text);
+            }, child: LText(verifying ? 'auth.verify' : 'common.continue')),
+          ],
+        );
+      },
+    );
+  } finally { await route?.completed; controller.dispose(); }
+}
+
+Future<bool> verifyRestorePointReadability(
+  BuildContext context,
+  int createdAtMs, {
+  required bool Function() isCurrent,
+  void Function(String)? onStageChanged,
+}) async {
+  bool available() => context.mounted && isCurrent();
+  if (!available()) return false;
+  try {
+    onStageChanged?.call('restorePoint.verify.checking');
+    try {
+      await AgentBridge.verifyRestorePoint(createdAtMs);
+    } on AgentException catch (error) {
+      if (!available()) return false;
+      if (error.code != 'restore_point_verify' || error.message != 'restorePoint.verify.passwordRequired') rethrow;
+      onStageChanged?.call('android.backup.stage.password');
+      final password = await _askRestorePointPassword(context, verifying: true);
+      if (password == null || !available()) return false;
+      onStageChanged?.call('restorePoint.verify.checking');
+      await AgentBridge.verifyRestorePoint(createdAtMs, password: password);
+    }
+    return available();
+  } catch (_) {
+    if (!available()) return false;
+    rethrow;
+  }
+}
+
 Future<void> showVaultTransferTool(BuildContext context, VaultTransferTool tool, {required ValueChanged<String> onRecoveryKey}) async {
   final password = TextEditingController();
   final repeat = TextEditingController();
@@ -223,6 +284,7 @@ class VaultTransferPage extends StatefulWidget {
 
 class _VaultTransferPageState extends State<VaultTransferPage> {
   int _loadGeneration = 0;
+  int _verifyGeneration = 0;
   Map<String, dynamic> _backupStatus = {};
   List<Map<String, dynamic>> _restorePoints = [];
   String _log = '';
@@ -306,36 +368,7 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
   Future<void> _recoverPoint(Map<String, dynamic> point) async {
     String? password;
     if (point['requires_password'] == true) {
-      final controller = TextEditingController();
-      final form = GlobalKey<FormState>();
-      ModalRoute<String>? route;
-      try {
-        password = await showDialog<String>(
-          context: context,
-          builder: (ctx) {
-            route = ModalRoute.of<String>(ctx);
-            return AlertDialog(
-              title: const LText('credentials.recoverPoint.text'),
-              content: Form(key: form, child: SizedBox(width: appEditDialogWidth(ctx), child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: appFormFields([
-                  const LText('credentials.recoverPoint.text.item2'),
-                  AppFieldRow(label: tr('credentials.recoverPoint.text.item3'), child: TextFormField(controller: controller, obscureText: true, autofocus: true,
-                    autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
-                    validator: (value) => (value ?? '').isEmpty ? tr('vault.recoverOvb.passwordRequired') : null,
-                    decoration: InputDecoration())),
-                ]),
-              ))),
-              actions: [
-                TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel')),
-                FilledButton(onPressed: () {
-                  if (form.currentState?.validate() == true) Navigator.pop(ctx, controller.text);
-                }, child: const LText('common.continue')),
-              ],
-            );
-          },
-        );
-      } finally { await route?.completed; controller.dispose(); }
+      password = await _askRestorePointPassword(context);
       if (password == null || !mounted) return;
     }
     final target = await AgentBridge.pickDirectory();
@@ -350,6 +383,19 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
       if (mounted) setState(() => _log = tr('credentials.recoverPoint.text.item4', args: {'target': target}));
     } on AgentException catch (e) {
       if (mounted) setState(() => _log = AgentBridge.diagnosticMessage(e));
+    }
+  }
+
+  Future<void> _verifyRestorePoint(Map<String, dynamic> point) async {
+    final generation = _verifyGeneration;
+    final verified = await verifyRestorePointReadability(
+      context,
+      (point['created_at_ms'] as num).toInt(),
+      isCurrent: () => widget.unlocked && generation == _verifyGeneration,
+      onStageChanged: (stage) => setState(() => _log = tr(stage)),
+    );
+    if (mounted && widget.unlocked && generation == _verifyGeneration) {
+      setState(() => _log = verified ? tr('restorePoint.verify.passed') : '');
     }
   }
 
@@ -374,6 +420,7 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
     super.didUpdateWidget(oldWidget);
     if (!widget.unlocked && oldWidget.unlocked) {
       _loadGeneration++;
+      _verifyGeneration++;
       _backupStatus = {};
       _restorePoints = [];
       _log = '';
@@ -421,10 +468,16 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.restore_rounded),
                     title: Text(displayDateTime(point['created_at_ms'])),
-                    trailing: OutlinedButton(
-                      onPressed: _busy ? null : () => _run(() => _recoverPoint(point)),
-                      child: const LText('common.restore'),
-                    ),
+                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                      TextButton(
+                        onPressed: _busy ? null : () => _run(() => _verifyRestorePoint(point)),
+                        child: const LText('restorePoint.verify.action'),
+                      ),
+                      OutlinedButton(
+                        onPressed: _busy ? null : () => _run(() => _recoverPoint(point)),
+                        child: const LText('common.restore'),
+                      ),
+                    ]),
                   ),
               ],
             ),

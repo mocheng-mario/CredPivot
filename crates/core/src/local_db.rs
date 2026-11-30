@@ -118,6 +118,41 @@ pub fn verify_database(vault_dir: &Path, vmk: &[u8; 32]) -> Result<()> {
     let vault_id = read_vault_uuid_from_dir(vault_dir)?;
     let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
     let conn = open_connection(&path, &key, false)?;
+    check_database_integrity(&conn)
+}
+
+pub fn verify_restore_point_database(dir: &Path, vault_id: &Uuid, vmk: &[u8; 32]) -> Result<()> {
+    let path = db_path(dir);
+    let metadata = fs::symlink_metadata(&path).map_err(|e| CoreError::io(e.to_string()))?;
+    if !metadata.is_file() {
+        return Err(CoreError::format("invalid restore point database"));
+    }
+    // 恢复点只发布已落盘的独立库。不能忽略含数据的日志后将主文件判为通过。
+    for suffix in ["wal", "journal"] {
+        match fs::symlink_metadata(dir.join(format!("{DB_FILENAME}-{suffix}"))) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(CoreError::format("restore point database uses a journal")),
+            Err(error) => return Err(CoreError::io(error.to_string())),
+        }
+    }
+    let absolute_path = path.canonicalize().map_err(|e| CoreError::io(e.to_string()))?;
+    let mut uri = url::Url::from_file_path(absolute_path)
+        .map_err(|_| CoreError::format("invalid restore point path"))?;
+    // 避免只读打开时创建 WAL 共享内存文件，也不走工作库的结构补齐流程。
+    uri.query_pairs_mut().append_pair("immutable", "1");
+    let conn = Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
+    apply_cipher_key(&conn, &key)?;
+    conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
+    validate_schema_version(&conn)?;
+    check_database_integrity(&conn)
+}
+
+fn check_database_integrity(conn: &Connection) -> Result<()> {
     let check: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(|e| CoreError::format(e.to_string()))?;

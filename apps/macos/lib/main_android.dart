@@ -329,10 +329,11 @@ class _AndroidHomeState extends State<_AndroidHome> {
   }
 
   Future<void> _restorePoint() => _backupOperation('android.restore.points', () async {
+    final startedGeneration = generation;
     _backupStage('android.backup.stage.choosePoint');
     final points = await AgentBridge.listRestorePoints();
     if (!mounted) return;
-    final selected = await showDialog<Map<String, dynamic>>(context: context, builder: (ctx) => AlertDialog(
+    final choice = await showDialog<({Map<String, dynamic> point, bool verify})>(context: context, builder: (ctx) => AlertDialog(
       title: const LText('android.restore.points'),
       scrollable: true,
       content: SizedBox(width: appEditDialogWidth(ctx), child: points.isEmpty
@@ -342,7 +343,21 @@ class _AndroidHomeState extends State<_AndroidHome> {
           ])),
       actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const LText('common.cancel'))],
     ));
-    if (selected == null || !mounted) return;
+    if (choice == null || !mounted) return;
+    final selected = choice.point;
+    if (choice.verify) {
+      bool isCurrent() => unlocked && generation == startedGeneration;
+      final verified = await verifyRestorePointReadability(
+        context,
+        (selected['created_at_ms'] as num).toInt(),
+        isCurrent: isCurrent,
+        onStageChanged: _backupStage,
+      );
+      if (verified && mounted && isCurrent()) {
+        await _notice(tr('restorePoint.verify.action'), tr('restorePoint.verify.passed'));
+      }
+      return;
+    }
     final requiresBackupPassword = selected['requires_password'] == true;
     _backupStage('android.backup.stage.password');
     final secret = await _askPassword(tr(requiresBackupPassword ? 'android.vault.restorePassword' : 'android.password.current'));
@@ -371,13 +386,19 @@ class _AndroidHomeState extends State<_AndroidHome> {
   Widget _restorePointTile(BuildContext context, Map<String, dynamic> point) {
     final date = DateTime.fromMillisecondsSinceEpoch((point['created_at_ms'] as num).toInt());
     final time = [date.hour, date.minute, date.second].map((value) => value.toString().padLeft(2, '0')).join(':');
-    return Card(margin: const EdgeInsets.only(bottom: 8), clipBehavior: Clip.antiAlias, child: ListTile(
-      leading: const Icon(Icons.history_outlined),
-      trailing: const Icon(Icons.chevron_right_rounded),
-      title: LText('android.restore.pointDate', args: {'year': date.year, 'month': date.month, 'day': date.day, 'time': time}),
-      subtitle: LText(point['requires_password'] == true ? 'android.restore.backupPasswordRequired' : 'android.restore.currentPasswordRequired'),
-      onTap: () => Navigator.pop(context, point),
-    ));
+    return Card(margin: const EdgeInsets.only(bottom: 8), clipBehavior: Clip.antiAlias, child: Column(children: [
+      ListTile(
+        leading: const Icon(Icons.history_outlined),
+        trailing: const Icon(Icons.chevron_right_rounded),
+        title: LText('android.restore.pointDate', args: {'year': date.year, 'month': date.month, 'day': date.day, 'time': time}),
+        subtitle: LText(point['requires_password'] == true ? 'android.restore.backupPasswordRequired' : 'android.restore.currentPasswordRequired'),
+        onTap: () => Navigator.pop(context, (point: point, verify: false)),
+      ),
+      Align(alignment: AlignmentDirectional.centerEnd, child: TextButton(
+        onPressed: () => Navigator.pop(context, (point: point, verify: true)),
+        child: const LText('restorePoint.verify.action'),
+      )),
+    ]));
   }
 
   Future<void> _hostName() async {

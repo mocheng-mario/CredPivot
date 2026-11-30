@@ -272,6 +272,10 @@ impl VaultSession {
             || self.master_password_reason_with_settings(settings).is_some())
     }
 
+    pub(crate) fn unlocked_for_read_only_check(&self) -> bool {
+        self.unlocked && !self.idle_expired_with_settings(&credpivot_core::effective_app_settings())
+    }
+
     /// 丢掉内存中的密钥，不写恢复点。重置前使用，避免把即将删除的库再备份一份。
     pub fn discard_secrets(&mut self) {
         self.terminal_connections.clear();
@@ -938,6 +942,38 @@ impl VaultSession {
                 .and_then(|cfg| cfg.verify_mac(&**vmk)).is_ok();
             serde_json::json!({"created_at_ms":point.created_at_ms,"path":point.path,"requires_password":!same_generation})
         }).collect())
+    }
+
+    pub(crate) fn verify_restore_point(&self, created_at_ms: i64, password: Option<&str>) -> std::result::Result<(), &'static str> {
+        const LOCKED: &str = "agent.diagnosticMessage.text.item2";
+        if !self.unlocked_for_read_only_check() {
+            return Err(LOCKED);
+        }
+        let vmk = self.vmk.as_ref().ok_or(LOCKED)?;
+        let vault_id = self.db.as_ref().ok_or(LOCKED)?.vault_id();
+        let point = self.vault_dir.join(credpivot_core::RESTORE_POINTS_DIR).join(created_at_ms.to_string());
+        if !std::fs::symlink_metadata(&point).is_ok_and(|info| info.is_dir()) {
+            return Err("restorePoint.verify.unavailable");
+        }
+        if !std::fs::symlink_metadata(point.join("vault.json")).is_ok_and(|info| info.is_file()) {
+            return Err("restorePoint.verify.configuration");
+        }
+        let cfg = read_vault_json(&point).map_err(|_| "restorePoint.verify.configuration")?;
+        if uuid::Uuid::parse_str(&cfg.vault_id).ok() != Some(vault_id) {
+            return Err("restorePoint.verify.foreignVault");
+        }
+        let old_vmk = match cfg.verify_mac(vmk) {
+            Ok(()) => None,
+            Err(CoreError::Auth) => {
+                let password = password.ok_or("restorePoint.verify.passwordRequired")?;
+                let key = cfg.unlock_master(password).map_err(|_| "restorePoint.verify.passwordFailed")?;
+                cfg.verify_mac(&key).map_err(|_| "restorePoint.verify.configuration")?;
+                Some(key)
+            }
+            Err(_) => return Err("restorePoint.verify.configuration"),
+        };
+        credpivot_core::verify_restore_point_database(&point, &vault_id, old_vmk.as_deref().unwrap_or(vmk))
+            .map_err(|_| "restorePoint.verify.database")
     }
 
     pub fn recover_restore_point(&self, created_at_ms: i64, target_dir: &str, password: Option<&str>) -> Result<()> {

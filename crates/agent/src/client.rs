@@ -29,7 +29,7 @@ pub async fn call_in_process(
     req: AgentRequest,
 ) -> AgentResponse {
     // 自检仅判断会话是否过期，避免触发锁库时写入恢复点。
-    if !req.is_sync_compatibility_request() {
+    if !req.is_read_only_vault_check() {
         expire_idle_session(state).await;
     }
     // 日志扫描不能占着进程内 IPC 锁，否则验证、状态和授权确认都要排队。

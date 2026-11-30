@@ -247,6 +247,8 @@ class AgentBridge {
         return tr('agent.diagnosticMessage.text.item7');
       case 'vault_target_parent_permission':
         return tr('vault.errors.targetParentPermission');
+      case 'restore_point_verify':
+        return tr(e.message);
       default:
         return tr('agent.diagnosticMessage.text.item8');
     }
@@ -861,6 +863,14 @@ class AgentBridge {
     final resp = await request({'type': 'restore_points_list'});
     final points = payloadOf(resp)['points'] as List<dynamic>? ?? [];
     return points.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+  }
+
+  static Future<void> verifyRestorePoint(int createdAtMs, {String? password}) async {
+    await request({
+      'type': 'restore_point_verify',
+      'created_at_ms': createdAtMs,
+      if (password != null) 'password': password,
+    });
   }
 
   static Future<void> recoverRestorePoint(int createdAtMs, String targetDir, {String? password}) async {

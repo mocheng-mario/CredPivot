@@ -2360,7 +2360,7 @@ final class CredPivotPlatform: NSObject {
         }
         return
       }
-      if ["vault_export_bundle", "vault_inspect_bundle", "vault_import_bundle", "vault_verify_ovb", "sync_check_compatibility"].contains(requestType) {
+      if ["vault_export_bundle", "vault_inspect_bundle", "vault_import_bundle", "vault_verify_ovb", "sync_check_compatibility", "restore_point_verify"].contains(requestType) {
         DispatchQueue.global(qos: .userInitiated).async {
           let response = credpivotAgentRequestJsonString(json)
           DispatchQueue.main.async {

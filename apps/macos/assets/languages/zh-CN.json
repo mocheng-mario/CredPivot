@@ -4512,6 +4512,69 @@
         "credentials_page.dart"
       ]
     },
+    "restorePoint.verify.action": {
+      "source": "验证可读性",
+      "translation": "验证可读性",
+      "description": "恢复点只读自检入口",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart"]
+    },
+    "restorePoint.verify.checking": {
+      "source": "正在验证恢复点可读性",
+      "translation": "正在验证恢复点可读性",
+      "description": "恢复点只读自检进度",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart"]
+    },
+    "restorePoint.verify.passed": {
+      "source": "恢复点数据库可读取，完整性检查通过。",
+      "translation": "恢复点数据库可读取，完整性检查通过。",
+      "description": "恢复点只读自检结果",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart"]
+    },
+    "restorePoint.verify.passwordRequired": {
+      "source": "请输入创建此恢复点时使用的主密码。",
+      "translation": "请输入创建此恢复点时使用的主密码。",
+      "description": "旧恢复点只读自检的密码提示",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "vault_session.rs"]
+    },
+    "restorePoint.verify.passwordFailed": {
+      "source": "无法用所输主密码解锁恢复点，请核对创建时使用的主密码。",
+      "translation": "无法用所输主密码解锁恢复点，请核对创建时使用的主密码。",
+      "description": "恢复点主密码验证失败",
+      "placeholders": {},
+      "locations": ["vault_session.rs"]
+    },
+    "restorePoint.verify.unavailable": {
+      "source": "无法访问所选恢复点，请重新打开列表。",
+      "translation": "无法访问所选恢复点，请重新打开列表。",
+      "description": "恢复点目录读取失败",
+      "placeholders": {},
+      "locations": ["vault_session.rs"]
+    },
+    "restorePoint.verify.configuration": {
+      "source": "无法读取或验证恢复点的保险库配置。",
+      "translation": "无法读取或验证恢复点的保险库配置。",
+      "description": "恢复点配置校验失败",
+      "placeholders": {},
+      "locations": ["vault_session.rs"]
+    },
+    "restorePoint.verify.foreignVault": {
+      "source": "恢复点归属校验失败，此恢复点属于其他保险库。",
+      "translation": "恢复点归属校验失败，此恢复点属于其他保险库。",
+      "description": "恢复点归属校验失败",
+      "placeholders": {},
+      "locations": ["vault_session.rs"]
+    },
+    "restorePoint.verify.database": {
+      "source": "恢复点数据库未通过只读打开或完整性检查。",
+      "translation": "恢复点数据库未通过只读打开或完整性检查。",
+      "description": "恢复点数据库校验失败",
+      "placeholders": {},
+      "locations": ["vault_session.rs"]
+    },
     "credentials.recovery.title": {
       "source": "恢复码",
       "translation": "恢复码",

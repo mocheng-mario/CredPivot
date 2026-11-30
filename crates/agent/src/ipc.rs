@@ -229,7 +229,9 @@ async fn handle_ipc_connection(
         _ => return write_ipc_response(stream, AgentResponse::err("protocol_mismatch", "reload the updated CredPivot extension")).await,
     };
 
-    expire_idle_session(&state).await;
+    if !req.is_read_only_vault_check() {
+        expire_idle_session(&state).await;
+    }
     #[cfg(not(target_os = "android"))]
     if req.is_ssh_auth_log() {
         let resp = ssh_auth_log_response(&state, peer.from_app).await;
@@ -464,6 +466,7 @@ pub async fn handle_request(
                 "origin_mismatch" | "frame_mismatch" => {
                     crate::diagnostics::warn(operation, "fill context mismatch");
                 }
+                "restore_point_verify" if message == "restorePoint.verify.passwordRequired" => {}
                 "sync_error" => {
                     // 只展开固定错误键，不能把任意异常正文写入日志。
                     let event = match message.as_str() {
@@ -530,13 +533,14 @@ async fn handle_request_inner(
         | AgentRequest::BrowserMfaPending { .. } | AgentRequest::BrowserMfaResolve { .. }
         | AgentRequest::VaultResetRecoveryKey { .. } | AgentRequest::VaultExportJson { .. }
         | AgentRequest::VaultExportBundle { .. } | AgentRequest::VaultInspectBundle { .. } | AgentRequest::VaultImportBundle { .. }
+        | AgentRequest::RestorePointVerify { .. }
         | AgentRequest::VaultImportJson { .. } | AgentRequest::VaultVerifyRecoveryKey { .. } | AgentRequest::VaultOpenDir { .. }
         | AgentRequest::UnlockPassword { .. } | AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }
         | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesGet) && !peer.from_app {
         return AgentResponse::err("forbidden", "authentication control is App-only");
     }
     // 连接、取消及周期状态查询必须保持轻量；恢复点已有独立定时任务，不能挡住验证弹窗。
-    if !req.is_sync_compatibility_request() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
+    if !req.is_read_only_vault_check() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
         | AgentRequest::BrowserExtensionId { .. }
@@ -2192,9 +2196,21 @@ async fn handle_request_inner(
             if !v.unlocked {
                 return AgentResponse::err("locked", "vault locked");
             }
+            if !v.unlocked_for_read_only_check() {
+                return AgentResponse::err("restore_point_verify", "agent.diagnosticMessage.text.item2");
+            }
             match v.list_restore_points() {
                 Ok(points) => AgentResponse::ok(json!({ "points": points })),
                 Err(e) => AgentResponse::err("vault", e.to_string()),
+            }
+        }
+        AgentRequest::RestorePointVerify { created_at_ms, password } => {
+            let password = password.map(zeroize::Zeroizing::new);
+            let v = st.vault.lock().await;
+            let password = password.as_ref().map(|password| password.as_str());
+            match v.verify_restore_point(created_at_ms, password) {
+                Ok(()) => AgentResponse::ok(json!({"verified":true})),
+                Err(stage) => AgentResponse::err("restore_point_verify", stage),
             }
         }
         AgentRequest::RestorePointRecover {
