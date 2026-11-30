@@ -278,6 +278,12 @@ class MainActivity : FlutterActivity() {
             }.getOrNull())
             call.method == "androidAutofillEnable" -> result.success(
                 if (runCatching { openAutofillSettings() }.getOrDefault(false)) "opened" else "manual")
+            call.method == "androidAutofillCheckStart" -> result.success(AutofillCheck.start())
+            call.method == "androidAutofillCheckStop" -> {
+                AutofillCheck.stop()
+                result.success(null)
+            }
+            call.method == "androidAutofillCheckStatus" -> result.success(AutofillCheck.snapshot())
             call.method == "androidPasskeySupported" -> result.success(android.os.Build.VERSION.SDK_INT >= 34)
             call.method == "androidPasskeyStatus" -> {
                 if (android.os.Build.VERSION.SDK_INT < 34) { result.success(null); return }

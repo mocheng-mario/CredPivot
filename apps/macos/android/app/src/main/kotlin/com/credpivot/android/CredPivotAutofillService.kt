@@ -209,6 +209,7 @@ internal object AutofillRequests {
         val focusedId: AutofillId? = null,
         val compatibilityMode: Boolean = false,
         val created: Long = SystemClock.elapsedRealtime(),
+        val check: AutofillCheck.Request? = null,
     )
     private val requests = mutableMapOf<String, Pending>()
     @Synchronized fun put(request: Pending): String {
@@ -248,11 +249,14 @@ class CredPivotAutofillService : AutofillService() {
     @Suppress("DEPRECATION")
     override fun onFillRequest(request: FillRequest, cancellationSignal: CancellationSignal, callback: FillCallback) {
         var stage = "structure"
+        var check: AutofillCheck.Request? = null
         try {
             val context = request.fillContexts.lastOrNull()
             val structure = context?.structure
             val focusedId = if (Build.VERSION.SDK_INT >= 29) context?.focusedId else null
             val compatibilityMode = (request.flags and FillRequest.FLAG_COMPATIBILITY_MODE_REQUEST) != 0
+            val source = structure?.activityComponent?.packageName
+            check = AutofillCheck.beginFill(source, compatibilityMode)
             debug { "request=${request.id} package=${structure?.activityComponent?.packageName} compat=$compatibilityMode focusProvided=${focusedId != null}" }
             stage = "parse"
             val diagnose: ((String) -> Unit)? = if (debuggable) {
@@ -260,10 +264,12 @@ class CredPivotAutofillService : AutofillService() {
             } else null
             val form = structure?.let { AutofillForm.parse(it, focusedId, compatibilityMode, diagnose) }
             if (cancellationSignal.isCanceled) {
+                AutofillCheck.record(check, AutofillCheck.Stage.CANCELLED, fromService = true)
                 debug { "request=${request.id} canceled" }
                 return
             }
             if (form == null) {
+                AutofillCheck.record(check, AutofillCheck.Stage.FORM_UNRECOGNIZED, fromService = true)
                 debug { "request=${request.id} form_unrecognized" }
                 callback.onSuccess(null)
                 return
@@ -277,10 +283,18 @@ class CredPivotAutofillService : AutofillService() {
                     "otpFields=${form.otpFields.size} focusCovered=${focusedId?.let { it in ids }}"
             }
             if (ids.isEmpty()) {
-                callback.onSuccess(saveInfo?.let { FillResponse.Builder().setSaveInfo(it).build() }); return
+                AutofillCheck.record(check, AutofillCheck.Stage.FORM_UNRECOGNIZED, fromService = true)
+                callback.onSuccess(saveInfo?.let { FillResponse.Builder().setSaveInfo(it).build() })
+                if (saveInfo != null) AutofillCheck.recordSaveSource(check, request.id)
+                return
             }
-            val token = AutofillRequests.put(AutofillRequests.Pending(form, save = false, focusedId = focusedId, compatibilityMode = compatibilityMode))
-            cancellationSignal.setOnCancelListener { AutofillRequests.cancel(token) }
+            val token = AutofillRequests.put(AutofillRequests.Pending(form, save = false,
+                focusedId = focusedId, compatibilityMode = compatibilityMode, check = check))
+            val checkedRequest = check
+            cancellationSignal.setOnCancelListener {
+                AutofillRequests.cancel(token)
+                AutofillCheck.record(checkedRequest, AutofillCheck.Stage.CANCELLED, fromService = true)
+            }
             val presentation = RemoteViews(packageName, R.layout.autofill_suggestion).apply {
                 setTextViewText(android.R.id.text1, strings.get(R.string.autofill_suggestion))
             }
@@ -292,9 +306,12 @@ class CredPivotAutofillService : AutofillService() {
             saveInfo?.let(response::setSaveInfo)
             if (!cancellationSignal.isCanceled) {
                 callback.onSuccess(response.build())
+                if (saveInfo != null) AutofillCheck.recordSaveSource(check, request.id)
+                AutofillCheck.record(check, AutofillCheck.Stage.CANDIDATE_OFFERED, fromService = true)
                 debug { "request=${request.id} dataset_returned" }
             }
         } catch (error: Exception) {
+            if (!cancellationSignal.isCanceled) AutofillCheck.record(check, AutofillCheck.Stage.FAILED, fromService = true)
             debug {
                 val site = error.stackTrace.firstOrNull { it.className.startsWith("com.credpivot.android.") }
                 "request=${request.id} stage=$stage error=${error.javaClass.simpleName} at=${site?.fileName}:${site?.lineNumber}"
@@ -304,10 +321,23 @@ class CredPivotAutofillService : AutofillService() {
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
+        var check: AutofillCheck.Request? = null
         try {
-            val form = request.fillContexts.lastOrNull()?.structure?.let { AutofillForm.parse(it) }
-            if (form == null || form.savedPassword.isEmpty()) { callback.onSuccess(); return }
-            callback.onSuccess(sender(AutofillRequests.put(AutofillRequests.Pending(form, save = true)), save = true))
-        } catch (_: Exception) { callback.onFailure(strings.get(R.string.autofill_save_failed)) }
+            val context = request.fillContexts.lastOrNull()
+            val structure = context?.structure
+            val source = structure?.activityComponent?.packageName
+            check = AutofillCheck.beginSave(source, context?.requestId)
+            val form = structure?.let { AutofillForm.parse(it) }
+            if (form == null || form.savedPassword.isEmpty()) {
+                AutofillCheck.record(check, AutofillCheck.Stage.FORM_UNRECOGNIZED, fromService = true)
+                callback.onSuccess()
+                return
+            }
+            val token = AutofillRequests.put(AutofillRequests.Pending(form, save = true, check = check))
+            callback.onSuccess(sender(token, save = true))
+        } catch (_: Exception) {
+            AutofillCheck.record(check, AutofillCheck.Stage.FAILED, fromService = true)
+            callback.onFailure(strings.get(R.string.autofill_save_failed))
+        }
     }
 }

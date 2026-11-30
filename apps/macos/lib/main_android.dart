@@ -541,6 +541,9 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
   String section = 'all', query = '';
   bool? autofillEnabled, passkeyEnabled;
   bool passkeySupported = false, refreshingIntegration = false;
+  Map<String, dynamic>? autofillCheck;
+  bool updatingAutofillCheck = false;
+  Timer? autofillCheckExpiry;
   static const sections = {
     'all': 'android.settings.category.all',
     'integration': 'android.settings.category.integration',
@@ -595,6 +598,41 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
       final provider = supported ? await channel.invokeMethod<bool>('androidPasskeyStatus').catchError((Object _) => null) : null;
       if (mounted) setState(() { autofillEnabled = autofill; passkeySupported = supported; passkeyEnabled = provider; });
     } finally { refreshingIntegration = false; }
+    await updateAutofillCheck();
+  }
+
+  Future<void> updateAutofillCheck([String method = 'androidAutofillCheckStatus']) async {
+    if (!mounted || updatingAutofillCheck) return;
+    setState(() { updatingAutofillCheck = true; });
+    try {
+      final snapshot = await channel.invokeMapMethod<String, dynamic>(method);
+      if (!mounted) return;
+      autofillCheckExpiry?.cancel();
+      final remaining = snapshot?['remainingMs'] as int? ?? 0;
+      setState(() { autofillCheck = remaining > 0 ? snapshot : null; });
+      if (remaining > 0) {
+        autofillCheckExpiry = Timer(Duration(milliseconds: remaining), () {
+          if (mounted) setState(() { autofillCheck = null; });
+        });
+      }
+    } on PlatformException {
+      if (mounted) setState(() { message = tr('common.operationFailed'); });
+    } finally {
+      if (mounted) setState(() { updatingAutofillCheck = false; });
+    }
+  }
+
+  Widget autofillCheckResult(String track) {
+    final stage = autofillCheck?[track] as String? ?? 'waiting';
+    final key = stage == 'waiting' ? 'android.autofillCheck.${track}Waiting' : 'android.autofillCheck.stage.$stage';
+    final time = autofillCheck?['${track}UpdatedAt'];
+    return AppFieldRow(
+      label: tr('android.autofillCheck.$track'),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        LText(key),
+        if (time is int) Text(displayDateTime(time), style: Theme.of(context).textTheme.bodySmall),
+      ]),
+    );
   }
 
   Future<void> configureIntegration(String method, String helpKey) async {
@@ -706,7 +744,13 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
     } finally { if (mounted) setState(() { busy = false; changingBiometric = false; }); }
   }
   @override
-  void dispose() { WidgetsBinding.instance.removeObserver(this); search.dispose(); for (final controller in controllers.values) { controller.dispose(); } super.dispose(); }
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    autofillCheckExpiry?.cancel();
+    search.dispose();
+    for (final controller in controllers.values) { controller.dispose(); }
+    super.dispose();
+  }
 
   bool matches(String category, Iterable<String> keys) => (section == 'all' || section == category) &&
     (query.isEmpty || [sections[category]!, ...keys].any((key) => tr(key).toLowerCase().contains(query) || key.toLowerCase().contains(query)));
@@ -757,7 +801,7 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
     if (settings.isEmpty) return Center(child: message.isEmpty ? const CircularProgressIndicator() :
       Column(mainAxisSize: MainAxisSize.min, children: [AppNotice(message), TextButton(onPressed: load, child: const LText('android.startup.retry'))]));
     final panels = <Widget>[
-      if (matches('integration', ['android.autofill.title', 'android.autofill.help', 'android.passkey.title']))
+      if (matches('integration', ['android.autofill.title', 'android.autofill.help', 'android.passkey.title', 'android.autofillCheck.start']))
       AppPanel(title: tr('android.autofill.title'), icon: Icons.password_outlined,
         subtitle: tr('android.autofill.help'), child: appFieldRows([
           AppFieldRow(label: tr('android.autofill.status'), child: Row(children: [Expanded(child: LText(autofillEnabled == null
@@ -765,6 +809,24 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
             IconButton(tooltip: tr('android.autofill.refresh'), onPressed: busy ? null : refreshIntegrationStatus, icon: const Icon(Icons.refresh))])),
           FilledButton(onPressed: busy ? null : () => configureIntegration('androidAutofillEnable', 'android.integration.autofillManual'),
             child: const LText('android.autofill.configure')),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            OutlinedButton(
+              onPressed: busy || updatingAutofillCheck ? null : () => updateAutofillCheck('androidAutofillCheckStart'),
+              child: LText(autofillCheck == null ? 'android.autofillCheck.start' : 'android.autofillCheck.restart'),
+            ),
+            if (autofillCheck != null)
+              TextButton(
+                onPressed: busy || updatingAutofillCheck ? null : () => updateAutofillCheck('androidAutofillCheckStop'),
+                child: const LText('android.autofillCheck.stop'),
+              ),
+          ]),
+          if (autofillCheck != null) ...[
+            const LText('android.autofillCheck.instructions'),
+            if (autofillCheck?['package'] case final String source)
+              AppFieldRow(label: tr('android.autofillCheck.source'), child: Text(source)),
+            autofillCheckResult('fill'),
+            autofillCheckResult('save'),
+          ],
           AppFieldRow(label: tr('android.passkey.title'), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             LText(passkeySupported ? 'android.passkey.help' : 'android.passkey.unsupported'),
             if (passkeySupported) ...[

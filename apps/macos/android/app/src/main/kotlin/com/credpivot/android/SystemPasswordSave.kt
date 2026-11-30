@@ -66,6 +66,7 @@ internal class SystemPasswordSave private constructor(
         private set
     val fromProvider = provider != null
     val fingerprint = provider?.fingerprint
+    val check = original.check
 
     val username: String get() = provider?.username ?: original?.form?.username?.value.orEmpty()
     val password: String get() = provider?.password ?: checkNotNull(original).form.savedPassword
@@ -97,7 +98,10 @@ internal class SystemPasswordSave private constructor(
         if (!expired) {
             main.postDelayed(detachedExpiry, remainingMs)
         } else if (cancelWaiting()) {
-            if (outcome == null) close() else discardInput()
+            if (outcome == null) {
+                AutofillCheck.record(check, AutofillCheck.Stage.EXPIRED)
+                close()
+            } else discardInput()
         }
     }
 
@@ -121,6 +125,14 @@ internal class SystemPasswordSave private constructor(
         main.post {
             if (submission !== attempt) return@post
             submission = null
+            val stage = if (result.isSuccess) AutofillCheck.Stage.SAVED else {
+                when ((result.exceptionOrNull() as? AgentFailure)?.code) {
+                    "save_expired" -> AutofillCheck.Stage.EXPIRED
+                    "account_changed", "vault_changed" -> AutofillCheck.Stage.TARGET_CHANGED
+                    else -> AutofillCheck.Stage.WRITE_FAILED
+                }
+            }
+            AutofillCheck.record(check, stage)
             // 没有重试机会时只保留回执，等待页面重新接入。
             if (result.isSuccess || expired) discardInput()
             outcome = result

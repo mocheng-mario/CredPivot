@@ -76,6 +76,15 @@ open class AutofillActivity : Activity() {
     private var manualSelection = false
     private val currentPartition: String get() = systemSave?.draft?.partitionId ?: selectedPartition
 
+    private fun recordCheck(stage: AutofillCheck.Stage) {
+        AutofillCheck.record(systemSave?.check ?: if (::pending.isInitialized) pending.check else null, stage)
+    }
+
+    private fun cancelRequest() {
+        recordCheck(AutofillCheck.Stage.CANCELLED)
+        finish()
+    }
+
     private fun bindSave(save: SystemPasswordSave): Boolean {
         if (!save.attach(uiOwner)) return false
         systemSave = save
@@ -137,10 +146,14 @@ open class AutofillActivity : Activity() {
         val request = try { recovered?.original ?: receiveRequest() } catch (_: Exception) { null }
         if (request == null) { finish(); return }
         pending = request
+        AutofillCheck.opened(request.check)
         manualSelection = request.compatibilityMode
         val save = systemSave
         val fillDeadline = SystemClock.elapsedRealtime() + 120_000
-        if (save?.expired == true && !save.awaitingResult) { save.close(); finish(); return }
+        if (save?.expired == true && !save.awaitingResult) {
+            recordCheck(AutofillCheck.Stage.EXPIRED)
+            save.close(); finish(); return
+        }
         if (save?.fromProvider == true) systemCallerFingerprint = save.fingerprint
         // 已提交的请求只接续回执，编辑中的请求仍校验系统补入的表单。
         if (recovered?.awaitingResult != true) {
@@ -149,6 +162,7 @@ open class AutofillActivity : Activity() {
                 val current = AutofillForm.parse(structure, request.focusedId, request.compatibilityMode)
                 if (current == null || current.packageName != pending.form.packageName || current.origin != pending.form.origin ||
                     current.secureWebsite != pending.form.secureWebsite || current.ids.toSet() != pending.form.ids.toSet()) {
+                    recordCheck(AutofillCheck.Stage.TARGET_CHANGED)
                     finish(); return
                 }
             }
@@ -205,14 +219,19 @@ open class AutofillActivity : Activity() {
             setOnClickListener { authenticate("password", unlockOnly = true) { showPicker() } }
         }, 8)
         container.addSpaced(actionButton(android.R.string.cancel, R.style.CredentialQuietAction).apply {
-            setOnClickListener { if (pending.save) backFromSave() else finish() }
+            setOnClickListener { if (pending.save) backFromSave() else cancelRequest() }
         }, 4)
         if (save?.awaitingResult != true) unlock() else {
             busy = true
             observeSave(save, onFailure = ::unlock)
         }
         if (save == null) {
-            main.postDelayed({ if (active && !isFinishing) finish() }, (fillDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            main.postDelayed({
+                if (active && !isFinishing) {
+                    recordCheck(AutofillCheck.Stage.EXPIRED)
+                    finish()
+                }
+            }, (fillDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
         } else {
             main.postDelayed(::expireSave, save.remainingMs)
         }
@@ -292,6 +311,8 @@ open class AutofillActivity : Activity() {
                 main.post { if (active && !isFinishing && generation == epoch.get() && isCurrent()) complete() }
             } catch (error: Exception) {
                 main.post { if (active && !isFinishing && generation == epoch.get() && isCurrent()) {
+                    recordCheck(if (error is AgentFailure && (error.code == "vault_changed" || error.code == "account_changed"))
+                        AutofillCheck.Stage.TARGET_CHANGED else AutofillCheck.Stage.FAILED)
                     if (pending.save && error is AgentFailure && error.code == "vault_changed") {
                         finishChangedVault()
                         return@post
@@ -315,12 +336,16 @@ open class AutofillActivity : Activity() {
         if (busy || !active || isFinishing) return
         if (systemSave?.expired == true) { expireSave(); return }
         busy = true
+        recordCheck(AutofillCheck.Stage.AUTHENTICATING)
         val callback = object : MethodChannel.Result {
             override fun success(value: Any?) {
                 if (!active || isFinishing) return
                 busy = false
-                if (value == true) complete()
-                else {
+                if (value == true) {
+                    recordCheck(AutofillCheck.Stage.AUTHENTICATED)
+                    complete()
+                } else {
+                    recordCheck(AutofillCheck.Stage.AUTH_CANCELLED)
                     showNotice(strings.get(R.string.autofill_cancelled))
                     onFailure()
                 }
@@ -328,12 +353,14 @@ open class AutofillActivity : Activity() {
             override fun error(code: String, message: String?, details: Any?) {
                 if (!active || isFinishing) return
                 busy = false
+                recordCheck(AutofillCheck.Stage.AUTH_FAILED)
                 showNotice(message ?: strings.get(R.string.autofill_operation_failed))
                 onFailure()
             }
             override fun notImplemented() {
                 if (!active || isFinishing) return
                 busy = false
+                recordCheck(AutofillCheck.Stage.AUTH_FAILED)
                 onFailure()
             }
         }
@@ -397,6 +424,7 @@ open class AutofillActivity : Activity() {
         }) {
             if (choices.isEmpty()) {
                 busy = false
+                recordCheck(AutofillCheck.Stage.FAILED)
                 showNotice(strings.get(R.string.autofill_operation_failed))
                 return@execute
             }
@@ -483,7 +511,7 @@ open class AutofillActivity : Activity() {
             }, 12)
         }
         picker.addSpaced(actionButton(if (pending.save) R.string.autofill_back_to_save else android.R.string.cancel, R.style.CredentialQuietAction).apply {
-            setOnClickListener { if (pending.save) closeUpdatePicker() else finish() }
+            setOnClickListener { if (pending.save) closeUpdatePicker() else cancelRequest() }
         }, 4)
         busy = false
         loadRows()
@@ -505,12 +533,16 @@ open class AutofillActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (::pending.isInitialized && pending.save) backFromSave() else super.onBackPressed()
+        if (::pending.isInitialized && pending.save) backFromSave()
+        else {
+            recordCheck(AutofillCheck.Stage.CANCELLED)
+            super.onBackPressed()
+        }
     }
 
     private fun backFromSave() {
         if (updatePicker != null) closeUpdatePicker()
-        else if (systemSave?.awaitingResult != true) finish()
+        else if (systemSave?.awaitingResult != true) cancelRequest()
     }
 
     private fun restoreUpdateRows() {
@@ -576,6 +608,7 @@ open class AutofillActivity : Activity() {
             if (providerGet != null && allowedUsers.isNotEmpty()) items = items.filter { it.optString("username") in allowedUsers }
         }, isCurrent = { generation == listGeneration && (!pending.save || (!busy && partition == currentPartition)) }) {
             rows.removeAllViews()
+            if (!pending.save) recordCheck(if (items.isEmpty()) AutofillCheck.Stage.NO_MATCHES else AutofillCheck.Stage.ACCOUNT_SELECTION)
             if (!keepNotice) showNotice(if (verifiedWebsite && !manual) "" else strings.get(R.string.autofill_manual_notice))
             for (item in items) {
                 val account = item.optString(if (totp) "account" else "username")
@@ -675,6 +708,7 @@ open class AutofillActivity : Activity() {
             result = Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset.build())
         }) {
             setResult(RESULT_OK, result)
+            recordCheck(AutofillCheck.Stage.FILL_RETURNED)
             finish()
         }
     }
@@ -723,6 +757,7 @@ open class AutofillActivity : Activity() {
         }
         saveForm = form
         container.addView(form)
+        recordCheck(AutofillCheck.Stage.SAVE_CONFIRMATION)
         container.requestFocus()
 
         var groups = emptyList<DestinationChoice>()
@@ -776,6 +811,7 @@ open class AutofillActivity : Activity() {
                     fetchedGroups.map { DestinationChoice(it.getString("id"), it.getString("name")) }
                 hasExisting = foundExisting
                 loadedPartition = partitionId
+                recordCheck(AutofillCheck.Stage.SAVE_CONFIRMATION)
                 busy = false
             }
         }
@@ -881,6 +917,7 @@ open class AutofillActivity : Activity() {
     private fun expireSave() {
         val save = systemSave ?: return
         if (!active || isFinishing || !save.expired || !save.cancelWaiting()) return
+        recordCheck(AutofillCheck.Stage.EXPIRED)
         save.close()
         endSession()
         finish()
@@ -892,6 +929,7 @@ open class AutofillActivity : Activity() {
         if (!active || isFinishing) return
         if (save.expired) { expireSave(); return }
         val submission = save.queue() ?: return
+        recordCheck(AutofillCheck.Stage.WRITING)
         val password = save.password
         busy = true
         observeSave(save, onFailure)
@@ -968,6 +1006,7 @@ open class AutofillActivity : Activity() {
         val save = systemSave
         val submitted = save?.cancelWaiting() == false
         if (!isFinishing && (submitted || (isChangingConfigurations && save != null))) return
+        if (!submitted) recordCheck(AutofillCheck.Stage.CANCELLED)
         save?.close()
         endSession()
         if (!isFinishing) finish()

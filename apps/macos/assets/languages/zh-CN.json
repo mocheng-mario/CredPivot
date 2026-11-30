@@ -16522,6 +16522,267 @@
         "main_android.dart"
       ]
     },
+    "android.autofillCheck.start": {
+      "source": "开始填充自检",
+      "translation": "开始填充自检",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.restart": {
+      "source": "重新开始填充自检",
+      "translation": "重新开始填充自检",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stop": {
+      "source": "关闭自检",
+      "translation": "关闭自检",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.instructions": {
+      "source": "请在 3 分钟内切换到要排查的浏览器或 App，点登录框并尝试填充或保存，再返回这里查看结果。自检跟踪收到的首个外部应用。",
+      "translation": "请在 3 分钟内切换到要排查的浏览器或 App，点登录框并尝试填充或保存，再返回这里查看结果。自检跟踪收到的首个外部应用。",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.source": {
+      "source": "来源应用",
+      "translation": "来源应用",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.fill": {
+      "source": "填充",
+      "translation": "填充",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.save": {
+      "source": "保存",
+      "translation": "保存",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.fillWaiting": {
+      "source": "尚未收到系统填充请求",
+      "translation": "尚未收到系统填充请求",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.saveWaiting": {
+      "source": "尚未收到系统保存请求",
+      "translation": "尚未收到系统保存请求",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.requestReceived": {
+      "source": "已收到系统请求",
+      "translation": "已收到系统请求",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.formUnrecognized": {
+      "source": "未识别到本次操作所需的表单字段",
+      "translation": "未识别到本次操作所需的表单字段",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.candidateOffered": {
+      "source": "已向系统提供 CredPivot 填充候选",
+      "translation": "已向系统提供 CredPivot 填充候选",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.opened": {
+      "source": "已打开 CredPivot 凭据窗口",
+      "translation": "已打开 CredPivot 凭据窗口",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.authenticating": {
+      "source": "正在验证身份",
+      "translation": "正在验证身份",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.authenticated": {
+      "source": "已通过身份验证",
+      "translation": "已通过身份验证",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.authCancelled": {
+      "source": "已取消身份验证",
+      "translation": "已取消身份验证",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.authFailed": {
+      "source": "身份验证未完成",
+      "translation": "身份验证未完成",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.noMatches": {
+      "source": "当前条件下没有匹配的账号或验证码",
+      "translation": "当前条件下没有匹配的账号或验证码",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.accountSelection": {
+      "source": "已显示可供选择的条目",
+      "translation": "已显示可供选择的条目",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.fillReturned": {
+      "source": "已将填充结果交给系统，请在原页面确认是否填入",
+      "translation": "已将填充结果交给系统，请在原页面确认是否填入",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.saveUnavailable": {
+      "source": "本次浏览器兼容模式未提供保存",
+      "translation": "本次浏览器兼容模式未提供保存",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.saveConfirmation": {
+      "source": "已打开保存确认",
+      "translation": "已打开保存确认",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.writing": {
+      "source": "正在处理已确认的保存请求",
+      "translation": "正在处理已确认的保存请求",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.saved": {
+      "source": "已写入保险库",
+      "translation": "已写入保险库",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.writeFailed": {
+      "source": "保存写入失败",
+      "translation": "保存写入失败",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.targetChanged": {
+      "source": "请求目标已变化，请回到原页面重试",
+      "translation": "请求目标已变化，请回到原页面重试",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.cancelled": {
+      "source": "请求已取消",
+      "translation": "请求已取消",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.expired": {
+      "source": "请求已过期",
+      "translation": "请求已过期",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
+    "android.autofillCheck.stage.failed": {
+      "source": "请求处理失败",
+      "translation": "请求处理失败",
+      "description": "Android 系统自动填充自检",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
     "android.autofill.status": {
       "source": "当前状态",
       "translation": "当前状态",
