@@ -30,6 +30,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get settingsDownload => !usesGoogleDrive && syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   Map<String, dynamic>? _remote;
   bool unlocked = false, busy = false, _started = false, _attention = false;
+  bool _compatibilityBlocked = false;
   bool _interacting = false;
   int _epoch = 0, _failures = 0;
   DateTime _due = DateTime.now(),
@@ -132,8 +133,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       templateUploadedAt = null;
       progress = '';
       lastResult = '';
-      compatibilityResult = '';
-      compatibilityPendingResult = '';
+      _resetCompatibility();
       _attention = false;
       _invoke('webdavCancel').catchError((Object _) => <String, dynamic>{});
     } else {
@@ -174,8 +174,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final hostInfo = await AgentBridge.syncHostInfo();
     if (epoch != _epoch || !unlocked) return;
     if (settings['location'] != nextSettings['location']) {
-      compatibilityResult = '';
-      compatibilityPendingResult = '';
+      _resetCompatibility();
       templateError = '';
       templateUploadedAt = null;
       scopeDraft = null;
@@ -215,7 +214,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         DateTime.now().isBefore(_retryAfter)) {
       return;
     }
-    if (!vaultDownload || !connected || _attention || needsPassword || hasPreview) {
+    if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview) {
       if (settingsDownload) _run(_syncSettings, vaultOperation: false);
     } else { check(); }
   }
@@ -234,6 +233,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     final epoch = _epoch;
     var failed = false;
+    String? compatibilityFailure;
+    Object? compatibilityFailureLocation;
     try {
       await action(epoch);
       if (epoch == _epoch && vaultOperation) {
@@ -245,41 +246,15 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     } catch (e) {
       if (epoch == _epoch && unlocked) {
         failed = true;
-        final details = e is AgentException ? e.details : null;
-        final record = details?['record'];
-        if (record is Map) {
-          errorRecord = {for (final key in ['id', 'kind', 'title', 'account', 'trashed'])
-            if (record.containsKey(key)) key: record[key]};
+        if (vaultOperation && _isCompatibilityFailure(e)) {
+          compatibilityFailure = _operationError(e);
+          compatibilityFailureLocation = settings['location'];
+          compatibilityResult = compatibilityFailure;
+          lastResult = '';
+          _blockIncompatibleRemote();
+        } else {
+          _recordOperationFailure(e);
         }
-        _failures++;
-        // 限流/断网采用退避；认证和格式问题等待用户处理，避免无效轮询。
-        final localChanged = e is AgentException &&
-            e.code == 'sync_error' &&
-            ['sync.errors.localChanged', 'sync.errors.previewExpired']
-                .contains(e.message);
-        final retryable = localChanged ||
-            (e is PlatformException &&
-                [
-                  'sync_network',
-                  'sync.errors.network',
-                  'sync.errors.rateLimited',
-                  'sync.errors.server',
-                  'sync.errors.remoteChanged',
-                  'sync.errors.localChanged'
-                ].contains(e.code));
-        if (localChanged || (e is AgentException && e.isSyncSchemaMismatch)) preview = {};
-        _attention = !retryable;
-        final serverDelay = e is PlatformException && e.details is Map
-            ? (e.details as Map)['retry_after']
-            : null;
-        _retryAfter = DateTime.now().add(Duration(
-            seconds: serverDelay is num
-                ? serverDelay.toInt().clamp(60, 86400).toInt()
-                : (60 * (1 << _failures.clamp(0, 6).toInt()))
-                    .clamp(60, 3600)
-                    .toInt()));
-        _recordRateLimit(e);
-        error = _operationError(e);
         // 首次应用已提交但网络发布失败时，也要展示待发布状态并允许自动重试。
         try {
           await refresh();
@@ -292,8 +267,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       }
       busy = false;
       progress = '';
-      final handler = failed && epoch == _epoch && unlocked ? onFailure : null;
-      final message = handler != null ? failureMessage : '';
+      final sameConnection = compatibilityFailure == null || compatibilityFailureLocation == settings['location'];
+      final handler = failed && epoch == _epoch && unlocked && sameConnection ? onFailure : null;
+      final message = handler == null ? '' : compatibilityFailure ?? failureMessage;
       _showingFailure = handler != null;
       notifyListeners();
       try {
@@ -302,6 +278,52 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         _showingFailure = false;
       }
     }
+  }
+
+  void _recordOperationFailure(Object problem) {
+    final details = problem is AgentException ? problem.details : null;
+    final record = details?['record'];
+    if (record is Map) {
+      errorRecord = {for (final key in ['id', 'kind', 'title', 'account', 'trashed'])
+        if (record.containsKey(key)) key: record[key]};
+    }
+    _failures++;
+    // 限流/断网采用退避；认证和格式问题等待用户处理，避免无效轮询。
+    final localChanged = problem is AgentException && problem.code == 'sync_error' &&
+        ['sync.errors.localChanged', 'sync.errors.previewExpired'].contains(problem.message);
+    final retryable = localChanged || (problem is PlatformException && const [
+      'sync_network', 'sync.errors.network', 'sync.errors.rateLimited', 'sync.errors.server',
+      'sync.errors.remoteChanged', 'sync.errors.localChanged',
+    ].contains(problem.code));
+    if (localChanged) preview = {};
+    _attention = !retryable;
+    final serverDelay = problem is PlatformException && problem.details is Map
+        ? (problem.details as Map)['retry_after'] : null;
+    _retryAfter = DateTime.now().add(Duration(seconds: serverDelay is num
+        ? serverDelay.toInt().clamp(60, 86400).toInt()
+        : (60 * (1 << _failures.clamp(0, 6).toInt())).clamp(60, 3600).toInt()));
+    _recordRateLimit(problem);
+    error = _operationError(problem);
+  }
+
+  bool _isCompatibilityFailure(Object problem) {
+    if (problem is AgentException) {
+      return problem.isSyncSchemaMismatch ||
+          (problem.code == 'sync_error' && problem.message == 'sync.errors.clientUpgrade');
+    }
+    return problem is PlatformException && problem.code == 'sync.errors.clientUpgrade';
+  }
+
+  void _blockIncompatibleRemote() {
+    _compatibilityBlocked = true;
+    preview = {};
+    _remote = null;
+  }
+
+  void _resetCompatibility() {
+    _compatibilityBlocked = false;
+    compatibilityResult = '';
+    compatibilityPendingResult = '';
   }
 
   String _operationError(Object error) {
@@ -332,6 +354,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         final saved = await _native('webdavSave', {...values, 'verify': values['verify'] != false});
         if (epoch != _epoch) return;
         if (settings['location'] != saved['location']) {
+          _resetCompatibility();
           templateError = '';
           templateUploadedAt = null;
           _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
@@ -368,27 +391,32 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> cancelConfigurationTest() async { await _invoke('webdavTestCancel'); }
   Future<void> _prepare(int epoch,
       {String? strategy, String remotePassword = ''}) async {
+    final location = settings['location'];
+    bool isCurrent() => epoch == _epoch && unlocked && settings['location'] == location;
     progress = 'sync.progress.preparing';
     notifyListeners();
-    final remote = await _native('webdavRead',
-        _remote?['etag'] is String ? {'etag': _remote!['etag']} : null);
-    if (epoch != _epoch || !unlocked) return;
-    if (remote['not_modified'] != true) _remote = remote;
-    final source = _remote;
-    if (source == null || source['location'] != settings['location']) {
-      throw StateError('sync context changed');
+    try {
+      final remote = await _native('webdavRead',
+          _remote?['etag'] is String ? {'etag': _remote!['etag']} : null);
+      if (!isCurrent()) return;
+      if (remote['not_modified'] != true) _remote = remote;
+      final source = _remote;
+      if (source == null || source['location'] != location) throw StateError('sync context changed');
+      final result = await _agent({
+        'type': 'sync_prepare',
+        'location': location,
+        'head': source['head'],
+        'remote_ovb': source['remote_ovb'],
+        if (writesPaused) 'download_only': true,
+        if (strategy != null) 'strategy': strategy,
+        'remote_password': remotePassword,
+      });
+      if (!isCurrent()) return;
+      if (_compatibilityBlocked) _resetCompatibility();
+      preview = result;
+    } catch (_) {
+      if (isCurrent()) rethrow;
     }
-    final result = await _agent({
-      'type': 'sync_prepare',
-      'location': settings['location'],
-      'head': source['head'],
-      'remote_ovb': source['remote_ovb'],
-      if (writesPaused) 'download_only': true,
-      if (strategy != null) 'strategy': strategy,
-      'remote_password': remotePassword
-    });
-    if (epoch != _epoch || !unlocked) return;
-    preview = result;
   }
 
   Future<void> prepareInitial(String strategy, String remotePassword) =>
@@ -413,7 +441,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           await refresh();
           if (vaultDownload && connected && epoch == _epoch && !hasPreview) {
             await _prepare(epoch);
-            if (epoch == _epoch && hasPreview && conflicts.isEmpty) await _apply(epoch);
+            final planId = preview['plan_id'];
+            if (epoch == _epoch && planId is String && conflicts.isEmpty) await _apply(epoch, planId);
           }
         } finally { await _syncSettings(epoch); }
       });
@@ -457,6 +486,10 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         'remote_ovb': remote['remote_ovb'],
       });
       if (!isCurrent()) return;
+      if (_compatibilityBlocked) {
+        _compatibilityBlocked = false;
+        _due = DateTime.now();
+      }
       compatibilityResult = tr('sync.compatibility.passed', args: {
         'local': result['local_schema_version'],
         'remote': result['remote_schema_version'],
@@ -470,10 +503,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     } catch (error) {
       if (!isCurrent()) return;
       compatibilityResult = _operationError(error);
-      if (error is AgentException && error.isSyncSchemaMismatch) {
-        _attention = true;
-        preview = {};
-      }
+      if (_isCompatibilityFailure(error)) _blockIncompatibleRemote();
+      _recordRateLimit(error);
       try {
         await checkPendingWithoutRemote();
       } catch (_) {
@@ -567,8 +598,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> apply() => _run((epoch) async {
-    try { await _apply(epoch); } finally { await _syncSettings(epoch); }
+  Future<void> apply(String planId) => _run((epoch) async {
+    try { await _apply(epoch, planId); } finally { await _syncSettings(epoch); }
   });
 
   Future<void> cancelPreview() => _run((epoch) async {
@@ -577,19 +608,23 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           preview = {};
         }
       });
-  Future<void> _apply(int epoch) async {
-    if (!hasPreview || _remote == null) {
+  Future<void> _apply(int epoch, String planId) async {
+    final remote = _remote;
+    final location = settings['location'];
+    if (_compatibilityBlocked || preview['plan_id'] != planId || remote == null || remote['location'] != location) {
       throw AgentException('sync_error', 'sync.errors.previewExpired');
     }
     progress = 'sync.progress.applying';
     notifyListeners();
-    final location = settings['location'];
-    final tag = _remote!['etag'];
-    final expectedHead = _remote!['head'];
+    final tag = remote['etag'];
+    final expectedHead = remote['head'];
     dynamic cleanupHead = expectedHead, cleanupTag = tag;
     final hostInfo = await AgentBridge.syncHostInfo();
     if (epoch != _epoch || !unlocked) return;
-    final result = await _agent({'type': 'sync_apply', 'plan_id': preview['plan_id'],
+    if (_compatibilityBlocked || preview['plan_id'] != planId || settings['location'] != location) {
+      throw AgentException('sync_error', 'sync.errors.previewExpired');
+    }
+    final result = await _agent({'type': 'sync_apply', 'plan_id': planId,
       'host_name': hostInfo['sync_host_name'] ?? ''});
     if (epoch != _epoch || !unlocked) return;
     preview = {};
@@ -721,6 +756,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           status = {};
           preview = {};
           _remote = null;
+          _resetCompatibility();
           backupPath = '';
           remoteBackupPath = '';
           cleanupNotice = '';
@@ -1463,8 +1499,10 @@ class WebDavSyncPage extends StatelessWidget {
   }
 
   Future<void> _apply(BuildContext context) async {
-    if (await requireTouchId(context, reason: 'sync.auth.apply')) {
-      await sync.apply();
+    final planId = sync.preview['plan_id'];
+    if (planId is! String) return;
+    if (await requireTouchId(context, reason: 'sync.auth.apply') && context.mounted) {
+      await sync.apply(planId);
       _showSyncResult(context);
     }
   }
