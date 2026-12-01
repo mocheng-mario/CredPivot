@@ -11,7 +11,7 @@ pub enum BrowserKind {
     Firefox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct BrowserSession {
     pub browser: BrowserKind,
     pub id: uuid::Uuid,
