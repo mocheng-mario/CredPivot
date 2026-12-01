@@ -45,13 +45,13 @@ const loginFillFailureCodes = new Set([
   "no_login_fields", "not_found", "request_gone", "forbidden",
 ]);
 
-function notifyLoginFillCheck(tabId) {
-  try { void chrome.runtime.sendMessage({type:"login_fill_check_changed", tab_id:tabId}).catch(() => {}); }
-  catch (_) { /* 弹窗通知失败不影响填充。 */ }
+function notifyCheckChanged(type, tabId) {
+  try { void chrome.runtime.sendMessage({type, tab_id:tabId}).catch(() => {}); }
+  catch (_) { /* 弹窗通知失败不影响实际操作。 */ }
 }
 
 function clearLoginFillCheck(tabId) {
-  if (loginFillChecks.delete(tabId)) notifyLoginFillCheck(tabId);
+  if (loginFillChecks.delete(tabId)) notifyCheckChanged("login_fill_check_changed", tabId);
 }
 
 async function readLoginFillCheck(tabId) {
@@ -76,7 +76,7 @@ async function runWithLoginFillCheck(tabId, run, documentId = null) {
   // 只保存阶段、状态和固定错误码。文档 ID 仅用于判定结果是否仍属于当前页面。
   const check = {documentId, stage:"page", status:"running", code:null};
   loginFillChecks.set(tabId, check);
-  notifyLoginFillCheck(tabId);
+  notifyCheckChanged("login_fill_check_changed", tabId);
   function update(stage, status, code, documentId) {
     // 导航、关闭标签页或发起新请求后，迟到的响应不能恢复旧诊断。
     if (loginFillChecks.get(tabId) !== check) return;
@@ -84,7 +84,7 @@ async function runWithLoginFillCheck(tabId, run, documentId = null) {
     check.status = status;
     check.code = code;
     if (documentId) check.documentId = documentId;
-    notifyLoginFillCheck(tabId);
+    notifyCheckChanged("login_fill_check_changed", tabId);
   }
   function finishFailure(code) {
     const stage = loginFillAuthorizationCodes.has(code) ? "authorize" : check.stage;
@@ -187,6 +187,7 @@ async function rememberSelectedMfa(tabId, origin, credentialId, totpId) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearLoginFillCheck(tabId);
+  clearSaveCheck(tabId);
   dropSaveOffer(tabId);
   void cancelMfa(tabId, sendNative).catch(() => {});
   mfaResults.delete(tabId);
@@ -975,6 +976,45 @@ if (chrome.tabs.query) void chrome.tabs.query({active:true,currentWindow:true})
 
 const saveOffers = new Map();
 const SAVE_OFFER_TTL_MS = 120_000;
+const saveChecks = new Map();
+const SAVE_CHECK_ERROR_CODES = new Set([
+  "app_unreachable", "agent_unavailable", "agent_timeout", "host_outdated", "native_connection",
+  "locked", "extension_gate_required", "conflict", "not_found", "forbidden",
+]);
+
+function readSaveCheck(tabId) {
+  const check = saveChecks.get(tabId);
+  if (!check || (check.expires !== null && check.expires <= Date.now())) return null;
+  return {status:check.status, code:check.code};
+}
+
+function clearSaveCheck(tabId) {
+  const check = saveChecks.get(tabId);
+  if (!check) return;
+  clearTimeout(check.timer);
+  saveChecks.delete(tabId);
+  notifyCheckChanged("save_check_changed", tabId);
+}
+
+function setSaveCheck(tabId, offerId, status, {code = null, expires = Date.now() + SAVE_OFFER_TTL_MS} = {}) {
+  clearTimeout(saveChecks.get(tabId)?.timer);
+  const check = {offerId, status, expires, code:code === null || SAVE_CHECK_ERROR_CODES.has(code) ? code : "save_failed"};
+  if (expires !== null) {
+    check.timer = setTimeout(() => {
+      if (saveChecks.get(tabId) === check) clearSaveCheck(tabId);
+    }, Math.max(0, expires - Date.now()));
+  }
+  saveChecks.set(tabId, check);
+  notifyCheckChanged("save_check_changed", tabId);
+  return check;
+}
+
+function updateSaveCheck(tabId, check, status, options) {
+  // 同一提示也可能有多次确认。每次只接收与当前状态对应的回调。
+  if (check && saveChecks.get(tabId) === check) return setSaveCheck(tabId, check.offerId, status, options);
+  return null;
+}
+
 function currentSaveOffer(tabId) {
   const offer = saveOffers.get(tabId);
   if (offer && offer.expires <= Date.now()) {
@@ -1012,6 +1052,8 @@ function dropSaveOffer(tabId, offerId) {
   clearTimeout(offer.timer);
   offer.password = "";
   saveOffers.delete(tabId);
+  const check = saveChecks.get(tabId);
+  if (check?.offerId === offer.id && ["awaiting_confirmation", "manual_open"].includes(check.status)) clearSaveCheck(tabId);
   void clearSaveBadge(tabId);
 }
 async function openActionPopup(windowId, allowFallback = true) {
@@ -1024,50 +1066,78 @@ async function openActionPopup(windowId, allowFallback = true) {
   }
 }
 
+async function captureSavePrompt(msg, sender) {
+  const origin = new URL(sender.url).origin;
+  const password = typeof msg.password === "string" ? msg.password : "";
+  const username = typeof msg.username === "string" ? msg.username.slice(0, 500) : "";
+  msg.password = "";
+  if (msg.origin !== origin || !password || password.length > 4096) return {ok:true, prompt:false};
+  const tabId = sender.tab.id;
+  const existing = saveOffers.get(tabId);
+  const now = Date.now();
+  const duplicate = existing && existing.expires > now && now - existing.created < 2000 &&
+    existing.documentId === sender.documentId && existing.origin === origin &&
+    existing.username === username && existing.password === password;
+  const check = duplicate ? null : setSaveCheck(tabId, uuid(), "checking", {expires:null});
+  let awaiting = null;
+  try {
+    const settings = await readBrowserSettings();
+    if (!savePromptEnabled(settings, origin)) {
+      updateSaveCheck(tabId, check, "disabled");
+      return {ok:true, prompt:false};
+    }
+    if (duplicate) return currentSaveOffer(tabId) === existing
+      ? {ok:true, prompt:true, kind:existing.kind} : {ok:true, prompt:false};
+    if (saveChecks.get(tabId) !== check) return {ok:true, prompt:false};
+
+    let kind = "save", credentialId = "", revision = "";
+    const checked = await sendNative({action:"credential.password_check", origin, username, password}).catch(() => null);
+    const result = checked?.ok ? checked.payload?.result : "";
+    if (result === "unchanged") {
+      updateSaveCheck(tabId, check, "unchanged");
+      return {ok:true, prompt:false};
+    }
+    if (result === "update" || result === "save") {
+      kind = result;
+      credentialId = checked.payload.credential_id || "";
+      revision = checked.payload.current_revision || "";
+    } else {
+      const listed = await suggestMetadata({action:"credential.suggest_for_origin", origin}).catch(() => null);
+      const match = listed?.ok ? (listed.payload?.candidates || []).find((row) => row.username === username && row.password_fill_allowed !== false) : null;
+      if (match) { kind = "update"; credentialId = match.id; revision = match.current_revision || ""; }
+    }
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (saveChecks.get(tabId) !== check) return {ok:true, prompt:false};
+    if (!tab) {
+      clearSaveCheck(tabId);
+      return {ok:true, prompt:false};
+    }
+    dropSaveOffer(tabId);
+    const id = check.offerId;
+    const created = Date.now(), expires = created + SAVE_OFFER_TTL_MS;
+    const timer = setTimeout(() => dropSaveOffer(tabId, id), SAVE_OFFER_TTL_MS);
+    saveOffers.set(tabId, {id, origin, username, password, kind, credentialId, revision, timer,
+      created, expires, documentId: sender.documentId});
+    awaiting = updateSaveCheck(tabId, check, "awaiting_confirmation", {expires});
+    await markSaveBadge(tabId, id);
+    const opened = currentSaveOffer(tabId)?.id === id && await activeSaveTab(tabId)
+      && (await chrome.tabs.get(tabId).catch(() => null))?.windowId === tab.windowId
+      && saveChecks.get(tabId) === awaiting && currentSaveOffer(tabId)?.id === id
+      && await openActionPopup(tab.windowId, false);
+    if (!opened) updateSaveCheck(tabId, awaiting, "manual_open", {expires});
+    return {ok:true, prompt:true, kind, opened};
+  } catch (error) {
+    if (awaiting) updateSaveCheck(tabId, awaiting, "manual_open", {expires:awaiting.expires});
+    else updateSaveCheck(tabId, check, "check_failed");
+    throw error;
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
       if (msg?.type === "save_prompt_capture" && sender.frameId === 0 && sender.tab?.id && /^https?:\/\//.test(sender.url || "")) {
-        const origin = new URL(sender.url).origin;
-        const password = typeof msg.password === "string" ? msg.password : "";
-        const username = typeof msg.username === "string" ? msg.username.slice(0, 500) : "";
-        msg.password = "";
-        if (msg.origin !== origin || !password || password.length > 4096) { sendResponse({ok:true, prompt:false}); return; }
-        const settings = await readBrowserSettings();
-        if (!savePromptEnabled(settings, origin)) { sendResponse({ok:true, prompt:false}); return; }
-        const tabId = sender.tab.id;
-        const existing = currentSaveOffer(tabId);
-        if (existing && existing.documentId === sender.documentId &&
-            existing.origin === origin && existing.username === username && existing.password === password &&
-            Date.now() - existing.created < 2000) {
-          sendResponse({ok:true, prompt:true, kind: existing.kind}); return;
-        }
-        let kind = "save", credentialId = "", revision = "";
-        const checked = await sendNative({action:"credential.password_check", origin, username, password}).catch(() => null);
-        const result = checked?.ok ? checked.payload?.result : "";
-        if (result === "unchanged") { sendResponse({ok:true, prompt:false}); return; }
-        if (result === "update" || result === "save") {
-          kind = result;
-          credentialId = checked.payload.credential_id || "";
-          revision = checked.payload.current_revision || "";
-        } else {
-          const listed = await suggestMetadata({action:"credential.suggest_for_origin", origin}).catch(() => null);
-          const match = listed?.ok ? (listed.payload?.candidates || []).find((row) => row.username === username && row.password_fill_allowed !== false) : null;
-          if (match) { kind = "update"; credentialId = match.id; revision = match.current_revision || ""; }
-        }
-        const tab = await chrome.tabs.get(tabId).catch(() => null);
-        if (!tab) { sendResponse({ok:true, prompt:false}); return; }
-        dropSaveOffer(tabId);
-        const id = crypto.randomUUID();
-        const created = Date.now();
-        const timer = setTimeout(() => dropSaveOffer(tabId, id), SAVE_OFFER_TTL_MS);
-        saveOffers.set(tabId, {id, origin, username, password, kind, credentialId, revision, timer,
-          created, expires: created + SAVE_OFFER_TTL_MS, documentId: sender.documentId});
-        await markSaveBadge(tabId, id);
-        const opened = currentSaveOffer(tabId)?.id === id && await activeSaveTab(tabId)
-          && (await chrome.tabs.get(tabId).catch(() => null))?.windowId === tab.windowId
-          && await openActionPopup(tab.windowId, false);
-        sendResponse({ok:true, prompt:true, kind, opened});
+        sendResponse(await captureSavePrompt(msg, sender));
         return;
       }
       if (typeof msg?.type === 'string' && msg.type.startsWith('inline_')) {
@@ -1093,6 +1163,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       if (msg.type === "login_fill_check") {
         const check = Number.isInteger(msg.tab_id) ? await readLoginFillCheck(msg.tab_id) : null;
+        sendResponse({ok:true, check});
+        return;
+      }
+      if (msg.type === "save_check") {
+        const check = Number.isInteger(msg.tab_id) ? readSaveCheck(msg.tab_id) : null;
         sendResponse({ok:true, check});
         return;
       }
@@ -1177,16 +1252,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === "save_prompt_commit") {
         const offer = await activeSaveTab(msg.tab_id) ? currentSaveOffer(msg.tab_id) : null;
         if (!offer || offer.id !== msg.offer_id) { sendResponse({ok:false, message:"保存提示已过期或已改变，请重新打开插件面板"}); return; }
-        const resp = await sendNative({
-          action: msg.update === true ? "credential.update" : "credential.save",
-          credential_id: msg.credential_id || offer.credentialId,
-          expected_revision: msg.expected_revision || offer.revision,
-          origin: offer.origin,
-          username: typeof msg.username === "string" ? msg.username : offer.username,
-          password: offer.password,
-          display_name: msg.display_name ?? "",
-          partition_id: msg.partition_id ?? "",
-        });
+        const check = saveChecks.get(msg.tab_id);
+        const saving = check?.offerId === offer.id ? updateSaveCheck(msg.tab_id, check, "saving", {expires:null}) : null;
+        let resp;
+        try {
+          resp = await sendNative({
+            action: msg.update === true ? "credential.update" : "credential.save",
+            credential_id: msg.credential_id || offer.credentialId,
+            expected_revision: msg.expected_revision || offer.revision,
+            origin: offer.origin,
+            username: typeof msg.username === "string" ? msg.username : offer.username,
+            password: offer.password,
+            display_name: msg.display_name ?? "",
+            partition_id: msg.partition_id ?? "",
+          });
+        } catch (error) {
+          updateSaveCheck(msg.tab_id, saving, "unconfirmed", {code:error?.nativeConnection ? "native_connection" : error?.code});
+          throw error;
+        }
+        if (resp?.ok === true) updateSaveCheck(msg.tab_id, saving, "saved");
+        else {
+          const status = !resp || ["agent_timeout", "agent_unavailable"].includes(resp.code) ? "unconfirmed" : "failed";
+          updateSaveCheck(msg.tab_id, saving, status, {code:resp?.code});
+        }
         if (resp?.ok) { dropSaveOffer(msg.tab_id, offer.id); await clearMetadataCache(); }
         sendResponse(resp);
         return;

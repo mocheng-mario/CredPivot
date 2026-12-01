@@ -26,6 +26,7 @@ let siteAccessPattern = '';
 let loadHomeOnReturn = false;
 let disposeGenerator = null;
 let loginFillCheckRead = 0;
+let saveCheckRead = 0;
 
 $("ver").textContent = `v${chrome.runtime.getManifest().version}`;
 
@@ -69,11 +70,27 @@ async function refreshLoginFillCheck() {
   row.textContent = row.hidden ? "" : `最近一次手动密码填充 · ${stage} · ${outcome}${reason ? `（${reason}）` : ""}`;
 }
 
+async function refreshSaveCheck() {
+  const tabId = targetTab?.id;
+  if (!tabId) return;
+  const read = ++saveCheckRead;
+  const result = await chrome.runtime.sendMessage({type:"save_check", tab_id:tabId}).catch(() => null);
+  if (read !== saveCheckRead || tabId !== targetTab?.id) return;
+  const check = result?.check;
+  const outcome = {
+    checking:"正在检查网页提交", disabled:"此网站已关闭保存提示", check_failed:"无法检查网页提交",
+    unchanged:"密码未变化", awaiting_confirmation:"等待确认", manual_open:"提示未自动打开，等待确认",
+    saving:"正在写入", saved:"已保存", failed:"保存失败", unconfirmed:"未收到写入确认",
+  }[check?.status];
+  const row = $("saveCheck");
+  row.hidden = !outcome;
+  row.textContent = row.hidden ? "" : `最近一次网页提交保存 · ${outcome}${check.code ? `（${check.code}）` : ""}`;
+}
+
 chrome.runtime.onMessage.addListener((message, sender) => {
-  if (sender.id === chrome.runtime.id && !sender.tab && message?.type === "login_fill_check_changed" &&
-      message.tab_id === targetTab?.id) {
-    void refreshLoginFillCheck();
-  }
+  if (sender.id !== chrome.runtime.id || sender.tab || !targetTab?.id || message?.tab_id !== targetTab.id) return;
+  if (message.type === "login_fill_check_changed") void refreshLoginFillCheck();
+  if (message.type === "save_check_changed") void refreshSaveCheck();
 });
 
 function showError(result) {
@@ -753,6 +770,7 @@ async function init() {
 
 async function loadHome() {
   void refreshLoginFillCheck();
+  void refreshSaveCheck();
   await refreshSiteAccess();
   if (targetOrigin) {
     const policy = await chrome.runtime.sendMessage({type:"fill_site_state", origin: targetOrigin});
