@@ -187,7 +187,9 @@ async function rememberSelectedMfa(tabId, origin, credentialId, totpId) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearLoginFillCheck(tabId);
+  manualSaveRequests.delete(tabId);
   clearSaveCheck(tabId);
+  saveCaptureRequests.delete(tabId);
   dropSaveOffer(tabId);
   void cancelMfa(tabId, sendNative).catch(() => {});
   mfaResults.delete(tabId);
@@ -952,6 +954,8 @@ chrome.tabs.onUpdated?.addListener((tabId,change,tab) => {
   if (change.url) void cancelMfaIfOriginChanged(tabId, change.url, sendNative).catch(() => {});
   if (!change.url && change.status !== 'loading') return;
   clearLoginFillCheck(tabId);
+  manualSaveRequests.delete(tabId);
+  if (saveChecks.get(tabId)?.source === "manual") clearSaveCheck(tabId);
   for (const record of inlineSessions.values()) if (record.tabId === tabId) cancelInline(record);
 });
 chrome.tabs.onActivated?.addListener(({tabId,windowId}) => {
@@ -976,16 +980,19 @@ if (chrome.tabs.query) void chrome.tabs.query({active:true,currentWindow:true})
 
 const saveOffers = new Map();
 const SAVE_OFFER_TTL_MS = 120_000;
+const saveCaptureRequests = new Map();
+const manualSaveRequests = new Map();
 const saveChecks = new Map();
 const SAVE_CHECK_ERROR_CODES = new Set([
   "app_unreachable", "agent_unavailable", "agent_timeout", "host_outdated", "native_connection",
   "locked", "extension_gate_required", "conflict", "not_found", "forbidden",
+  "document_mismatch", "no_password", "capture_unavailable",
 ]);
 
 function readSaveCheck(tabId) {
   const check = saveChecks.get(tabId);
   if (!check || (check.expires !== null && check.expires <= Date.now())) return null;
-  return {status:check.status, code:check.code};
+  return {source:check.source, status:check.status, code:check.code};
 }
 
 function clearSaveCheck(tabId) {
@@ -996,12 +1003,22 @@ function clearSaveCheck(tabId) {
   notifyCheckChanged("save_check_changed", tabId);
 }
 
-function setSaveCheck(tabId, offerId, status, {code = null, expires = Date.now() + SAVE_OFFER_TTL_MS} = {}) {
+function hasManualSaveForm(tabId, check) {
+  return check?.source === "manual" && check.documentId && manualSaveRequests.get(tabId) === check.id;
+}
+
+function setSaveCheck(tabId, id, status, {
+  source = "submit", documentId = null, code = null, expires = Date.now() + SAVE_OFFER_TTL_MS,
+} = {}) {
   clearTimeout(saveChecks.get(tabId)?.timer);
-  const check = {offerId, status, expires, code:code === null || SAVE_CHECK_ERROR_CODES.has(code) ? code : "save_failed"};
+  const check = {id, source, documentId, status, expires,
+    code:code === null || SAVE_CHECK_ERROR_CODES.has(code) ? code : "save_failed"};
   if (expires !== null) {
     check.timer = setTimeout(() => {
-      if (saveChecks.get(tabId) === check) clearSaveCheck(tabId);
+      if (saveChecks.get(tabId) !== check) return;
+      // 隐藏过期结果，保留当前表单手动重试所需的关联。
+      if (hasManualSaveForm(tabId, check)) notifyCheckChanged("save_check_changed", tabId);
+      else clearSaveCheck(tabId);
     }, Math.max(0, expires - Date.now()));
   }
   saveChecks.set(tabId, check);
@@ -1010,9 +1027,33 @@ function setSaveCheck(tabId, offerId, status, {code = null, expires = Date.now()
 }
 
 function updateSaveCheck(tabId, check, status, options) {
-  // 同一提示也可能有多次确认。每次只接收与当前状态对应的回调。
-  if (check && saveChecks.get(tabId) === check) return setSaveCheck(tabId, check.offerId, status, options);
+  // 同一请求可以重试确认。只让当前这次操作的回调更新状态。
+  if (check && saveChecks.get(tabId) === check) {
+    return setSaveCheck(tabId, check.id, status, {source:check.source, documentId:check.documentId, ...options});
+  }
   return null;
+}
+
+function manualSaveCheckFor(msg) {
+  const check = saveChecks.get(msg.tab_id);
+  return hasManualSaveForm(msg.tab_id, check) && check.id === msg.save_check_id &&
+    check.documentId === msg.document_id ? check : null;
+}
+
+async function writeWithSaveCheck(tabId, saving, request) {
+  let response;
+  try {
+    response = await sendNative(request);
+  } catch (error) {
+    updateSaveCheck(tabId, saving, "unconfirmed", {code:error?.nativeConnection ? "native_connection" : error?.code});
+    throw error;
+  }
+  if (response?.ok === true) updateSaveCheck(tabId, saving, "saved");
+  else {
+    const status = !response || ["agent_timeout", "agent_unavailable"].includes(response.code) ? "unconfirmed" : "failed";
+    updateSaveCheck(tabId, saving, status, {code:response?.code});
+  }
+  return response;
 }
 
 function currentSaveOffer(tabId) {
@@ -1053,7 +1094,7 @@ function dropSaveOffer(tabId, offerId) {
   offer.password = "";
   saveOffers.delete(tabId);
   const check = saveChecks.get(tabId);
-  if (check?.offerId === offer.id && ["awaiting_confirmation", "manual_open"].includes(check.status)) clearSaveCheck(tabId);
+  if (check?.source === "submit" && check.id === offer.id && ["awaiting_confirmation", "manual_open"].includes(check.status)) clearSaveCheck(tabId);
   void clearSaveBadge(tabId);
 }
 async function openActionPopup(windowId, allowFallback = true) {
@@ -1078,7 +1119,10 @@ async function captureSavePrompt(msg, sender) {
   const duplicate = existing && existing.expires > now && now - existing.created < 2000 &&
     existing.documentId === sender.documentId && existing.origin === origin &&
     existing.username === username && existing.password === password;
-  const check = duplicate ? null : setSaveCheck(tabId, uuid(), "checking", {expires:null});
+  const id = duplicate ? null : uuid();
+  // 手动保存可以替换展示中的诊断，但不会取消正常的网页提交提示。
+  if (id) saveCaptureRequests.set(tabId, id);
+  const check = id ? setSaveCheck(tabId, id, "checking", {expires:null}) : null;
   let awaiting = null;
   try {
     const settings = await readBrowserSettings();
@@ -1088,7 +1132,7 @@ async function captureSavePrompt(msg, sender) {
     }
     if (duplicate) return currentSaveOffer(tabId) === existing
       ? {ok:true, prompt:true, kind:existing.kind} : {ok:true, prompt:false};
-    if (saveChecks.get(tabId) !== check) return {ok:true, prompt:false};
+    if (saveCaptureRequests.get(tabId) !== id) return {ok:true, prompt:false};
 
     let kind = "save", credentialId = "", revision = "";
     const checked = await sendNative({action:"credential.password_check", origin, username, password}).catch(() => null);
@@ -1107,13 +1151,12 @@ async function captureSavePrompt(msg, sender) {
       if (match) { kind = "update"; credentialId = match.id; revision = match.current_revision || ""; }
     }
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    if (saveChecks.get(tabId) !== check) return {ok:true, prompt:false};
+    if (saveCaptureRequests.get(tabId) !== id) return {ok:true, prompt:false};
     if (!tab) {
-      clearSaveCheck(tabId);
+      if (saveChecks.get(tabId) === check) clearSaveCheck(tabId);
       return {ok:true, prompt:false};
     }
     dropSaveOffer(tabId);
-    const id = check.offerId;
     const created = Date.now(), expires = created + SAVE_OFFER_TTL_MS;
     const timer = setTimeout(() => dropSaveOffer(tabId, id), SAVE_OFFER_TTL_MS);
     saveOffers.set(tabId, {id, origin, username, password, kind, credentialId, revision, timer,
@@ -1122,7 +1165,7 @@ async function captureSavePrompt(msg, sender) {
     await markSaveBadge(tabId, id);
     const opened = currentSaveOffer(tabId)?.id === id && await activeSaveTab(tabId)
       && (await chrome.tabs.get(tabId).catch(() => null))?.windowId === tab.windowId
-      && saveChecks.get(tabId) === awaiting && currentSaveOffer(tabId)?.id === id
+      && saveCaptureRequests.get(tabId) === id && currentSaveOffer(tabId)?.id === id
       && await openActionPopup(tab.windowId, false);
     if (!opened) updateSaveCheck(tabId, awaiting, "manual_open", {expires});
     return {ok:true, prompt:true, kind, opened};
@@ -1130,6 +1173,46 @@ async function captureSavePrompt(msg, sender) {
     if (awaiting) updateSaveCheck(tabId, awaiting, "manual_open", {expires:awaiting.expires});
     else updateSaveCheck(tabId, check, "check_failed");
     throw error;
+  } finally {
+    if (saveCaptureRequests.get(tabId) === id) saveCaptureRequests.delete(tabId);
+  }
+}
+
+async function captureManualSave(tabId, expectedOrigin, requestId) {
+  if (!Number.isInteger(tabId) || typeof requestId !== "string" || !requestId) {
+    return {ok:false, message:"请在普通 http(s) 网页中打开插件。"};
+  }
+  manualSaveRequests.set(tabId, requestId);
+  const check = setSaveCheck(tabId, requestId, "reading", {source:"manual", expires:null});
+  function isCurrent() {
+    return manualSaveRequests.get(tabId) === requestId;
+  }
+  function failed(code, message) {
+    if (isCurrent()) manualSaveRequests.delete(tabId);
+    updateSaveCheck(tabId, check, "read_failed", {code});
+    return {ok:false, message};
+  }
+  function pageChanged() {
+    return failed("document_mismatch", "页面已改变，请重新读取表单。");
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!isCurrent()) return pageChanged();
+    if (!/^https?:\/\//.test(tab?.url ?? "") || new URL(tab.url).origin !== expectedOrigin) {
+      return failed("document_mismatch", "页面已改变，请重新打开插件面板。");
+    }
+    const page = await requestPageContext(tabId);
+    if (!isCurrent() || !page?.documentId || page.origin !== expectedOrigin) return pageChanged();
+    const form = await chrome.tabs.sendMessage(tabId, {
+      type:"capture_login", document_id:page.documentId, origin:page.origin,
+    }, {frameId:0});
+    if (!isCurrent() || form?.documentId !== page.documentId || form?.origin !== page.origin) return pageChanged();
+    if (!form.password) return failed("no_password", "未找到已填写的密码。");
+    // 明文表单只经原确认界面使用，诊断只关联文档和请求标识。
+    updateSaveCheck(tabId, check, "awaiting_confirmation", {documentId:page.documentId, expires:null});
+    return {ok:true, form};
+  } catch (_) {
+    return isCurrent() ? failed("capture_unavailable", "无法读取当前登录表单。") : pageChanged();
   }
 }
 
@@ -1169,6 +1252,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === "save_check") {
         const check = Number.isInteger(msg.tab_id) ? readSaveCheck(msg.tab_id) : null;
         sendResponse({ok:true, check});
+        return;
+      }
+      if (msg.type === "manual_save_capture") {
+        sendResponse(await captureManualSave(msg.tab_id, msg.origin, msg.save_check_id));
+        return;
+      }
+      if (msg.type === "manual_save_check_dismiss") {
+        if (manualSaveRequests.get(msg.tab_id) === msg.save_check_id) manualSaveRequests.delete(msg.tab_id);
+        const check = saveChecks.get(msg.tab_id);
+        if (check?.source === "manual" && check.id === msg.save_check_id &&
+          (["reading", "awaiting_confirmation"].includes(check.status) ||
+            (check.expires !== null && check.expires <= Date.now()))) clearSaveCheck(msg.tab_id);
+        sendResponse({ok:true});
         return;
       }
       if (msg.type === 'generator_context') {
@@ -1252,29 +1348,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === "save_prompt_commit") {
         const offer = await activeSaveTab(msg.tab_id) ? currentSaveOffer(msg.tab_id) : null;
         if (!offer || offer.id !== msg.offer_id) { sendResponse({ok:false, message:"保存提示已过期或已改变，请重新打开插件面板"}); return; }
+        if (saveCaptureRequests.get(msg.tab_id) === offer.id) saveCaptureRequests.delete(msg.tab_id);
         const check = saveChecks.get(msg.tab_id);
-        const saving = check?.offerId === offer.id ? updateSaveCheck(msg.tab_id, check, "saving", {expires:null}) : null;
-        let resp;
-        try {
-          resp = await sendNative({
-            action: msg.update === true ? "credential.update" : "credential.save",
-            credential_id: msg.credential_id || offer.credentialId,
-            expected_revision: msg.expected_revision || offer.revision,
-            origin: offer.origin,
-            username: typeof msg.username === "string" ? msg.username : offer.username,
-            password: offer.password,
-            display_name: msg.display_name ?? "",
-            partition_id: msg.partition_id ?? "",
-          });
-        } catch (error) {
-          updateSaveCheck(msg.tab_id, saving, "unconfirmed", {code:error?.nativeConnection ? "native_connection" : error?.code});
-          throw error;
-        }
-        if (resp?.ok === true) updateSaveCheck(msg.tab_id, saving, "saved");
-        else {
-          const status = !resp || ["agent_timeout", "agent_unavailable"].includes(resp.code) ? "unconfirmed" : "failed";
-          updateSaveCheck(msg.tab_id, saving, status, {code:resp?.code});
-        }
+        const saving = check?.source === "submit" && check.id === offer.id
+          ? updateSaveCheck(msg.tab_id, check, "saving", {expires:null}) : null;
+        const resp = await writeWithSaveCheck(msg.tab_id, saving, {
+          action: msg.update === true ? "credential.update" : "credential.save",
+          credential_id: msg.credential_id || offer.credentialId,
+          expected_revision: msg.expected_revision || offer.revision,
+          origin: offer.origin,
+          username: typeof msg.username === "string" ? msg.username : offer.username,
+          password: offer.password,
+          display_name: msg.display_name ?? "",
+          partition_id: msg.partition_id ?? "",
+        });
         if (resp?.ok) { dropSaveOffer(msg.tab_id, offer.id); await clearMetadataCache(); }
         sendResponse(resp);
         return;
@@ -1414,16 +1501,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (msg.type === "save_credential" || msg.type === "update_credential") {
+        const saving = updateSaveCheck(msg.tab_id, manualSaveCheckFor(msg), "saving", {expires:null});
         const origin = await originFromSender(sender, msg);
         if (!origin) {
+          updateSaveCheck(msg.tab_id, saving, "failed", {code:"document_mismatch"});
           sendResponse({ ok: false, code: "bad_origin", message: "无法确定页面 origin" });
           return;
         }
-        const page = await requestPageContext(msg.tab_id);
-        if (page?.documentId !== msg.document_id || page?.origin !== origin) {
+        let page;
+        try {
+          page = await requestPageContext(msg.tab_id);
+        } catch (error) {
+          updateSaveCheck(msg.tab_id, saving, "failed", {code:"capture_unavailable"});
+          throw error;
+        }
+        if (page?.documentId !== msg.document_id || page?.origin !== origin || (msg.expected_origin && msg.expected_origin !== origin)) {
+          updateSaveCheck(msg.tab_id, saving, "failed", {code:"document_mismatch"});
           sendResponse({ok:false,message:"页面已改变，请重新读取表单"}); return;
         }
-        const resp = await sendNative({
+        const resp = await writeWithSaveCheck(msg.tab_id, saving, {
           action: msg.type === "update_credential" ? "credential.update" : "credential.save",
           credential_id: msg.credential_id, expected_revision: msg.expected_revision,
           origin, username: msg.username, password: msg.password,

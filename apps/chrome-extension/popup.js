@@ -1,4 +1,3 @@
-import { requestPageContext } from "./fill_flow.js";
 import { mountPasswordGenerator } from "./password_generator.js";
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +14,7 @@ let hasMoreMfas = false;
 let allMfaMatches = false;
 let selectionSource = "";
 let captured = null;
+let manualSaveRequestId = null;
 let saveMode = "new";
 let ready = false;
 let busy = false;
@@ -77,14 +77,17 @@ async function refreshSaveCheck() {
   const result = await chrome.runtime.sendMessage({type:"save_check", tab_id:tabId}).catch(() => null);
   if (read !== saveCheckRead || tabId !== targetTab?.id) return;
   const check = result?.check;
+  const source = {submit:"网页提交保存", manual:"手动保存"}[check?.source];
   const outcome = {
     checking:"正在检查网页提交", disabled:"此网站已关闭保存提示", check_failed:"无法检查网页提交",
     unchanged:"密码未变化", awaiting_confirmation:"等待确认", manual_open:"提示未自动打开，等待确认",
+    reading:"正在读取登录表单", read_failed:"表单读取失败",
     saving:"正在写入", saved:"已保存", failed:"保存失败", unconfirmed:"未收到写入确认",
   }[check?.status];
+  const reason = {document_mismatch:"页面已改变", no_password:"未读到密码", capture_unavailable:"无法读取表单"}[check?.code] ?? check?.code;
   const row = $("saveCheck");
-  row.hidden = !outcome;
-  row.textContent = row.hidden ? "" : `最近一次网页提交保存 · ${outcome}${check.code ? `（${check.code}）` : ""}`;
+  row.hidden = !source || !outcome;
+  row.textContent = row.hidden ? "" : `最近一次${source} · ${outcome}${reason ? `（${reason}）` : ""}`;
 }
 
 chrome.runtime.onMessage.addListener((message, sender) => {
@@ -223,7 +226,15 @@ function showGenerator(target) {
   setPage("generator");
 }
 
+function dismissManualSaveCheck() {
+  if (!manualSaveRequestId) return;
+  const requestId = manualSaveRequestId;
+  manualSaveRequestId = null;
+  void chrome.runtime.sendMessage({type:"manual_save_check_dismiss", tab_id:targetTab?.id, save_check_id:requestId}).catch(() => {});
+}
+
 function clearCapturedForm() {
+  dismissManualSaveCheck();
   if (captured) {
     captured.password = "";
     captured.username = "";
@@ -540,12 +551,13 @@ async function captureCurrentPage() {
   setBusy(true);
   setStatus("正在读取当前登录表单…", "pending");
   try {
-    const tab = await getTargetTab();
-    const page = await requestPageContext(tab.id);
-    if (!page?.documentId || page.origin !== targetOrigin) throw new Error("页面已改变，请重新读取表单。");
-    const value = await chrome.tabs.sendMessage(tab.id, { type: "capture_login" }, { frameId: 0 });
-    if (!value?.password || value.documentId !== page.documentId || value.origin !== page.origin) throw new Error("未找到已填写的密码，或页面已改变。");
-    captured = { ...value, tabId: tab.id };
+    const tabId = targetTab?.id;
+    const requestId = crypto.randomUUID();
+    manualSaveRequestId = requestId;
+    const response = await chrome.runtime.sendMessage({type:"manual_save_capture", tab_id:tabId, origin:targetOrigin, save_check_id:requestId});
+    if (!response?.ok) throw new Error(response?.message || "无法读取当前登录表单。");
+    const value = response.form;
+    captured = {...value, tabId, saveCheckId:requestId};
     const listed = await chrome.runtime.sendMessage({type: "list_partitions"});
     if (!listed?.ok && (listed?.needs_gate || ["extension_gate_required", "locked"].includes(listed?.code))) {
       showError(listed);
@@ -577,11 +589,15 @@ async function saveCaptured() {
   setBusy(true);
   setStatus("正在保存…", "pending");
   try {
-    if (!value.fromPrompt) await getTargetTab();
     const response = value.fromPrompt
       ? await chrome.runtime.sendMessage({type: "save_prompt_commit", tab_id: value.tabId, offer_id: value.offerId, update, username, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId})
-      : await chrome.runtime.sendMessage({ type: update ? "update_credential" : "save_credential", tab_id: value.tabId, document_id: value.documentId, username, password: value.password, credential_id: account?.id, expected_revision: account?.current_revision, display_name: displayName, partition_id: partitionId });
-    if (!response?.ok) { showError(response); return; }
+      : await chrome.runtime.sendMessage({
+          type:update ? "update_credential" : "save_credential", tab_id:value.tabId,
+          document_id:value.documentId, expected_origin:value.origin, save_check_id:value.saveCheckId,
+          username, password:value.password, credential_id:account?.id, expected_revision:account?.current_revision,
+          display_name:displayName, partition_id:partitionId,
+        });
+    if (response?.ok !== true) { showError(response); return; }
     const saved = response.payload?.credential;
     const ignored = !update && (saved?.partition_id !== partitionId || (saved?.display_name ?? "") !== displayName);
     const origin = value.origin;
@@ -649,6 +665,7 @@ $("saveMute").addEventListener("click", async () => {
 });
 window.addEventListener("pagehide", () => {
   disposeGenerator?.();
+  dismissManualSaveCheck();
   if (captured?.fromPrompt && $("saveResult").hidden) {
     chrome.runtime.sendMessage({type:"save_prompt_dismiss", tab_id:captured.tabId, offer_id:captured.offerId}).catch(() => {});
   }

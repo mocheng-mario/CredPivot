@@ -467,6 +467,9 @@
       respond({ok:true}); return;
     }
     if (msg.type === 'capture_login') {
+      if (msg.document_id !== documentId || msg.origin !== location.origin) {
+        respond({ok:false,code:'document_mismatch'}); return;
+      }
       const {user,pass} = loginFields(true,bind(lastInput));
       respond({documentId,origin:location.origin,username:user?.value ?? '',password:pass?.value ?? ''});
       return;
