@@ -80,7 +80,7 @@ pub struct FakeCredential {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FillGrant {
     pub request_id: String,
-    pub browser_session: Option<uuid::Uuid>,
+    pub browser_session: Option<crate::BrowserSession>,
     pub credential_id: String,
     pub origin: String,
     pub tab_id: u64,
@@ -197,22 +197,45 @@ impl VaultSession {
     }
 
     pub fn open_dir(&mut self, path: PathBuf) -> Result<()> {
-        let path = std::fs::canonicalize(path).map_err(|e| AgentError::Vault(e.to_string()))?;
-        read_vault_json(&path).map_err(|_| AgentError::Vault("不是有效的保险库目录".into()))?;
-        if !path.join("vault.db").is_file() {
-            return Err(AgentError::Vault("保险库缺少 vault.db".into()));
-        }
+        let path = Self::resolve_vault_directory(&path)?;
+        let config = std::fs::read_to_string(path.join("vault.json"))
+            .map_err(|error| Self::vault_directory_io_error(error, "vault_directory_no_config"))?;
+        credpivot_core::parse_config(&config)
+            .map_err(|_| AgentError::VaultDirectory("vault_directory_invalid_config"))?;
+        let database = std::fs::metadata(path.join("vault.db"))
+            .map_err(|error| Self::vault_directory_io_error(error, "vault_directory_no_database"))?;
+        if !database.is_file() { return Err(AgentError::VaultDirectory("vault_directory_no_database")); }
         #[cfg(not(target_os = "android"))]
         crate::git_ssh::preserve_routes_before_vault_switch(self, &path).map_err(|_| {
-            AgentError::Vault("请先解锁当前保险库，更新 Git SSH 索引后再切换。".into())
+            AgentError::VaultDirectory("vault_directory_git_ssh")
         })?;
-        crate::paths::persist_active_vault_dir(&path).map_err(|e| AgentError::Vault(e.to_string()))?;
+        crate::paths::persist_active_vault_dir(&path)
+            .map_err(|_| AgentError::VaultDirectory("vault_directory_save_failed"))?;
         self.lock();
         self.data_revision = uuid::Uuid::new_v4().to_string();
         self.vault_dir = path;
         self.local_unlock_policy = LocalUnlockPolicy::default();
         self.sensitive_authenticated_at = None;
         Ok(())
+    }
+
+    fn vault_directory_io_error(error: std::io::Error, missing: &'static str) -> AgentError {
+        use std::io::ErrorKind;
+        AgentError::VaultDirectory(match error.kind() {
+            ErrorKind::NotFound => missing,
+            ErrorKind::PermissionDenied => "vault_directory_permission",
+            ErrorKind::InvalidData => "vault_directory_invalid_config",
+            _ => "vault_directory_io",
+        })
+    }
+
+    fn resolve_vault_directory(path: &Path) -> Result<PathBuf> {
+        let path = path.canonicalize()
+            .map_err(|error| Self::vault_directory_io_error(error, "vault_directory_missing"))?;
+        let metadata = path.metadata()
+            .map_err(|error| Self::vault_directory_io_error(error, "vault_directory_missing"))?;
+        if !metadata.is_dir() { return Err(AgentError::VaultDirectory("vault_directory_missing")); }
+        Ok(path)
     }
 
     pub fn vault_status_json(&self) -> serde_json::Value {
@@ -337,12 +360,38 @@ impl VaultSession {
         Ok(())
     }
 
-    pub fn create_vault(&mut self, password: &str) -> Result<(String, String)> {
-        let material = bootstrap_app_vault_dir(&self.vault_dir, password).map_err(|error| match error {
+    pub fn create_vault(&mut self, password: &str, target: Option<&Path>) -> Result<(String, String, PathBuf, bool)> {
+        credpivot_core::validate_new_master_password(password)
+            .map_err(|_| AgentError::VaultDirectory("vault_directory_short_password"))?;
+        let custom_directory = target.is_some();
+        let target = match target {
+            Some(path) => {
+                if self.vault_exists() {
+                    return Err(AgentError::VaultDirectory("vault_directory_already_active"));
+                }
+                let path = Self::resolve_vault_directory(path)?;
+                if crate::paths::vault_dir_override().is_some()
+                    && path != self.vault_dir.canonicalize().unwrap_or_else(|_| self.vault_dir.clone()) {
+                    return Err(AgentError::VaultDirectory("vault_directory_override"));
+                }
+                path
+            }
+            None => self.vault_dir.clone(),
+        };
+        let material = bootstrap_app_vault_dir(&target, password).map_err(|error| match error {
             CoreError::TargetDirectoryNotEmpty => AgentError::VaultTargetNotEmpty,
             CoreError::VaultTargetParentPermission => AgentError::VaultTargetParentPermission,
             error => AgentError::Vault(error.to_string()),
         })?;
+        let actual_path = target.canonicalize().unwrap_or(target);
+        if custom_directory && self.vault_dir != actual_path {
+            // 已发布的库仍需交付路径和恢复码，用户可以从该目录重新打开。
+            if crate::paths::persist_active_vault_dir(&actual_path).is_err() {
+                crate::diagnostics::error("vault_create_at", "vault_directory_save_failed");
+                return Ok((material.recovery_display, material.config.vault_id, actual_path, false));
+            }
+            self.vault_dir = actual_path.clone();
+        }
         self.vmk = Some(material.vmk);
         if self.attach_database().and_then(|_| self.record_master_verification()).is_err() {
             // 目录已完整交付，即使这次会话无法打开，也要返回新恢复密钥。
@@ -353,7 +402,7 @@ impl VaultSession {
             self.touch_activity();
             crate::diagnostics::info("vault", "created and unlocked");
         }
-        Ok((material.recovery_display, material.config.vault_id))
+        Ok((material.recovery_display, material.config.vault_id, actual_path, true))
     }
 
     pub fn unlock_password(&mut self, password: &str) -> Result<()> {

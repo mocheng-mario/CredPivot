@@ -4,6 +4,19 @@ use serde_json::Value;
 pub const PROTOCOL_VERSION: u32 = 2;
 pub const MIN_COMPATIBLE_PROTOCOL: u32 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserKind {
+    Chrome,
+    Firefox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BrowserSession {
+    pub browser: BrowserKind,
+    pub id: uuid::Uuid,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AndroidSaveVault {
     pub id: uuid::Uuid,
@@ -69,12 +82,13 @@ pub enum AgentRequest {
     SettingsSyncApply { kind: String, document: credpivot_core::settings_sync::SettingsDocument },
     BrowserSettingsSync { #[serde(default)] document: Option<credpivot_core::settings_sync::SettingsDocument> },
     BrowserExtensionId { #[serde(default)] update: Option<String> },
+    BrowserIntegration { browser: BrowserKind, #[serde(default)] paused: Option<bool> },
     /// 只清除本机数据。`vault` 保留应用配置，`app` 回到刚安装。两者都不访问远端。
     LocalReset { scope: String },
     PasskeySitesReport { sites: serde_json::Value },
     PasskeySitesGet,
     /// 浏览器会话由扩展的 session storage 持有，不能跨浏览器启动复用。
-    BrowserRequest { session_id: String, request: Box<AgentRequest> },
+    BrowserRequest { #[serde(default)] browser: Option<BrowserKind>, session_id: String, request: Box<AgentRequest> },
     /// 扩展「连接」：必须由 App 对当前浏览器会话完成指纹/主密码验证。
     ExtensionConnect {
         request_id: String,
@@ -312,6 +326,7 @@ pub enum AgentRequest {
     },
     VaultCreate { password: String },
     VaultCreateFromTemplate { password: String, template: credpivot_core::settings_sync::TemplateSelection },
+    VaultCreateAt { password: String, path: String, #[serde(default)] template: Option<credpivot_core::settings_sync::TemplateSelection> },
     VaultChangePassword {
         old_password: String,
         new_password: String,
@@ -433,6 +448,7 @@ impl AgentRequest {
             Self::SettingsSyncApply { .. } => "settings_sync_apply",
             Self::BrowserSettingsSync { .. } => "browser_settings_sync",
             Self::BrowserExtensionId { .. } => "browser_extension_id",
+            Self::BrowserIntegration { .. } => "browser_integration",
             Self::LocalReset { .. } => "local_reset",
             Self::PasskeySitesReport { .. } => "passkey_sites_report",
             Self::PasskeySitesGet => "passkey_sites_get",
@@ -499,6 +515,7 @@ impl AgentRequest {
             Self::SshAskpass { .. } => "ssh_askpass",
             Self::VaultCreate { .. } => "vault_create",
             Self::VaultCreateFromTemplate { .. } => "vault_create_from_template",
+            Self::VaultCreateAt { .. } => "vault_create_at",
             Self::VaultChangePassword { .. } => "vault_change_password",
             Self::VaultExportOvb { .. } => "vault_export_ovb",
             Self::VaultRecoverOvb { .. } => "vault_recover_ovb",

@@ -4,14 +4,14 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
-use uuid::Uuid;
+use crate::BrowserSession;
 
 pub const REQUEST_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub struct Pending {
     pub request: Request,
-    pub session: Uuid,
+    pub session: BrowserSession,
     pub outcome: Option<Value>,
     pub preferred_linked_login_id: Option<String>,
     pub suggested_mfa_id: Option<String>,
@@ -34,7 +34,7 @@ impl PendingRequests {
         &mut self,
         id: String,
         request: Request,
-        session: Uuid,
+        session: BrowserSession,
         preferred_linked_login_id: Option<String>,
         suggested_mfa_id: Option<String>,
     ) {

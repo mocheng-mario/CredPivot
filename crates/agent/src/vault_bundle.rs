@@ -66,8 +66,9 @@ fn valid_locale(locale: &str) -> bool {
 fn valid_language_key(key: &str) -> bool {
     key.len() <= 200 && key.contains('.') && key.split('.').enumerate().all(|(index, part)| {
         let mut bytes = part.bytes();
-        bytes.next().is_some_and(|first| if index == 0 { first.is_ascii_lowercase() } else { first.is_ascii_alphabetic() })
-            && bytes.all(|c| c.is_ascii_alphanumeric())
+        bytes.next().is_some_and(|first| {
+            first == b'_' || if index == 0 { first.is_ascii_lowercase() } else { first.is_ascii_alphabetic() }
+        }) && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
     })
 }
 

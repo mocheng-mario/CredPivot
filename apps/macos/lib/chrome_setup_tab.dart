@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'agent_bridge.dart';
@@ -79,6 +80,8 @@ class _BrowserExtensionsPageState extends State<_BrowserExtensionsPage> {
   String _message = '';
   bool _working = false, _refreshing = false;
   bool _firefoxAction = false;
+  final _browserPaused = <String, bool>{};
+  final _pauseErrors = <String, String>{};
 
   @override
   void dispose() {
@@ -110,6 +113,9 @@ class _BrowserExtensionsPageState extends State<_BrowserExtensionsPage> {
           _extensionId.text = host['stored_extension_id']?.toString() ?? '';
         }
       });
+      if (!kDebugMode) {
+        await Future.wait([_loadBrowserPause('chrome'), _loadBrowserPause('firefox')]);
+      }
     } catch (e) {
       if (mounted) setState(() => _message = tr('browser.errors.readConfiguration',
         args: {'error': e is AgentException ? AgentBridge.diagnosticMessage(e) : tr('diagnostics.labels.text')}));
@@ -149,6 +155,53 @@ class _BrowserExtensionsPageState extends State<_BrowserExtensionsPage> {
       });
       await _refresh(reloadId: r['ok'] == true);
     });
+  }
+
+  Future<void> _loadBrowserPause(String browser) async {
+    try {
+      final state = AgentBridge.payloadOf(await AgentBridge.request({'type': 'browser_integration', 'browser': browser}));
+      final paused = state['paused'] as bool;
+      if (mounted) setState(() {
+        _browserPaused[browser] = paused;
+        _pauseErrors.remove(browser);
+      });
+    } catch (_) {
+      if (mounted) setState(() {
+        _browserPaused.remove(browser);
+        _pauseErrors[browser] = 'browser.connection.pauseReadFailed';
+      });
+    }
+  }
+
+  Future<void> _setBrowserPaused(String browser, bool paused) async {
+    if (widget.busy || _working || _refreshing) return;
+    setState(() { _working = true; _pauseErrors.remove(browser); });
+    try {
+      final state = AgentBridge.payloadOf(await AgentBridge.request({
+        'type': 'browser_integration', 'browser': browser, 'paused': paused,
+      }));
+      final saved = state['paused'] as bool;
+      if (mounted) setState(() => _browserPaused[browser] = saved);
+    } catch (_) {
+      if (mounted) setState(() => _pauseErrors[browser] = 'browser.connection.pauseWriteFailed');
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Widget _browserSwitch(String browser, String name, bool busy) {
+    final paused = _browserPaused[browser];
+    final error = _pauseErrors[browser];
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: LText('browser.connection.allowForBrowser', args: {'browser': name}),
+        subtitle: paused == true ? const LText('browser.connection.browserPaused') : null,
+        value: paused == false,
+        onChanged: busy || paused == null ? null : (enabled) => _setBrowserPaused(browser, !enabled),
+      ),
+      if (error != null) AppNotice(error),
+    ]);
   }
 
   @override
@@ -224,6 +277,7 @@ class _BrowserExtensionsPageState extends State<_BrowserExtensionsPage> {
             child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (!kDebugMode) _browserSwitch('chrome', 'Chrome', busy),
                   AppFieldRow(label: tr('browser.build.text.item9'), help: tr('browser.connection.idHelp'), child: TextField(
                     controller: _extensionId,
                     enabled: !busy,
@@ -280,6 +334,7 @@ class _BrowserExtensionsPageState extends State<_BrowserExtensionsPage> {
                 firefoxReady ? tr('browser.build.text') : tr('browser.build.text.item2'),
                 color: firefoxReady ? AppColors.green : AppColors.muted),
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              if (!kDebugMode) _browserSwitch('firefox', 'Firefox', busy),
               Text(firefoxReady ? tr('browser.firefox.ready') : tr('browser.firefox.pending'),
                   style: Theme.of(context).textTheme.bodySmall),
               if (firefoxId.isNotEmpty) ...[

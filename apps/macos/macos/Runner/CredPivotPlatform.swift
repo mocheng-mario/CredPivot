@@ -2384,10 +2384,11 @@ final class CredPivotPlatform: NSObject {
          let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
          response.contains("\"type\":\"ok\"") {
         switch request["type"] as? String {
-        case "vault_create", "vault_create_from_template", "vault_security_rebuild":
+        case "vault_create", "vault_create_from_template", "vault_create_at", "vault_security_rebuild":
+          if request["type"] as? String == "vault_create_at", response.contains("\"active\":false") { break }
           Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.errors.localControlChanged") }
           LocalVaultUnlock.enroll()
-          if request["type"] as? String == "vault_create_from_template" {
+          if request["type"] as? String == "vault_create_from_template" || request["template"] is [String: Any] {
             NativePresentation.reload()
             applyInteractionSettings()
           }

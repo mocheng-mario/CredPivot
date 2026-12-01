@@ -1,4 +1,4 @@
-.PHONY: macos-bootstrap macos-pub-get macos-ensure-build-stamp macos-write-build-stamp macos-sync-artifacts macos-build macos-build-debug macos-build-release macos-install
+.PHONY: macos-bootstrap macos-pub-get macos-ensure-build-stamp macos-write-build-stamp macos-sync-artifacts macos-build macos-build-debug macos-build-release macos-install macos-install-debug
 
 export CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID
 export CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET
@@ -83,5 +83,8 @@ macos-build-release: macos-write-build-stamp
 
 macos-install: macos-build-release
 	bash "$(ROOT)/scripts/install-macos.sh" "$(MACOS_APP_DIR)/build/macos/Build/Products/Release/credpivot_macos.app" "$(MACOS_INSTALL_DIR)"
+
+macos-install-debug: macos-build-debug
+	bash "$(ROOT)/scripts/install-macos.sh" "$(MACOS_APP_DIR)/build/macos/Build/Products/Debug/CredPivot Debug.app" "$(MACOS_INSTALL_DIR)"
 
 macos-build: macos-build-debug

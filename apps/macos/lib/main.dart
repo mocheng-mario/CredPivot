@@ -21,7 +21,6 @@ import 'shortcuts_page.dart';
 import 'vault_tools.dart';
 import 'vault_transfer_tools.dart';
 import 'webdav_sync.dart';
-import 'sync_scopes.dart';
 import 'webdav_bootstrap.dart';
 import 'vault_setup.dart';
 import 'credential_partitions.dart';
@@ -77,6 +76,8 @@ class CredPivotApp extends StatelessWidget {
   }
 }
 
+enum _VaultPasswordError { tooShort, mismatch }
+
 class VaultHomePage extends StatefulWidget {
   const VaultHomePage({super.key});
 
@@ -87,6 +88,8 @@ class VaultHomePage extends StatefulWidget {
 class _VaultHomePageState extends State<VaultHomePage> {
   String _log = tr('vault.build.text');
   String _operationMessage = '';
+  ({String operation, String code, DateTime time})? _vaultDiagnostic;
+  String? _newVaultDirectory;
   String _pendingRecoveryKey = '';
   String? _pendingRecoveryVaultId;
 
@@ -101,6 +104,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
     });
   }
   final _password = TextEditingController();
+  final _confirmVaultPassword = TextEditingController();
+  _VaultPasswordError? _vaultPasswordError;
   final _passwordFocus = FocusNode();
   final _newPassword = TextEditingController();
   final _confirmNewPassword = TextEditingController();
@@ -213,12 +218,13 @@ class _VaultHomePageState extends State<VaultHomePage> {
     }
   }
 
-  void _onVaultLockedExternally() {
+  void _onVaultLockedExternally({bool refresh = true}) {
     WebDavSync.instance.setUnlocked(false);
     CredentialPartitions.instance.setUnlocked(false);
     _statusRequestGeneration++;
     clearSensitiveAuthGrace();
     _password.clear();
+    _confirmVaultPassword.clear();
     _newPassword.clear();
     _confirmNewPassword.clear();
     if (mounted) {
@@ -228,8 +234,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
         _showMasterPassword = false;
         _unlockMessage = '';
         _operationMessage = '';
+        _vaultDiagnostic = null;
+        _vaultPasswordError = null;
       });
-      _refreshStatus().catchError((Object _) {});
+      if (refresh) _refreshStatus().catchError((Object _) {});
     }
   }
 
@@ -272,6 +280,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
     AppPresentation.instance.removeListener(_onPresentationChanged);
     _vaultLockPoll?.cancel();
     _password.dispose();
+    _confirmVaultPassword.dispose();
     _passwordFocus.dispose();
     _newPassword.dispose();
     _confirmNewPassword.dispose();
@@ -279,26 +288,33 @@ class _VaultHomePageState extends State<VaultHomePage> {
     super.dispose();
   }
 
-  Future<void> _run(String label, Future<void> Function() action) async {
+  Future<void> _run(String label, Future<void> Function() action, {String? vaultOperation}) async {
     if (_busy || !mounted) return;
     setState(() {
       _busy = true;
       _operationMessage = '';
+      _vaultDiagnostic = null;
     });
     try {
       await action();
     } on AgentException catch (e) {
-      if (e.code == 'vault_target_not_empty') {
-        _appendLog(tr('vault.errors.chooseEmptyDirectory'));
-        return;
-      }
       final msg = AgentBridge.diagnosticMessage(e);
-      _appendLog(tr('vault.errors.operationFailed', args: {'label': label, 'error': msg}));
-      if (AgentBridge.isAgentNotStartedError(e)) {
+      final message = tr('vault.errors.operationFailed', args: {'label': label, 'error': msg});
+      if (vaultOperation != null) {
+        _reportVaultFailure(message, vaultOperation, e.code);
+      } else {
+        _appendLog(message);
+      }
+      if (vaultOperation == null && AgentBridge.isAgentNotStartedError(e)) {
         _showAgentNotStartedHint();
       }
     } catch (_) {
-      _appendLog(tr('vault.errors.operationFailedDiagnostic', args: {'label': label}));
+      final message = tr('vault.errors.operationFailedDiagnostic', args: {'label': label});
+      if (vaultOperation != null) {
+        _reportVaultFailure(message, vaultOperation, 'macos_operation_failed');
+      } else {
+        _appendLog(message);
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -309,7 +325,42 @@ class _VaultHomePageState extends State<VaultHomePage> {
     setState(() {
       _log = line;
       _operationMessage = line;
+      _vaultDiagnostic = null;
     });
+  }
+
+  void _reportVaultFailure(String message, String operation, String code) {
+    if (!mounted) return;
+    setState(() {
+      _operationMessage = message;
+      _vaultDiagnostic = (operation: operation, code: code, time: DateTime.now());
+    });
+  }
+
+  Widget _vaultOperationNotice({bool dismissible = true}) {
+    final diagnostic = _vaultDiagnostic;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      AppNotice(_operationMessage, onDismiss: dismissible ? () => _appendLog('') : null),
+      if (diagnostic != null)
+        TextButton(
+          onPressed: () async {
+            final details = '${diagnostic.time.toIso8601String()}\t${diagnostic.operation}\t${diagnostic.code}';
+            await showDialog<void>(context: context, builder: (dialog) => AlertDialog(
+              title: const LText('vault.directory.diagnostics'),
+              content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                SelectableText(details),
+                const SizedBox(height: 12),
+                const LText('vault.directory.diagnosticsLocation'),
+              ]),
+              actions: [
+                TextButton(onPressed: () => Clipboard.setData(ClipboardData(text: details)), child: const LText('common.copy')),
+                FilledButton(onPressed: () => Navigator.pop(dialog), child: const LText('common.close')),
+              ],
+            ));
+          },
+          child: const LText('vault.directory.diagnostics'),
+        ),
+    ]);
   }
 
   Future<void> _refreshStatus() async {
@@ -349,7 +400,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
       if (payload['vault_exists'] == true) _showingTransferSetup = false;
       if (payload['vault_exists'] != true) {
         _skippedSetup = false;
-        _creatingVault = false;
+        if (_vaultExists) {
+          _creatingVault = false;
+          _newVaultDirectory = null;
+        }
         _pageIndex = 0;
       }
       _status = payload;
@@ -500,66 +554,166 @@ class _VaultHomePageState extends State<VaultHomePage> {
     return ok;
   }
 
-  Future<void> _createVault() async {
+  void _clearVaultPasswordError(String _) {
+    if (_vaultPasswordError != null) setState(() => _vaultPasswordError = null);
+  }
+
+  Future<void> _continueVaultCreation() async {
+    if (_busy || !mounted || _vaultExists || ModalRoute.of(context)?.isCurrent != true) return;
     final pw = _password.text;
     if (pw.runes.length < 8) {
-      _appendLog(tr('vault.createVault.text'));
+      setState(() => _vaultPasswordError = _VaultPasswordError.tooShort);
       return;
     }
-    if (!await _guardAgent(tr('vault.createVault.text.item2'))) return;
-    if (!mounted) return;
-    final scopes = await chooseSavedSyncScopes(context);
-    if (scopes == null || !mounted) return;
+    if (pw != _confirmVaultPassword.text) {
+      setState(() => _vaultPasswordError = _VaultPasswordError.mismatch);
+      return;
+    }
+    final defaultPath = _status['vault_path']?.toString() ?? '';
+    var target = _newVaultDirectory;
+    var picking = false;
+    var pickFailed = false;
+    final choice = await showDialog<({String? path})>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => StatefulBuilder(builder: (dialog, update) => PopScope(
+        canPop: !picking,
+        child: AlertDialog(
+          title: const LText('vault.directory.title'),
+          scrollable: true,
+          content: SizedBox(width: 420, child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SelectableText(target ?? defaultPath),
+              if (target != null)
+                TextButton(
+                  onPressed: picking ? null : () {
+                    if (pickFailed) _appendLog('');
+                    update(() { target = null; pickFailed = false; });
+                  },
+                  child: const LText('vault.directory.useDefault'),
+                ),
+              if (pickFailed) _vaultOperationNotice(dismissible: false),
+            ],
+          )),
+          actions: [
+            TextButton(onPressed: picking ? null : () => Navigator.pop(dialog), child: const LText('common.cancel')),
+            OutlinedButton(onPressed: picking ? null : () async {
+              update(() => picking = true);
+              try {
+                final selected = await AgentBridge.pickDirectory();
+                if (!dialog.mounted || selected == null) return;
+                target = selected == defaultPath ? null : selected;
+                if (pickFailed) _appendLog('');
+                pickFailed = false;
+              } catch (error) {
+                if (!dialog.mounted) return;
+                _reportVaultFailure(tr('vault.directory.pickFailed'), 'pick_vault_directory',
+                    error is PlatformException ? error.code : 'macos_operation_failed');
+                pickFailed = true;
+              } finally {
+                if (dialog.mounted) update(() => picking = false);
+              }
+            }, child: const LText('vault.directory.choose')),
+            FilledButton(
+              onPressed: picking ? null : () => Navigator.pop(dialog, (path: target)),
+              child: const LText('vault.createVault.text.item2'),
+            ),
+          ],
+        ),
+      )),
+    );
+    if (!mounted || choice == null || _vaultExists) return;
+    await _createVault(pw, choice.path);
+  }
+
+  Future<void> _createVault(String pw, String? target) async {
+    final template = _createTemplate;
+    final operation = target != null ? 'vault_create_at' : template == null ? 'vault_create' : 'vault_create_from_template';
     await _run(tr('vault.createVault.text.item2'), () async {
-      await saveSyncScopes('', scopes);
-      final usedTemplate = _createTemplate != null;
-      final created = await AgentBridge.vaultCreate(pw, template: _createTemplate);
+      _newVaultDirectory = target;
+      if (!await AgentBridge.ensureAgentReady()) throw AgentException('agent_not_started', '');
+      if (!mounted) return;
+      final created = await AgentBridge.vaultCreate(pw, template: template, path: target);
       final recovery = created.recoveryKey;
+      final path = created.path ?? target ?? _status['vault_path']?.toString() ?? '';
+      final completed = tr('vault.directory.created', args: {'path': path});
       _retainRecoveryKey(recovery, vaultId: created.vaultId);
       _createTemplate = null;
-      if (created.autoUnlockFailed && mounted && recovery.isNotEmpty) {
-        // 只交付本次显式建库返回的恢复码，常规锁定页面仍需解锁才能查看。
-        await _showCreatedRecoveryKey(recovery);
+      _password.clear();
+      _confirmVaultPassword.clear();
+      if (!created.active) {
+        final warning = tr('vault.directory.activationFailed');
+        if (mounted && recovery.isNotEmpty) await _showCreatedRecoveryKey(recovery, completed: completed, warning: warning);
+        _reportVaultFailure('$completed\n$warning', operation, 'vault_directory_save_failed');
+        return;
       }
-      if (!mounted) return;
+      _newVaultDirectory = null;
+      final warnings = <String>[];
+      var failureCode = '';
+      if (created.autoUnlockFailed) {
+        warnings.add(tr('vault.createVault.unlockFailed'));
+        failureCode = 'auto_unlock_failed';
+      }
       if (created.templateFailed) {
-        _appendLog(tr('sync.template.applyFailed'));
-      } else if (usedTemplate) {
+        warnings.add(tr('sync.template.applyFailed'));
+        if (failureCode.isEmpty) failureCode = 'template_apply_failed';
+      } else if (template != null) {
         try {
           final response = AgentBridge.payloadOf(await AgentBridge.request({'type': 'app_settings_get'}));
           AppPresentation.instance.apply(Map<String, dynamic>.from(response['settings'] as Map));
           AgentBridge.notifySettingsChanged();
-        } catch (_) { _appendLog(tr('bundle.settingsRefreshFailed')); }
+        } catch (_) {
+          warnings.add(tr('bundle.settingsRefreshFailed'));
+          if (failureCode.isEmpty) failureCode = 'settings_refresh_failed';
+        }
       }
-      Object? hostNameError;
-      try {
-        await AgentBridge.setSyncHostName(_syncHostName.text.trim());
-        _syncHostName.clear();
-      } catch (e) {
-        // 名称写入失败不能跳过恢复密钥提示；展示密钥后再报告此错误。
-        hostNameError = e;
+      final hostName = _syncHostName.text.trim();
+      if (hostName.isNotEmpty) {
+        try {
+          await AgentBridge.setSyncHostName(hostName);
+          if (mounted) _syncHostName.clear();
+        } catch (_) {
+          warnings.add(tr('vault.directory.hostNameFailed'));
+          if (failureCode.isEmpty) failureCode = 'sync_host_save_failed';
+        }
       }
-      await _refreshStatus();
+      try { await _refreshStatus(); }
+      catch (_) {
+        warnings.add(tr('vault.directory.statusRefreshFailed'));
+        if (failureCode.isEmpty) failureCode = 'vault_status_refresh_failed';
+      }
+      if (!mounted) return;
       final session = _status['vault_lock_generation'];
-      if (!created.autoUnlockFailed && mounted && _unlocked && _hasPendingRecoveryKey &&
-          (created.lockGeneration == null || created.lockGeneration == session)) {
-        await _showCreatedRecoveryKey(recovery, session: session is num ? session.toInt() : null, autoUnlocked: true);
+      final activeSession = _unlocked && _hasPendingRecoveryKey &&
+          (created.lockGeneration == null || created.lockGeneration == session);
+      final message = [completed, ...warnings].join('\n');
+      if (failureCode.isEmpty) {
+        _appendLog(message);
+      } else {
+        _reportVaultFailure(message, operation, failureCode);
       }
-      if (hostNameError != null) throw hostNameError;
-    });
+      if (recovery.isNotEmpty && (created.autoUnlockFailed || activeSession)) {
+        await _showCreatedRecoveryKey(recovery, completed: completed, warning: warnings.join('\n'),
+            session: activeSession && session is num ? session.toInt() : null, autoUnlocked: activeSession);
+      }
+    }, vaultOperation: operation);
   }
 
-  Future<void> _showCreatedRecoveryKey(String recovery, {int? session, bool autoUnlocked = false}) async {
+  Future<void> _showCreatedRecoveryKey(String recovery, {required String completed, String warning = '',
+      int? session, bool autoUnlocked = false}) async {
     final acknowledged = await showDialog<bool>(
       context: context,
       barrierDismissible: autoUnlocked,
       builder: (ctx) => AlertDialog(
         title: const LText('vault.createVault.text.item3'),
-        content: autoUnlocked ? SelectableText(recovery) : Column(
+        content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const LText('vault.createVault.unlockFailed'),
+            SelectableText(completed),
+            if (warning.isNotEmpty) AppNotice(warning),
             const SizedBox(height: 12),
             SelectableText(recovery),
           ],
@@ -821,19 +975,27 @@ class _VaultHomePageState extends State<VaultHomePage> {
 
   Widget _initialVaultView() => SafeArea(child: _creatingVault ? Column(children: [
     Align(alignment: Alignment.centerLeft, child: TextButton.icon(
-      onPressed: _busy ? null : () => setState(() { _creatingVault = false; _createTemplate = null; _password.clear(); _syncHostName.clear(); }),
+      onPressed: _busy ? null : () => setState(() {
+        _creatingVault = false;
+        _createTemplate = null;
+        _newVaultDirectory = null;
+        _vaultPasswordError = null;
+        _password.clear();
+        _confirmVaultPassword.clear();
+        _syncHostName.clear();
+      }),
       icon: const Icon(Icons.arrow_back), label: const LText('setup.back'))),
-    if (_operationMessage.isNotEmpty) Padding(padding: const EdgeInsets.all(16), child: AppNotice(_operationMessage)),
+    if (_operationMessage.isNotEmpty) Padding(padding: const EdgeInsets.symmetric(horizontal: 24), child: _vaultOperationNotice()),
     Expanded(child: _vaultOverview()),
   ]) : _skippedSetup ? UnconfiguredVaultPage(onSetup: () => setState(() => _skippedSetup = false)) : Column(children: [
-    if (_operationMessage.isNotEmpty) Padding(padding: const EdgeInsets.all(16), child: AppNotice(_operationMessage)),
+    if (_operationMessage.isNotEmpty) Padding(padding: const EdgeInsets.symmetric(horizontal: 24), child: _vaultOperationNotice()),
     if (_showingTransferSetup) ...[
       Align(alignment: Alignment.centerLeft, child: TextButton.icon(
         onPressed: _busy ? null : () => setState(() => _showingTransferSetup = false),
         icon: const Icon(Icons.arrow_back), label: const LText('setup.back'))),
       Expanded(child: _transferPage()),
     ] else ...[
-      TextButton(onPressed: _busy ? null : _openVaultDir, child: const LText('vaultTools.maintenance.switch')),
+      TextButton(onPressed: _busy ? null : _openVaultDir, child: const LText('vault.vaultOverview.text.item9')),
       Expanded(child: VaultSetupChoices(busy: _busy, onCreate: () => setState(() => _creatingVault = true),
         onWebDav: _openRemote, restoreTitle: 'vaultTransfer.setupTitle', restoreHelp: 'vaultTransfer.setupHelp',
         onRestore: () => setState(() => _showingTransferSetup = true),
@@ -856,14 +1018,21 @@ class _VaultHomePageState extends State<VaultHomePage> {
   );
 
   Future<void> _openVaultDir() async {
-    if (_busy || !mounted) return;
-    final dir = await AgentBridge.pickDirectory();
-    if (dir == null) return;
+    const operation = 'vault_open_dir';
     await _run(tr('vault.openVaultDir.text'), () async {
-      await AgentBridge.vaultOpenDir(dir);
-      _onVaultLockedExternally();
-      await _refreshStatus();
-    });
+      final dir = await AgentBridge.pickDirectory();
+      if (dir == null || !mounted) return;
+      final path = await AgentBridge.vaultOpenDir(dir);
+      if (!mounted) return;
+      _onVaultLockedExternally(refresh: false);
+      final completed = tr('vault.directory.switched', args: {'path': path});
+      try { await _refreshStatus(); }
+      catch (_) {
+        _reportVaultFailure('$completed\n${tr('vault.directory.statusRefreshFailed')}', operation, 'vault_status_refresh_failed');
+        return;
+      }
+      _appendLog(completed);
+    }, vaultOperation: operation);
   }
 
   Future<void> _handleShortcut(String action) async {
@@ -975,11 +1144,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
                         child: ConstrainedBox(
                           constraints: const BoxConstraints(maxHeight: 96),
                           child: SingleChildScrollView(
-                              child: AppNotice(
-                            _operationMessage,
-                            onDismiss: () =>
-                                setState(() => _operationMessage = ''),
-                          )),
+                          child: _vaultOperationNotice()),
                         ),
                       ),
                     if (_hasPendingRecoveryKey)
@@ -1071,6 +1236,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
                   const LinearProgressIndicator(minHeight: 2),
                   const SizedBox(height: 16),
                 ],
+                if (_operationMessage.isNotEmpty) _vaultOperationNotice(),
                 if (_unlockMessage.isNotEmpty) AppNotice(_unlockMessage),
                 if (_needsMasterPassword) ...[
                   AppFieldRow(label: tr('vault.fields.masterPasswordLabel'), child: TextField(
@@ -1159,6 +1325,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
   }
 
   Widget _vaultOverview() {
+    final passwordErrorStyle = TextStyle(
+      color: Theme.of(context).colorScheme.error,
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    );
     return AbsorbPointer(
       absorbing: _busy,
       child: ListView(
@@ -1217,28 +1388,52 @@ class _VaultHomePageState extends State<VaultHomePage> {
                     ],
                     AppFieldRow(label: tr('vault.fields.masterPassword'), child: TextField(
                       controller: _password,
+                      enabled: !_busy,
                       obscureText: true,
-                      decoration: InputDecoration(prefixIcon: Icon(Icons.key_outlined)),
-                      onSubmitted: (_) {
-                        if (!_busy) {
-                          if (_vaultExists) {
-                            _unlock();
-                          } else {
-                            _createVault();
-                          }
-                        }
-                      },
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      enableIMEPersonalizedLearning: false,
+                      textInputAction: _vaultExists ? TextInputAction.done : TextInputAction.next,
+                      decoration: InputDecoration(
+                        prefixIcon: const Icon(Icons.key_outlined),
+                        errorText: !_vaultExists && _vaultPasswordError == _VaultPasswordError.tooShort
+                            ? tr('vault.createVault.text') : null,
+                        errorStyle: passwordErrorStyle,
+                        errorMaxLines: 3,
+                      ),
+                      onChanged: _vaultExists ? null : _clearVaultPasswordError,
+                      onSubmitted: _vaultExists ? (_) => _unlock() : null,
                     )),
+                    if (!_vaultExists) ...[
+                      const SizedBox(height: 14),
+                      AppFieldRow(label: tr('vault.fields.confirmMasterPassword'), child: TextField(
+                        controller: _confirmVaultPassword,
+                        enabled: !_busy,
+                        obscureText: true,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        enableIMEPersonalizedLearning: false,
+                        decoration: InputDecoration(
+                          prefixIcon: const Icon(Icons.key_outlined),
+                          errorText: _vaultPasswordError == _VaultPasswordError.mismatch
+                              ? tr('vault.createVault.mismatch') : null,
+                          errorStyle: passwordErrorStyle,
+                          errorMaxLines: 3,
+                        ),
+                        onChanged: _clearVaultPasswordError,
+                        onSubmitted: (_) => _continueVaultCreation(),
+                      )),
+                    ],
                     const SizedBox(height: 14),
                     Wrap(spacing: 10, runSpacing: 10, children: [
                       FilledButton.icon(
                           onPressed: _vaultExists && _status['local_unlock_configured'] == true &&
                                   _status['master_password_required'] == false
-                              ? _unlockTouchId : (_vaultExists ? _unlock : _createVault),
+                              ? _unlockTouchId : (_vaultExists ? _unlock : _continueVaultCreation),
                           icon: Icon(_vaultExists
                               ? Icons.lock_open_rounded
-                              : Icons.add_rounded),
-                          label: LText(!_vaultExists ? tr('vault.createVault.text.item2') :
+                              : Icons.arrow_forward_rounded),
+                          label: LText(!_vaultExists ? tr('common.continue') :
                               (_status['local_unlock_configured'] == true && _status['master_password_required'] == false
                                   ? tr('vault.actions.unlockBiometric') : tr('vault.vaultOverview.text.item8')))),
                       if (_vaultExists && _status['local_unlock_configured'] == true &&
@@ -1247,9 +1442,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
                             onPressed: _unlock,
                             icon: const Icon(Icons.key_outlined),
                             label: const LText('vault.actions.useMasterPassword')),
-                      TextButton(
-                          onPressed: _openVaultDir,
-                          child: const LText('vault.vaultOverview.text.item9')),
+                      if (_vaultExists)
+                        TextButton(
+                            onPressed: _openVaultDir,
+                            child: const LText('vault.vaultOverview.text.item9')),
                     ]),
                   ] else ...[
                     Row(children: [
@@ -1298,15 +1494,17 @@ class _VaultHomePageState extends State<VaultHomePage> {
               Expanded(child: cards[1])
             ]);
           }),
-          const SizedBox(height: 16),
-          AppPanel(
-            title: tr('vaultTools.maintenance.title'),
-            subtitle: tr('vaultTools.maintenance.help'),
-            icon: Icons.folder_open_outlined,
-            child: Align(alignment: Alignment.centerLeft,
-              child: OutlinedButton(onPressed: _busy ? null : _openVaultDir,
-                child: const LText('vaultTools.maintenance.switch'))),
-          ),
+          if (_vaultExists) ...[
+            const SizedBox(height: 16),
+            AppPanel(
+              title: tr('vaultTools.maintenance.title'),
+              subtitle: tr('vaultTools.maintenance.help'),
+              icon: Icons.folder_open_outlined,
+              child: Align(alignment: Alignment.centerLeft,
+                child: OutlinedButton(onPressed: _busy ? null : _openVaultDir,
+                  child: const LText('vaultTools.maintenance.switch'))),
+            ),
+          ],
           const SizedBox(height: 16),
           if (_unlocked) ...[
             AppPanel(

@@ -2,9 +2,9 @@ mod chrome_parent;
 #[cfg(test)]
 mod launch_app;
 
-use chrome_parent::verify_chrome_parent;
+use chrome_parent::verify_browser_parent;
 use credpivot_agent::{
-    agent_socket_path, call_agent, diagnostics, AgentRequest, AgentResponse, PROTOCOL_VERSION,
+    agent_socket_path, call_agent, diagnostics, AgentRequest, AgentResponse, BrowserKind, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
@@ -25,7 +25,7 @@ fn run_native_messaging_loop() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut handle = stdin.lock();
-    let parent = verify_chrome_parent();
+    let parent = verify_browser_parent();
     if let Err(error) = &parent { diagnostics::error("native_host", error.event()); }
     // 复用单线程运行时；中继逐个处理请求，不需要每条消息创建一组 Tokio 工作线程。
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -45,12 +45,15 @@ fn run_native_messaging_loop() -> Result<(), Box<dyn std::error::Error>> {
         }
         let value: Value = serde_json::from_slice(&msg)?;
         let request_id = value.get("request_id").cloned();
-        if let Err(error) = &parent {
-            write_native_message(&mut stdout, &error_envelope("browser_parent_denied", &error.to_string(), request_id))?;
-            continue;
-        }
+        let browser = match &parent {
+            Ok(browser) => *browser,
+            Err(error) => {
+                write_native_message(&mut stdout, &error_envelope("browser_parent_denied", &error.to_string(), request_id))?;
+                continue;
+            }
+        };
         let response = runtime.block_on(async {
-                match forward_to_agent(value).await {
+                match forward_to_agent(value, browser).await {
                     Ok(v) => v,
                     Err(e) => {
                         diagnostics::warn("native_host", "forward to agent failed");
@@ -78,7 +81,7 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, io::Err
     Ok(false)
 }
 
-async fn forward_to_agent(envelope: Value) -> Result<Value, Box<dyn std::error::Error>> {
+async fn forward_to_agent(envelope: Value, browser: BrowserKind) -> Result<Value, Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let action = envelope.get("action").and_then(Value::as_str).unwrap_or("unknown");
     let verification = matches!(action, "handshake" | "extension.connect" | "extension.cancel" | "passkey.begin");
@@ -104,7 +107,7 @@ async fn forward_to_agent(envelope: Value) -> Result<Value, Box<dyn std::error::
         return Ok(error_envelope("protocol_mismatch", "请重新加载更新后的 CredPivot 扩展", request_id));
     }
     let response = tokio::time::timeout(std::time::Duration::from_secs(20), call_agent(&socket, AgentRequest::BrowserRequest {
-        session_id: session_id.to_string(), request: Box::new(req),
+        browser: Some(browser), session_id: session_id.to_string(), request: Box::new(req),
     })).await;
     if verification {
         diagnostics::browser_auth_event("Agent verification command returned", started.elapsed().as_millis() as u64);

@@ -3,14 +3,14 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
-use uuid::Uuid;
+use crate::BrowserSession;
 
 pub const REQUEST_TTL: Duration = Duration::from_secs(180);
 
 pub struct Pending {
     pub origin: String,
     pub image: Option<String>,
-    pub session: Uuid,
+    pub session: BrowserSession,
     pub claimed: bool,
     pub outcome: Option<Value>,
     created: Instant,
@@ -35,7 +35,7 @@ impl PendingRequests {
         self.0
             .retain(|_, request| request.created.elapsed() < REQUEST_TTL);
     }
-    pub fn insert(&mut self, id: String, origin: String, image: String, session: Uuid) {
+    pub fn insert(&mut self, id: String, origin: String, image: String, session: BrowserSession) {
         self.0.insert(
             id,
             Pending {

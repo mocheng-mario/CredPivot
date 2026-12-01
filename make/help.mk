@@ -27,6 +27,7 @@ help:
 	@echo "  make macos-build-debug   构建 CredPivot Debug.app，可与 Release 并行使用"
 	@echo "  make macos-build-release release 构建"
 	@echo "  make macos-install       release 构建并安装到 /Applications/CredPivot.app（需先退出旧 App）"
+	@echo "  make macos-install-debug 构建并安装到 /Applications/CredPivot Debug.app（安装前自动退出 Debug App）"
 	@echo ""
 	@echo "Browser:"
 	@echo "  make chrome-info         扩展路径与加载说明"

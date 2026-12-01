@@ -210,6 +210,7 @@ class AgentBridge {
           (e.message.contains('agent_not_started') || e.message.contains('agent not started')));
 
   static String friendlyMessage(AgentException e) {
+    if (e.code.startsWith('vault_directory_')) return tr('vault.directory.${e.code}');
     if (e.isSyncSchemaMismatch) {
       final local = e.details?['local_schema_version'];
       final remote = e.details?['remote_schema_version'];
@@ -229,6 +230,7 @@ class AgentBridge {
   /// 日志区域只显示固定错误分类，避免异常中的导入内容或路径被复制、留存。
   static String diagnosticMessage(AgentException e) {
     if (isAgentNotStartedError(e)) return tr('agent.diagnosticMessage.text');
+    if (e.code.startsWith('vault_directory_')) return tr('vault.directory.${e.code}');
     switch (e.code) {
       case 'locked':
         return tr('agent.diagnosticMessage.text.item2');
@@ -247,6 +249,8 @@ class AgentBridge {
         return tr('agent.diagnosticMessage.text.item7');
       case 'vault_target_parent_permission':
         return tr('vault.errors.targetParentPermission');
+      case 'vault_target_not_empty':
+        return tr('vault.errors.chooseEmptyDirectory');
       case 'restore_point_verify':
         return tr(e.message);
       default:
@@ -270,12 +274,14 @@ class AgentBridge {
     return await _channel.invokeMethod<bool>('authenticateTouchId', reason) ?? false;
   }
 
-  static Future<({String recoveryKey, bool autoUnlockFailed, bool templateFailed, String? vaultId, int? lockGeneration})> vaultCreate(
-    String password, {Map<String, dynamic>? template}
+  static Future<({String recoveryKey, bool autoUnlockFailed, bool templateFailed, String? vaultId,
+      int? lockGeneration, String? path, bool active})> vaultCreate(
+    String password, {Map<String, dynamic>? template, String? path}
   ) async {
     final resp = await request({
-      'type': template == null ? 'vault_create' : 'vault_create_from_template',
+      'type': path != null ? 'vault_create_at' : template == null ? 'vault_create' : 'vault_create_from_template',
       'password': password,
+      if (path != null) 'path': path,
       if (template != null) 'template': template,
     });
     final payload = payloadOf(resp);
@@ -285,6 +291,8 @@ class AgentBridge {
       templateFailed: payload['template_failed'] == true,
       vaultId: payload['vault_id'] as String?,
       lockGeneration: (payload['vault_lock_generation'] as num?)?.toInt(),
+      path: payload['vault_path'] as String?,
+      active: payload['active'] != false,
     );
   }
 
@@ -311,9 +319,10 @@ class AgentBridge {
     });
   }
 
-  static Future<void> vaultOpenDir(String path) async {
-    await request({'type': 'vault_open_dir', 'path': path});
+  static Future<String> vaultOpenDir(String path) async {
+    final response = payloadOf(await request({'type': 'vault_open_dir', 'path': path}));
     activePartitionId = personalPartitionId;
+    return response['vault_path'] as String? ?? path;
   }
 
   static Future<void> vaultRecoverOvb({

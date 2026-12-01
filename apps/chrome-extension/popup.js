@@ -125,6 +125,7 @@ function showError(result) {
     extension_gate_required: "请点击「连接与验证」，完成指纹或 App 内的主密码验证。",
     extension_gate_cancelled: "验证已取消。需要继续时，请点击「连接与验证」。",
     extension_gate_paused: "自动验证已暂停，请点击「连接与验证」手动继续。",
+    browser_integration_disabled: "CredPivot 已暂停浏览器连接，请在 Mac App 中开启。",
     locked: "保险库已锁定，请点击「连接与验证」解锁。",
     browser_parent_denied: "浏览器身份验证未通过，请确认使用正式 Google Chrome 或 Canary；可在 App 诊断中查看失败分类。",
     host_outdated: "本机组件已更新，请重新连接；保存、更新等操作不会自动重复。",
@@ -140,7 +141,8 @@ function showError(result) {
   };
   const gated = result?.needs_gate || ['extension_gate_required','extension_gate_cancelled','extension_gate_not_started','extension_gate_paused','locked'].includes(code);
   const disconnected = ['app_unreachable','agent_unavailable'].includes(code);
-  if (gated || disconnected || result?.lastNativeError) {
+  const paused = code === 'browser_integration_disabled';
+  if (gated || disconnected || paused || result?.lastNativeError) {
     ready = false;
     candidates = [];
     selectedId = "";
@@ -149,7 +151,7 @@ function showError(result) {
     clearCapturedForm();
     setSavePage(false);
     renderAccounts();
-    $("connectionState").textContent = code === 'app_unreachable' ? "App 未运行" : gated ? "需要验证" : "连接中断";
+    $("connectionState").textContent = paused ? "连接已暂停" : code === 'app_unreachable' ? "App 未运行" : gated ? "需要验证" : "连接中断";
     $("connectionState").dataset.state = "warning";
     $("connect").textContent = "连接与验证";
   }

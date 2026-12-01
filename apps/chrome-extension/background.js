@@ -39,6 +39,7 @@ const fillAuthorizationCodes = new Set([
   "app_unreachable", "agent_unavailable", "agent_timeout", "host_outdated", "native_connection",
   "peer_denied", "browser_parent_denied", "protocol_mismatch", "locked", "auth_required",
   "extension_gate_required", "extension_gate_cancelled", "extension_gate_paused",
+  "browser_integration_disabled",
 ]);
 const loginFillFailureCodes = new Set([
   ...fillAuthorizationCodes, "origin_mismatch", "frame_mismatch", "document_mismatch",
@@ -538,6 +539,7 @@ function inlineSafeError(response) {
     extension_gate_required:'需要身份验证，请点击「连接与验证」。',
     extension_gate_cancelled:'验证已取消，需要继续时请点击「连接与验证」。',
     extension_gate_paused:'自动验证已暂停，请点击「连接与验证」手动继续。',
+    browser_integration_disabled:'CredPivot 已暂停浏览器连接，请在 Mac App 中开启。',
     host_outdated:'本机组件已更新，请关闭面板后重新打开；若仍失败，请在 App 更新 Native Host。',
     agent_timeout:'App 响应超时，请检查 App 后重试；刚才的填充不会自动重复。',
     agent_unavailable:'App 连接已中断，请点击「连接与验证」重试。',
@@ -1030,6 +1032,7 @@ const saveCaptureRequests = new Map();
 const manualSaveRequests = new Map();
 const saveChecks = new Map();
 const SAVE_CHECK_ERROR_CODES = new Set([
+  "browser_integration_disabled",
   "app_unreachable", "agent_unavailable", "agent_timeout", "host_outdated", "native_connection",
   "locked", "extension_gate_required", "conflict", "not_found", "forbidden",
   "document_mismatch", "no_password", "capture_unavailable",

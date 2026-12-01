@@ -5,6 +5,279 @@
   "name": "简体中文",
   "source_locale": "zh-CN",
   "messages": {
+    "vault.directory.title": {
+      "source": "确认保险库位置",
+      "translation": "确认保险库位置",
+      "description": "新建保险库的目录确认弹窗标题",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.choose": {
+      "source": "更改位置",
+      "translation": "更改位置",
+      "description": "选择其他空目录用于新建保险库",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.useDefault": {
+      "source": "使用默认目录",
+      "translation": "使用默认目录",
+      "description": "使用默认目录",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.pickFailed": {
+      "source": "无法打开目录选择器，请重试。",
+      "translation": "无法打开目录选择器，请重试。",
+      "description": "新建保险库时系统目录选择器打开失败",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.created": {
+      "source": "保险库已创建\n位置 {path}",
+      "translation": "保险库已创建\n位置 {path}",
+      "description": "保险库已创建\n位置 {path}",
+      "placeholders": {
+        "path": {
+          "description": "实际使用的保险库目录"
+        }
+      },
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.switched": {
+      "source": "已切换保险库，请解锁后继续\n位置 {path}",
+      "translation": "已切换保险库，请解锁后继续\n位置 {path}",
+      "description": "已切换保险库，请解锁后继续\n位置 {path}",
+      "placeholders": {
+        "path": {
+          "description": "实际使用的保险库目录"
+        }
+      },
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.activationFailed": {
+      "source": "无法将新保险库设为当前库，请稍后使用「打开已有保险库」选择上面的目录。",
+      "translation": "无法将新保险库设为当前库，请稍后使用「打开已有保险库」选择上面的目录。",
+      "description": "无法将新保险库设为当前库，请稍后使用「打开已有保险库」选择上面的目录。",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.hostNameFailed": {
+      "source": "无法保存此设备的同步名称，可以稍后重新设置。",
+      "translation": "无法保存此设备的同步名称，可以稍后重新设置。",
+      "description": "无法保存此设备的同步名称，可以稍后重新设置。",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.statusRefreshFailed": {
+      "source": "保险库状态暂时无法刷新，请稍后重试。",
+      "translation": "保险库状态暂时无法刷新，请稍后重试。",
+      "description": "保险库状态暂时无法刷新，请稍后重试。",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.diagnostics": {
+      "source": "查看本次诊断",
+      "translation": "查看本次诊断",
+      "description": "查看本次诊断",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.diagnosticsLocation": {
+      "source": "完整事件记录位于「诊断 → 运行日志」。",
+      "translation": "完整事件记录位于「诊断 → 运行日志」。",
+      "description": "完整事件记录位于「诊断 → 运行日志」。",
+      "placeholders": {},
+      "locations": [
+        "main.dart"
+      ]
+    },
+    "vault.directory.vault_directory_missing": {
+      "source": "所选目录不存在或已被移动，请重新选择。",
+      "translation": "所选目录不存在或已被移动，请重新选择。",
+      "description": "所选目录不存在或已被移动，请重新选择。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_no_config": {
+      "source": "所选文件夹里没有 CredPivot 保险库，请选择包含 vault.json 的目录。",
+      "translation": "所选文件夹里没有 CredPivot 保险库，请选择包含 vault.json 的目录。",
+      "description": "所选文件夹里没有 CredPivot 保险库，请选择包含 vault.json 的目录。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_invalid_config": {
+      "source": "保险库配置无法读取或格式无效，请检查 vault.json。",
+      "translation": "保险库配置无法读取或格式无效，请检查 vault.json。",
+      "description": "保险库配置无法读取或格式无效，请检查 vault.json。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_no_database": {
+      "source": "所选保险库缺少数据库文件 vault.db。",
+      "translation": "所选保险库缺少数据库文件 vault.db。",
+      "description": "所选保险库缺少数据库文件 vault.db。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_permission": {
+      "source": "没有权限读取所选目录或其保险库文件。",
+      "translation": "没有权限读取所选目录或其保险库文件。",
+      "description": "没有权限读取所选目录或其保险库文件。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_io": {
+      "source": "无法读取所选目录或其保险库文件，请检查目录是否仍可访问。",
+      "translation": "无法读取所选目录或其保险库文件，请检查目录是否仍可访问。",
+      "description": "无法读取所选目录或其保险库文件，请检查目录是否仍可访问。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_git_ssh": {
+      "source": "无法保存当前库的 Git SSH 索引。请解锁当前保险库后重试。",
+      "translation": "无法保存当前库的 Git SSH 索引。请解锁当前保险库后重试。",
+      "description": "无法保存当前库的 Git SSH 索引。请解锁当前保险库后重试。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_save_failed": {
+      "source": "无法保存当前保险库的位置，请检查本机配置文件和写入权限。",
+      "translation": "无法保存当前保险库的位置，请检查本机配置文件和写入权限。",
+      "description": "无法保存当前保险库的位置，请检查本机配置文件和写入权限。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_short_password": {
+      "source": "主密码至少需要 8 个字符。",
+      "translation": "主密码至少需要 8 个字符。",
+      "description": "主密码至少需要 8 个字符。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_already_active": {
+      "source": "当前设备已有保险库。可在备份与迁移中更改存放目录。",
+      "translation": "当前设备已有保险库。可在备份与迁移中更改存放目录。",
+      "description": "当前设备已有保险库。可在备份与迁移中更改存放目录。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_override": {
+      "source": "当前保险库路径由启动配置指定，请使用所指定的目录。",
+      "translation": "当前保险库路径由启动配置指定，请使用所指定的目录。",
+      "description": "当前保险库路径由启动配置指定，请使用所指定的目录。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_bad_settings": {
+      "source": "本机配置文件无法读取，请修复配置后再创建保险库。",
+      "translation": "本机配置文件无法读取，请修复配置后再创建保险库。",
+      "description": "本机配置文件无法读取，请修复配置后再创建保险库。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "vault.directory.vault_directory_create_failed": {
+      "source": "无法写入保险库文件，请检查所选目录的访问权限和可用空间。",
+      "translation": "无法写入保险库文件，请检查所选目录的访问权限和可用空间。",
+      "description": "无法写入保险库文件，请检查所选目录的访问权限和可用空间。",
+      "placeholders": {},
+      "locations": [
+        "agent_bridge.dart"
+      ]
+    },
+    "browser.connection.allowForBrowser": {
+      "source": "允许 {browser} 插件连接",
+      "translation": "允许 {browser} 插件连接",
+      "description": "单独允许指定浏览器的插件连接",
+      "placeholders": {
+        "browser": {
+          "description": "Chrome 或 Firefox"
+        }
+      },
+      "locations": [
+        "chrome_setup_tab.dart"
+      ]
+    },
+    "browser.connection.browserPaused": {
+      "source": "连接已暂停。",
+      "translation": "连接已暂停。",
+      "description": "对应浏览器的连接已暂停",
+      "placeholders": {},
+      "locations": [
+        "chrome_setup_tab.dart"
+      ]
+    },
+    "browser.connection.pauseReadFailed": {
+      "source": "无法读取浏览器连接开关。",
+      "translation": "无法读取浏览器连接开关。",
+      "description": "无法读取浏览器连接开关。",
+      "placeholders": {},
+      "locations": [
+        "chrome_setup_tab.dart"
+      ]
+    },
+    "browser.connection.pauseWriteFailed": {
+      "source": "无法保存浏览器连接开关。",
+      "translation": "无法保存浏览器连接开关。",
+      "description": "无法保存浏览器连接开关。",
+      "placeholders": {},
+      "locations": [
+        "chrome_setup_tab.dart"
+      ]
+    },
+    "sync.googleDrive.unavailableOption": {
+      "source": "Google Drive（未配置）",
+      "translation": "Google Drive（未配置）",
+      "description": "Google Drive（未配置）",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
     "passwordGenerator.pageHelp": {
       "source": "按长度和字符规则生成并复制密码。",
       "translation": "按长度和字符规则生成并复制密码。",
@@ -9030,6 +9303,13 @@
         "main.dart"
       ]
     },
+    "vault.createVault.mismatch": {
+      "source": "两次输入的主密码不一致。",
+      "translation": "两次输入的主密码不一致。",
+      "description": "首次创建保险库时主密码确认失败",
+      "placeholders": {},
+      "locations": ["main.dart"]
+    },
     "vault.createVault.text": {
       "source": "主密码至少 8 位",
       "translation": "主密码至少 8 位",
@@ -9158,6 +9438,13 @@
       "locations": [
         "main.dart"
       ]
+    },
+    "vault.fields.confirmMasterPassword": {
+      "source": "再次输入主密码",
+      "translation": "再次输入主密码",
+      "description": "首次创建保险库时确认主密码",
+      "placeholders": {},
+      "locations": ["main.dart"]
     },
     "vault.fields.masterPasswordLabel": {
       "source": "保险库主密码",

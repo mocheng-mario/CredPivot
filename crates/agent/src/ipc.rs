@@ -11,7 +11,7 @@ use crate::ssh_session::{prepare_session, consume_askpass_secret, SSH_SESSION_TT
 use crate::ssh_session::SshSessionGrant;
 #[cfg(not(target_os = "android"))]
 use crate::session_guard::expire_idle_session;
-use crate::protocol::{AgentRequest, AgentResponse};
+use crate::protocol::{AgentRequest, AgentResponse, BrowserKind, BrowserSession};
 use crate::vault_session::{FillGrant, VaultSession};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -30,8 +30,8 @@ const EXTENSION_GATE_REQUEST_TTL_MS: u128 = 120_000;
 pub struct RequestPeerContext {
     /// 只有进程内 FFI 可以读取解锁材料或授予身份验证，Unix socket 不具备此权限。
     pub from_app: bool,
-    pub browser_session: Option<uuid::Uuid>,
-    /// Chrome Native Messaging host 经 Unix socket 发起的请求。
+    pub browser_session: Option<BrowserSession>,
+    /// 浏览器 Native Messaging Host 经 Unix socket 发起的请求。
     pub from_native_host: bool,
     /// credpivot-askpass 经 Unix socket 发起的请求。
     pub from_askpass: bool,
@@ -48,12 +48,12 @@ pub struct IpcState {
     pub pending_ssh_sessions: HashMap<String, SshSessionGrant>,
     pub peer_auth: PeerAuthConfig,
     /// 各浏览器会话独立授权、续期；锁库时统一撤销。
-    pub extension_gates: HashMap<uuid::Uuid, ExtensionGate>,
-    pub extension_gate_pending_session: Option<uuid::Uuid>,
+    pub extension_gates: HashMap<BrowserSession, ExtensionGate>,
+    pub extension_gate_pending_session: Option<BrowserSession>,
     pub shutting_down: bool,
 }
 
-fn extension_gate_active(st: &IpcState, session: Option<uuid::Uuid>) -> bool {
+fn extension_gate_active(st: &IpcState, session: Option<BrowserSession>) -> bool {
     session.and_then(|id| st.extension_gates.get(&id))
         .is_some_and(|gate| now_ms() <= gate.expires_ms)
 }
@@ -66,7 +66,20 @@ pub fn revoke_extension_gate(st: &mut IpcState) {
     let _ = crate::paths::clear_extension_gate_pending();
 }
 
-fn extension_gate_pending_request(st: &IpcState, allow_expired: bool) -> Option<(uuid::Uuid, uuid::Uuid)> {
+async fn revoke_browser_gate(st: &mut IpcState, browser: BrowserKind) {
+    st.extension_gates.retain(|session, _| session.browser != browser);
+    st.pending_fills.retain(|_, grant| !grant.browser_session.is_some_and(|session| session.browser == browser));
+    if st.extension_gate_pending_session.is_some_and(|session| session.browser == browser) {
+        st.extension_gate_pending_session = None;
+        let _ = crate::paths::clear_extension_gate_pending();
+    }
+    let mut vault = st.vault.lock().await;
+    vault.passkey_requests.0.retain(|_, request| request.session.browser != browser);
+    vault.browser_mfa_requests.0.retain(|_, request| request.session.browser != browser);
+    crate::browser_clipboard::clear_pending(browser);
+}
+
+fn extension_gate_pending_request(st: &IpcState, allow_expired: bool) -> Option<(BrowserSession, uuid::Uuid)> {
     let data = std::fs::read(crate::paths::extension_gate_pending_path()).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&data).ok()?;
     let session = uuid::Uuid::parse_str(value["session_id"].as_str()?).ok()?;
@@ -76,10 +89,10 @@ fn extension_gate_pending_request(st: &IpcState, allow_expired: bool) -> Option<
         let age = now_ms().checked_sub(created)?;
         if age > EXTENSION_GATE_REQUEST_TTL_MS { return None; }
     }
-    (st.extension_gate_pending_session == Some(session)).then_some((session, request))
+    st.extension_gate_pending_session.filter(|pending| pending.id == session).map(|pending| (pending, request))
 }
 
-fn request_extension_gate(st: &mut IpcState, session: uuid::Uuid, request: uuid::Uuid, manual: bool) -> std::io::Result<bool> {
+fn request_extension_gate(st: &mut IpcState, session: BrowserSession, request: uuid::Uuid, manual: bool) -> std::io::Result<bool> {
     // 系统验证只处理一个请求；相同请求可重入，其他请求必须等待，不能替换正在显示的弹窗。
     if let Some(pending) = extension_gate_pending_request(st, false) {
         return Ok(pending == (session, request));
@@ -87,7 +100,7 @@ fn request_extension_gate(st: &mut IpcState, session: uuid::Uuid, request: uuid:
     crate::paths::ensure_runtime_dir()?;
     // 请求标识防止迟到的取消或验证结果影响同一浏览器刚发起的新请求。
     let pending = json!({
-        "session_id": session.to_string(),
+        "session_id": session.id.to_string(),
         "request_id": request.to_string(),
         "created_ms": now_ms(),
         "manual": manual,
@@ -107,7 +120,7 @@ fn maybe_expire_extension_gate_idle(st: &mut IpcState) {
         grant.browser_session.map_or(true, |id| gates.contains_key(&id)));
 }
 
-fn grant_extension_gate(st: &mut IpcState, session: uuid::Uuid, ttl_secs: u64) {
+fn grant_extension_gate(st: &mut IpcState, session: BrowserSession, ttl_secs: u64) {
     let ttl = ttl_secs.max(1);
     let now = now_ms();
     st.extension_gates.insert(session, ExtensionGate {
@@ -117,7 +130,7 @@ fn grant_extension_gate(st: &mut IpcState, session: uuid::Uuid, ttl_secs: u64) {
     st.extension_gate_pending_session = None;
 }
 
-fn touch_extension_gate_native_activity(st: &mut IpcState, session: Option<uuid::Uuid>) {
+fn touch_extension_gate_native_activity(st: &mut IpcState, session: Option<BrowserSession>) {
     if !extension_gate_active(st, session) {
         return;
     }
@@ -219,12 +232,14 @@ async fn handle_ipc_connection(
     };
 
     let req = match req {
-        AgentRequest::BrowserRequest { session_id, request } if peer.from_native_host => {
+        AgentRequest::BrowserRequest { browser: Some(browser), session_id, request } if peer.from_native_host => {
             match uuid::Uuid::parse_str(&session_id) {
-                Ok(id) => { peer.browser_session = Some(id); *request }
+                Ok(id) => { peer.browser_session = Some(BrowserSession { browser, id }); *request }
                 Err(_) => return write_ipc_response(stream, AgentResponse::err("bad_args", "invalid browser session")).await,
             }
         }
+        AgentRequest::BrowserRequest { browser: None, .. } if peer.from_native_host =>
+            return write_ipc_response(stream, AgentResponse::err("host_outdated", "update the Native Host")).await,
         req if !peer.from_native_host => req,
         _ => return write_ipc_response(stream, AgentResponse::err("protocol_mismatch", "reload the updated CredPivot extension")).await,
     };
@@ -338,11 +353,29 @@ fn android_save_vault_changed() -> AgentResponse {
     AgentResponse::err("vault_changed", "保险库已切换，请重新发起保存")
 }
 
+fn vault_directory_failure(operation: &'static str, code: &'static str) -> AgentResponse {
+    crate::diagnostics::error(operation, code);
+    let message = match code {
+        "vault_target_not_empty" => "vault.errors.chooseEmptyDirectory".into(),
+        "vault_target_parent_permission" => "vault.errors.targetParentPermission".into(),
+        _ => format!("vault.directory.{code}"),
+    };
+    AgentResponse::err(code, message)
+}
+
 pub async fn handle_request(
     st: &mut IpcState,
     req: AgentRequest,
     peer: RequestPeerContext,
 ) -> AgentResponse {
+    if peer.from_native_host {
+        let Some(session) = peer.browser_session else {
+            return AgentResponse::err("protocol_mismatch", "browser session required");
+        };
+        if crate::extension_gate::browser_integration_paused(session.browser).unwrap_or(true) {
+            return AgentResponse::err("browser_integration_disabled", "CredPivot 已暂停浏览器连接，请在 Mac App 中开启");
+        }
+    }
     let (req, partition, save_vault) = match req {
         AgentRequest::PartitionRequest { partition_id, request } => {
             if !peer.from_app { return AgentResponse::err("forbidden","partition scope is App-only"); }
@@ -452,6 +485,9 @@ pub async fn handle_request(
         AgentResponse::Err { code, message, .. } => {
             // 错误正文可能含用户输入或本地路径，只记录固定分类。
             match code.as_str() {
+                // 目录失败在构造响应时已经记录了固定错误码。
+                code if code.starts_with("vault_directory_")
+                    || matches!(code, "vault_target_not_empty" | "vault_target_parent_permission") => {}
                 "locked" => crate::diagnostics::warn(operation, "request rejected: vault locked"),
                 "bad_unlock" => crate::diagnostics::warn(operation, "authentication failed"),
                 "extension_gate_required" | "auth_required" => {
@@ -515,7 +551,7 @@ async fn handle_request_inner(
         | AgentRequest::UnlockLocal { .. } | AgentRequest::VerifyMasterPassword { .. }
         | AgentRequest::SensitiveAuthGrant | AgentRequest::ExtensionGateGrant { .. }
         | AgentRequest::AppSettingsGet | AgentRequest::AppSettingsBackup | AgentRequest::AppSettingsSet { .. }
-        | AgentRequest::BrowserExtensionId { .. }
+        | AgentRequest::BrowserExtensionId { .. } | AgentRequest::BrowserIntegration { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. }
         | AgentRequest::SettingsTemplateGet | AgentRequest::SettingsTemplatePreview { .. }
         | AgentRequest::AppAutofillLogin { .. }
@@ -536,6 +572,7 @@ async fn handle_request_inner(
         | AgentRequest::RestorePointVerify { .. }
         | AgentRequest::VaultImportJson { .. } | AgentRequest::VaultVerifyRecoveryKey { .. } | AgentRequest::VaultOpenDir { .. }
         | AgentRequest::UnlockPassword { .. } | AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }
+        | AgentRequest::VaultCreateAt { .. }
         | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesGet) && !peer.from_app {
         return AgentResponse::err("forbidden", "authentication control is App-only");
     }
@@ -543,7 +580,7 @@ async fn handle_request_inner(
     if !req.is_read_only_vault_check() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
-        | AgentRequest::BrowserExtensionId { .. }
+        | AgentRequest::BrowserExtensionId { .. } | AgentRequest::BrowserIntegration { .. }
         | AgentRequest::ExtensionConnect { .. } | AgentRequest::ExtensionGateCancel { .. }
         | AgentRequest::ExtensionGateGrant { .. } | AgentRequest::SensitiveAuthGrant
         | AgentRequest::LocalUnlockPolicySet { .. } | AgentRequest::LocalUnlockMaterial
@@ -1019,10 +1056,25 @@ async fn handle_request_inner(
         AgentRequest::BrowserExtensionId { update } => {
             match credpivot_core::settings_sync::chrome_extension_id(update.as_deref()) {
                 Ok((id, changed)) => {
-                    if changed { revoke_extension_gate(st); }
+                    if changed { revoke_browser_gate(st, BrowserKind::Chrome).await; }
                     AgentResponse::ok(json!({"chrome_extension_id": id}))
                 }
                 Err(_) => AgentResponse::err("settings_write", "浏览器插件 ID 无法保存或读取"),
+            }
+        }
+        AgentRequest::BrowserIntegration { browser, paused } => {
+            if let Some(paused) = paused {
+                if crate::extension_gate::set_browser_integration_paused(browser, paused).is_err() {
+                    return AgentResponse::err("browser_integration_write", "Could not save browser connection setting");
+                }
+                if paused {
+                    revoke_browser_gate(st, browser).await;
+                }
+                return AgentResponse::ok(json!({"paused": paused}));
+            }
+            match crate::extension_gate::browser_integration_paused(browser) {
+                Ok(paused) => AgentResponse::ok(json!({"paused": paused})),
+                Err(_) => AgentResponse::err("browser_integration_read", "Could not read browser connection setting"),
             }
         }
         AgentRequest::SettingsSyncApply { kind, document } => {
@@ -1180,15 +1232,17 @@ async fn handle_request_inner(
             AgentResponse::ok(json!({"cancelled":true}))
         }
         AgentRequest::ExtensionGateGrant { session_id, request_id, ttl_secs } => {
-            let session = uuid::Uuid::parse_str(&session_id).ok();
-            let request = uuid::Uuid::parse_str(&request_id).ok();
-            if session.zip(request).is_none() || session.zip(request) != extension_gate_pending_request(st, false) {
+            let Some((session, pending)) = extension_gate_pending_request(st, false) else {
+                return AgentResponse::err("conflict", "browser request changed; retry connection");
+            };
+            if uuid::Uuid::parse_str(&session_id).ok() != Some(session.id)
+                || uuid::Uuid::parse_str(&request_id).ok() != Some(pending) {
                 return AgentResponse::err("conflict", "browser request changed; retry connection");
             }
             if !st.vault.lock().await.authorize_sensitive_operation() { return AgentResponse::err("auth_required", "identity verification required"); }
             let idle = extension_gate_idle_secs();
             let ttl = if ttl_secs == 0 { idle } else { ttl_secs.min(idle) };
-            grant_extension_gate(st, session.unwrap(), ttl);
+            grant_extension_gate(st, session, ttl);
             let _ = crate::paths::clear_extension_gate_pending();
             AgentResponse::ok(json!({
                 "extension_gate_active": true,
@@ -1247,36 +1301,42 @@ async fn handle_request_inner(
                 Err(e) => AgentResponse::err("bad_unlock", e.to_string()),
             }
         }
-        request @ (AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }) => {
-            let (password, template) = match request {
-                AgentRequest::VaultCreate { password } => (password, None),
-                AgentRequest::VaultCreateFromTemplate { password, template } => (password, Some(template)),
+        request @ (AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }
+            | AgentRequest::VaultCreateAt { .. }) => {
+            let operation = request.operation();
+            let (password, template, target) = match request {
+                AgentRequest::VaultCreate { password } => (password, None, None),
+                AgentRequest::VaultCreateFromTemplate { password, template } => (password, Some(template), None),
+                AgentRequest::VaultCreateAt { password, template, path } => (password, template, Some(std::path::PathBuf::from(path))),
                 _ => unreachable!(),
             };
             if credpivot_core::read_app_settings().is_err() {
-                return AgentResponse::err("bad_settings", "请先在设置页修复配置文件，再创建保险库");
+                return vault_directory_failure(operation, "vault_directory_bad_settings");
             }
             let mut vault = st.vault.lock().await;
-            match vault.create_vault(&password) {
-                Ok((recovery_display, vault_id)) => {
-                    let template_failed = template.as_ref().is_some_and(|template| template.apply().is_err());
-                    if template.is_some() && !template_failed {
+            match vault.create_vault(&password, target.as_deref()) {
+                Ok((recovery_display, vault_id, path, active)) => {
+                    let template_failed = active && template.as_ref().is_some_and(|template| template.apply().is_err());
+                    if active && template.is_some() && !template_failed {
                         vault.apply_settings(credpivot_core::effective_app_settings());
                     }
                     AgentResponse::ok(json!({
                         "created": true,
+                        "active": active,
+                        "vault_path": path.to_string_lossy(),
                         "recovery_key": recovery_display,
-                        "unlocked": vault.unlocked,
+                        "unlocked": active && vault.unlocked,
                         "template_failed": template_failed,
                         "vault_id": vault_id,
                         "vault_lock_generation": crate::paths::read_vault_lock_generation(),
                     }))
                 }
                 Err(AgentError::VaultTargetNotEmpty) =>
-                    AgentResponse::err("vault_target_not_empty", "vault.errors.chooseEmptyDirectory"),
+                    vault_directory_failure(operation, "vault_target_not_empty"),
                 Err(AgentError::VaultTargetParentPermission) =>
-                    AgentResponse::err("vault_target_parent_permission", "vault.errors.targetParentPermission"),
-                Err(e) => AgentResponse::err("vault_create", e.to_string()),
+                    vault_directory_failure(operation, "vault_target_parent_permission"),
+                Err(AgentError::VaultDirectory(code)) => vault_directory_failure(operation, code),
+                Err(_) => vault_directory_failure(operation, "vault_directory_create_failed"),
             }
         }
         AgentRequest::VaultChangePassword {
@@ -1336,7 +1396,8 @@ async fn handle_request_inner(
                     st.pending_ssh_sessions.clear();
                     AgentResponse::ok(json!({"opened": true, "vault_path": path}))
                 },
-                Err(e) => AgentResponse::err("open_dir", e.to_string()),
+                Err(AgentError::VaultDirectory(code)) => vault_directory_failure("vault_open_dir", code),
+                Err(_) => vault_directory_failure("vault_open_dir", "vault_directory_io"),
             }
         }
         AgentRequest::LocalUnlockPolicySet { policy } => {

@@ -1,4 +1,4 @@
-use crate::{ipc::RequestPeerContext, protocol::{AgentRequest, AgentResponse}};
+use crate::{ipc::RequestPeerContext, protocol::{AgentRequest, AgentResponse, BrowserKind, BrowserSession}};
 use serde_json::json;
 use std::{sync::Mutex, time::{Duration, Instant}};
 use uuid::Uuid;
@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 struct CopyRequest {
     id: Uuid,
-    session: Uuid,
+    session: BrowserSession,
     secret: Option<Zeroizing<String>>,
     copied: Option<bool>,
     expires: Instant,
@@ -14,6 +14,13 @@ struct CopyRequest {
 
 static PENDING: Mutex<Option<CopyRequest>> = Mutex::new(None);
 const TTL: Duration = Duration::from_secs(5);
+
+pub fn clear_pending(browser: BrowserKind) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.as_ref().is_some_and(|request| request.session.browser == browser) {
+        *pending = None;
+    }
+}
 
 pub fn handle(request: AgentRequest, peer: RequestPeerContext) -> AgentResponse {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());

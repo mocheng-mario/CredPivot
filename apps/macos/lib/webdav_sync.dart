@@ -799,7 +799,8 @@ class WebDavSyncPage extends StatelessWidget {
     final password = TextEditingController(text: bootstrap ? stored['password']?.toString() ?? '' : '');
     final dailyHistoryCount = TextEditingController(
         text: ((stored['daily_history_count'] as num?)?.toInt() ?? 5).toString());
-    final services = ['webdav', if (GoogleDriveSync.available) googleDriveProvider];
+    final driveAvailable = GoogleDriveSync.available;
+    final services = ['webdav', if (Platform.isMacOS || driveAvailable) googleDriveProvider];
     const webDavDocs = {
       'custom': 'https://datatracker.ietf.org/doc/html/rfc4918',
       'nutstore': 'https://help.jianguoyun.com/?p=2064',
@@ -807,7 +808,7 @@ class WebDavSyncPage extends StatelessWidget {
       'owncloud': 'https://doc.owncloud.com/server/11.1/classic_ui/files/access_webdav.html',
     };
     const nutstoreAddress = 'https://dav.jianguoyun.com/dav/';
-    var service = services.contains(current['provider']) ? current['provider'] as String : 'webdav';
+    var service = driveAvailable && current['provider'] == googleDriveProvider ? googleDriveProvider : 'webdav';
     var provider = current['provider']?.toString() ?? 'custom';
     if (!webDavDocs.containsKey(provider)) provider = 'custom';
     var filledNutstoreAddress = false;
@@ -1029,9 +1030,12 @@ class WebDavSyncPage extends StatelessWidget {
                                               items: services
                                                   .map((v) => DropdownMenuItem(
                                                       value: v,
+                                                      enabled: v != googleDriveProvider || driveAvailable,
                                                       child: LText(v == googleDriveProvider
-                                                          ? 'sync.providers.googleDrive'
-                                                          : 'sync.providers.webdav')))
+                                                          ? driveAvailable ? 'sync.providers.googleDrive' : 'sync.googleDrive.unavailableOption'
+                                                          : 'sync.providers.webdav',
+                                                          style: v == googleDriveProvider && !driveAvailable
+                                                            ? TextStyle(color: Theme.of(ctx).disabledColor) : null)))
                                                   .toList(),
                                               onChanged: (value) {
                                                 if (value == null || value == service) return;
@@ -1041,6 +1045,8 @@ class WebDavSyncPage extends StatelessWidget {
                                                 });
                                               })),
                                           const SizedBox(height: 18),
+                                          if (Platform.isMacOS && !driveAvailable)
+                                            const AppNotice('sync.googleDrive.buildConfig'),
                                           if (switchBlocked())
                                             AppNotice(tr('sync.configure.disconnectToSwitch'))
                                           else if (selectedGoogleDrive())

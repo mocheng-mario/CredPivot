@@ -9,7 +9,7 @@ import 'agent_bridge.dart';
 class AppPresentation extends ChangeNotifier with WidgetsBindingObserver {
   static final instance = AppPresentation();
   static final _keyPattern =
-      RegExp(r'^[a-z][a-zA-Z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+$');
+      RegExp(r'^[a-z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+$');
   static final _parameterPattern = RegExp(r'\{([a-zA-Z][a-zA-Z0-9_]*)\}');
   static const _maxBytes = 4 * 1024 * 1024;
   String theme = 'system', language = 'zh-CN';
