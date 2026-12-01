@@ -3,6 +3,7 @@ package com.credpivot.android
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import java.util.UUID
 
 /** 一次用户主动发起的自检。这里只接收包名、请求标识和固定阶段。 */
 internal object AutofillCheck {
@@ -32,7 +33,7 @@ internal object AutofillCheck {
         FAILED("failed"),
     }
 
-    data class Request(val session: Long, val id: Long, val save: Boolean, val compatibility: Boolean)
+    data class Request(val session: String, val id: Long, val save: Boolean, val compatibility: Boolean)
 
     private class Flow {
         var requestId = 0L
@@ -46,12 +47,12 @@ internal object AutofillCheck {
         }
     }
 
-    private class Session(val id: Long, val deadline: Long) {
+    private class Session(val deadline: Long) {
+        val id = UUID.randomUUID().toString()
         var targetPackage: String? = null
         var fillCompatibility = false
         val fill = Flow()
         val save = Flow()
-        val saveSources = mutableSetOf<Int>()
 
         fun flow(request: Request) = if (request.save) save else fill
     }
@@ -64,7 +65,7 @@ internal object AutofillCheck {
         Stage.AUTHENTICATED, Stage.ACCOUNT_SELECTION, Stage.SAVE_CONFIRMATION, Stage.WRITING)
 
     @Synchronized fun start(): Map<String, Any?>? {
-        session = Session(++nextId, SystemClock.elapsedRealtime() + DURATION_MS)
+        session = Session(SystemClock.elapsedRealtime() + DURATION_MS)
         main.removeCallbacks(expiry)
         main.postDelayed(expiry, DURATION_MS)
         return snapshot()
@@ -96,17 +97,15 @@ internal object AutofillCheck {
         return begin(current, save = false, compatibility = compatibility)
     }
 
-    @Synchronized fun recordSaveSource(request: Request?, fillRequestId: Int) {
-        if (request == null || request.save) return
-        val current = activeSession()?.takeIf { it.id == request.session } ?: return
-        current.saveSources.add(fillRequestId)
+    @Synchronized fun saveSession(request: Request?): String? {
+        if (request == null || request.save || request.compatibility) return null
+        return activeSession()?.id?.takeIf { it == request.session }
     }
 
-    @Synchronized fun beginSave(source: String?, fillRequestId: Int?): Request? {
+    @Synchronized fun beginSave(source: String?, saveSession: String?): Request? {
         val current = activeSession() ?: return null
-        // 系统保存回调可能在自检重开后才到达，必须回溯到本次自检发出的填充响应。
-        if (source == null || source != current.targetPackage) return null
-        if (fillRequestId == null || fillRequestId !in current.saveSources) return null
+        // 旧回调可晚于自检重开或进程重启，随机标识只在原诊断会话内有效。
+        if (source == null || source != current.targetPackage || saveSession != current.id) return null
         return begin(current, save = true, compatibility = false)
     }
 

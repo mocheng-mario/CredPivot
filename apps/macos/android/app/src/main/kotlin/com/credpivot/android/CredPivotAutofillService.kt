@@ -5,6 +5,7 @@ import android.app.assist.AssistStructure
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.SystemClock
 import android.service.autofill.AutofillService
@@ -222,6 +223,10 @@ internal object AutofillRequests {
 }
 
 class CredPivotAutofillService : AutofillService() {
+    private companion object {
+        const val SAVE_CHECK_SESSION = "com.credpivot.android.autofill.save_check_session"
+    }
+
     private val strings by lazy { AndroidStrings(this) }
     private val unlockSuggestionFilter = Pattern.compile(".*", Pattern.DOTALL)
     private val debuggable: Boolean get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
@@ -277,6 +282,14 @@ class CredPivotAutofillService : AutofillService() {
             stage = "response"
             // 兼容模式可能只提交掩码，不能让系统将其作为实际密码保存。
             val saveInfo = if (compatibilityMode) null else form.saveInfo()
+            val response = FillResponse.Builder().apply {
+                if (saveInfo != null) {
+                    setSaveInfo(saveInfo)
+                    AutofillCheck.saveSession(check)?.let { session ->
+                        setClientState(Bundle().apply { putString(SAVE_CHECK_SESSION, session) })
+                    }
+                }
+            }
             val ids = form.ids
             debug {
                 "request=${request.id} username=${form.username != null} password=${form.password != null} " +
@@ -284,8 +297,7 @@ class CredPivotAutofillService : AutofillService() {
             }
             if (ids.isEmpty()) {
                 AutofillCheck.record(check, AutofillCheck.Stage.FORM_UNRECOGNIZED, fromService = true)
-                callback.onSuccess(saveInfo?.let { FillResponse.Builder().setSaveInfo(it).build() })
-                if (saveInfo != null) AutofillCheck.recordSaveSource(check, request.id)
+                if (!cancellationSignal.isCanceled) callback.onSuccess(saveInfo?.let { response.build() })
                 return
             }
             val token = AutofillRequests.put(AutofillRequests.Pending(form, save = false,
@@ -302,11 +314,9 @@ class CredPivotAutofillService : AutofillService() {
                 // 入口本身没有预设的账号值，用户已有输入时也应可选。
                 ids.forEach { setValue(it, null, unlockSuggestionFilter) }
             }.build()
-            val response = FillResponse.Builder().addDataset(dataset)
-            saveInfo?.let(response::setSaveInfo)
+            response.addDataset(dataset)
             if (!cancellationSignal.isCanceled) {
                 callback.onSuccess(response.build())
-                if (saveInfo != null) AutofillCheck.recordSaveSource(check, request.id)
                 AutofillCheck.record(check, AutofillCheck.Stage.CANDIDATE_OFFERED, fromService = true)
                 debug { "request=${request.id} dataset_returned" }
             }
@@ -326,7 +336,8 @@ class CredPivotAutofillService : AutofillService() {
             val context = request.fillContexts.lastOrNull()
             val structure = context?.structure
             val source = structure?.activityComponent?.packageName
-            check = AutofillCheck.beginSave(source, context?.requestId)
+            val saveSession = runCatching { request.clientState?.getString(SAVE_CHECK_SESSION) }.getOrNull()
+            check = AutofillCheck.beginSave(source, saveSession)
             val form = structure?.let { AutofillForm.parse(it) }
             if (form == null || form.savedPassword.isEmpty()) {
                 AutofillCheck.record(check, AutofillCheck.Stage.FORM_UNRECOGNIZED, fromService = true)
