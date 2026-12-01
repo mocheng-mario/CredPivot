@@ -34,15 +34,20 @@ const mfaResults = new Map();
 let nativeGateGeneration = 0;
 
 const loginFillChecks = new Map();
-const loginFillAuthorizationCodes = new Set([
+const mfaFillChecks = new Map();
+const fillAuthorizationCodes = new Set([
   "app_unreachable", "agent_unavailable", "agent_timeout", "host_outdated", "native_connection",
   "peer_denied", "browser_parent_denied", "protocol_mismatch", "locked", "auth_required",
   "extension_gate_required", "extension_gate_cancelled", "extension_gate_paused",
 ]);
 const loginFillFailureCodes = new Set([
-  ...loginFillAuthorizationCodes, "origin_mismatch", "frame_mismatch", "document_mismatch",
+  ...fillAuthorizationCodes, "origin_mismatch", "frame_mismatch", "document_mismatch",
   "target_changed", "inline_session_expired",
   "no_login_fields", "not_found", "request_gone", "forbidden",
+]);
+const mfaFillFailureCodes = new Set([
+  ...fillAuthorizationCodes, "origin_mismatch", "document_mismatch", "target_changed",
+  "forbidden", "vault", "no_otp_code", "no_otp_field", "write_unconfirmed",
 ]);
 
 function notifyCheckChanged(type, tabId) {
@@ -68,7 +73,7 @@ async function readLoginFillCheck(tabId) {
   return {stage:check.stage, status:check.status, code:check.code};
 }
 
-function loginFillFailureCode(response) {
+function fillFailureCode(response) {
   return response?.diagnostic_code ?? response?.raw?.code ?? response?.code ?? response?.deliver?.reason;
 }
 
@@ -87,16 +92,55 @@ async function runWithLoginFillCheck(tabId, run, documentId = null) {
     notifyCheckChanged("login_fill_check_changed", tabId);
   }
   function finishFailure(code) {
-    const stage = loginFillAuthorizationCodes.has(code) ? "authorize" : check.stage;
+    const stage = fillAuthorizationCodes.has(code) ? "authorize" : check.stage;
     update(stage, "failed", loginFillFailureCodes.has(code) ? code : "stage_failed");
   }
   try {
     const result = await run((stage, documentId) => update(stage, "running", null, documentId));
     if (result?.ok) update(check.stage, result.partial ? "partial" : "passed", null);
-    else finishFailure(loginFillFailureCode(result));
+    else finishFailure(fillFailureCode(result));
     return result;
   } catch (error) {
-    finishFailure(error?.nativeConnection ? "native_connection" : loginFillFailureCode(error));
+    finishFailure(error?.nativeConnection ? "native_connection" : fillFailureCode(error));
+    throw error;
+  }
+}
+
+function clearMfaFillCheck(tabId) {
+  if (mfaFillChecks.delete(tabId)) notifyCheckChanged("mfa_fill_check_changed", tabId);
+}
+
+async function fillPopupMfa(tabId, credentialId, totpId) {
+  const check = {documentId:null, stage:"page", status:"running", code:null};
+  mfaFillChecks.set(tabId, check);
+  notifyCheckChanged("mfa_fill_check_changed", tabId);
+
+  function reportStage(stage, documentId) {
+    // 每次点击有独立状态，导航后旧请求也不能绑定到新文档。
+    if (mfaFillChecks.get(tabId) !== check || (check.documentId && check.documentId !== documentId)) return false;
+    check.documentId ??= documentId;
+    if (check.stage !== stage) {
+      check.stage = stage;
+      notifyCheckChanged("mfa_fill_check_changed", tabId);
+    }
+    return true;
+  }
+
+  function finish(status, code) {
+    if (mfaFillChecks.get(tabId) !== check) return;
+    check.status = status;
+    check.code = code === null || mfaFillFailureCodes.has(code) ? code : "stage_failed";
+    notifyCheckChanged("mfa_fill_check_changed", tabId);
+  }
+
+  try {
+    const result = await runFillOtpFromVaultOnTab(tabId, sendNative, credentialId, totpId,
+      {rememberSelection: rememberSelectedMfa, trackFill: trackMfaFill, reportStage});
+    if (result?.ok === true && result.otp_filled === true) finish("passed", null);
+    else finish("failed", fillFailureCode(result));
+    return result;
+  } catch (error) {
+    finish("failed", error?.nativeConnection ? "native_connection" : fillFailureCode(error));
     throw error;
   }
 }
@@ -187,6 +231,7 @@ async function rememberSelectedMfa(tabId, origin, credentialId, totpId) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearLoginFillCheck(tabId);
+  clearMfaFillCheck(tabId);
   manualSaveRequests.delete(tabId);
   clearSaveCheck(tabId);
   saveCaptureRequests.delete(tabId);
@@ -651,7 +696,7 @@ async function fillInline(record, id, reportStage) {
       {binding, rememberSelection: rememberSelectedMfa, trackFill: trackMfaFill});
   if (!result?.ok) {
     const error = inlineSafeError(result);
-    if (reportStage) error.diagnostic_code = loginFillFailureCode(result);
+    if (reportStage) error.diagnostic_code = fillFailureCode(result);
     throw error;
   }
   record.completed = true;
@@ -954,6 +999,7 @@ chrome.tabs.onUpdated?.addListener((tabId,change,tab) => {
   if (change.url) void cancelMfaIfOriginChanged(tabId, change.url, sendNative).catch(() => {});
   if (!change.url && change.status !== 'loading') return;
   clearLoginFillCheck(tabId);
+  clearMfaFillCheck(tabId);
   manualSaveRequests.delete(tabId);
   if (saveChecks.get(tabId)?.source === "manual") clearSaveCheck(tabId);
   for (const record of inlineSessions.values()) if (record.tabId === tabId) cancelInline(record);
@@ -1246,6 +1292,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       if (msg.type === "login_fill_check") {
         const check = Number.isInteger(msg.tab_id) ? await readLoginFillCheck(msg.tab_id) : null;
+        sendResponse({ok:true, check});
+        return;
+      }
+      if (msg.type === "mfa_fill_check") {
+        const record = mfaFillChecks.get(msg.tab_id);
+        const check = record ? {stage:record.stage, status:record.status, code:record.code} : null;
         sendResponse({ok:true, check});
         return;
       }
@@ -1586,8 +1638,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, error: "缺少 tab_id" });
           return;
         }
-        const result = await runFillOtpFromVaultOnTab(tabId, sendNative, msg.credential_id, msg.totp_id,
-          {rememberSelection: rememberSelectedMfa, trackFill: trackMfaFill});
+        const result = await fillPopupMfa(tabId, msg.credential_id, msg.totp_id);
         sendResponse(result);
         return;
       }

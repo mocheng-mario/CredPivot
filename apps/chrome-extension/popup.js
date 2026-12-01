@@ -26,6 +26,7 @@ let siteAccessPattern = '';
 let loadHomeOnReturn = false;
 let disposeGenerator = null;
 let loginFillCheckRead = 0;
+let mfaFillCheckRead = 0;
 let saveCheckRead = 0;
 
 $("ver").textContent = `v${chrome.runtime.getManifest().version}`;
@@ -70,6 +71,26 @@ async function refreshLoginFillCheck() {
   row.textContent = row.hidden ? "" : `最近一次手动密码填充 · ${stage} · ${outcome}${reason ? `（${reason}）` : ""}`;
 }
 
+async function refreshMfaFillCheck() {
+  const tabId = targetTab?.id;
+  if (!tabId) return;
+  const read = ++mfaFillCheckRead;
+  const result = await chrome.runtime.sendMessage({type:"mfa_fill_check", tab_id:tabId}).catch(() => null);
+  if (read !== mfaFillCheckRead || tabId !== targetTab?.id) return;
+  const check = result?.check;
+  const stage = {page:"识别页面", code:"获取验证码", wait:"获取验证码（等待下一组）", write:"写入验证码"}[check?.stage];
+  const outcome = {running:"进行中", passed:"已填充", failed:"失败"}[check?.status];
+  const reason = {
+    document_mismatch:"页面已改变", target_changed:"目标输入框已改变", origin_mismatch:"MFA 与网站不匹配",
+    no_otp_code:"未读到验证码", no_otp_field:"未找到可填写的验证码输入框", write_unconfirmed:"未收到写入确认",
+    extension_gate_required:"需要本机身份验证", locked:"保险库已锁定", vault:"MFA 读取失败",
+    stage_failed:"",
+  }[check?.code] ?? check?.code;
+  const row = $("mfaFillCheck");
+  row.hidden = !stage || !outcome;
+  row.textContent = row.hidden ? "" : `最近一次 MFA 填充 · ${stage} · ${outcome}${reason ? `（${reason}）` : ""}`;
+}
+
 async function refreshSaveCheck() {
   const tabId = targetTab?.id;
   if (!tabId) return;
@@ -93,6 +114,7 @@ async function refreshSaveCheck() {
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.id !== chrome.runtime.id || sender.tab || !targetTab?.id || message?.tab_id !== targetTab.id) return;
   if (message.type === "login_fill_check_changed") void refreshLoginFillCheck();
+  if (message.type === "mfa_fill_check_changed") void refreshMfaFillCheck();
   if (message.type === "save_check_changed") void refreshSaveCheck();
 });
 
@@ -787,6 +809,7 @@ async function init() {
 
 async function loadHome() {
   void refreshLoginFillCheck();
+  void refreshMfaFillCheck();
   void refreshSaveCheck();
   await refreshSiteAccess();
   if (targetOrigin) {

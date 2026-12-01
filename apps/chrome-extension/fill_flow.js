@@ -216,7 +216,7 @@ export async function runFillLoginOnTab(tabId, sendNative, selectedId, binding, 
   }
 }
 
-export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, totpId, {binding, rememberSelection, trackFill} = {}) {
+export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, totpId, {binding, rememberSelection, trackFill, reportStage} = {}) {
   const tab = await chrome.tabs.get(tabId);
   if (!tab?.url || !tab.url.startsWith("http")) {
     return { ok: false, error: "请在普通 http(s) 网页标签页中使用填充" };
@@ -225,14 +225,18 @@ export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, to
   const { ctx, error } = await loadPageContext(tabId, origin,binding);
   if (error) return error;
 
+  const pageChanged = {ok:false, error:"页面已改变，请重新填充", diagnostic_code:"document_mismatch"};
+  if (reportStage?.("code", ctx.documentId) === false) return pageChanged;
   if (!totpId) return {ok:false,error:"请先选择当前网站的 MFA"};
   const request = {action:"credential.totp_code", credential_id:selectedId || "", totp_id:totpId, origin:ctx.origin};
   let codeResp = await sendNative({...request});
   if (codeResp?.ok && codeResp.payload?.wait_seconds != null) {
+    if (reportStage?.("wait", ctx.documentId) === false) return pageChanged;
     await new Promise((resolve) => setTimeout(resolve, (codeResp.payload.wait_seconds + 1) * 1000));
     // 等待新一组验证码后再次获取页面上下文，防止跳转后向旧页面投递。
     const current = await loadPageContext(tabId, origin,binding);
-    if (current.error || current.ctx.documentId !== ctx.documentId) return {ok:false,error:"页面已改变，请重新填充"};
+    if (current.error || current.ctx.documentId !== ctx.documentId ||
+        reportStage?.("code", current.ctx.documentId) === false) return pageChanged;
     codeResp = await sendNative({...request});
   }
   const gate = gateHint(codeResp);
@@ -249,17 +253,17 @@ export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, to
   let code = codeResp?.payload?.code;
   if (typeof code !== "string" || !code) {
     scrubSecretPayload(codeResp);
-    return { ok: false, error: "MFA 验证码为空" };
+    return {ok:false, error:"MFA 验证码为空", diagnostic_code:"no_otp_code"};
   }
   scrubSecretPayload(codeResp);
 
   let finishFill;
   try {
+    if (reportStage?.("write", ctx.documentId) === false) return pageChanged;
     const current = await loadPageContext(tabId, origin, binding);
     if (current.error) return current.error;
-    if (current.ctx.documentId !== ctx.documentId || current.ctx.url !== ctx.url) {
-      return {ok:false,error:"页面已改变，请重新填充"};
-    }
+    if (current.ctx.documentId !== ctx.documentId || current.ctx.url !== ctx.url ||
+        reportStage?.("write", current.ctx.documentId) === false) return pageChanged;
     finishFill = trackFill?.(tabId, ctx.origin);
     const deliver = await chrome.tabs.sendMessage(
       tabId,
@@ -274,10 +278,11 @@ export async function runFillOtpFromVaultOnTab(tabId, sendNative, selectedId, to
       },
       { frameId: ctx.frameId ?? 0 }
     );
-    if (!deliver?.otp_filled && !deliver?.filled) {
+    if (deliver?.otp_filled !== true) {
       return {
         ok: false,
-        error: deliver?.reason || "页面上未找到 MFA 输入框",
+        error: deliver?.reason || "无法确认验证码已写入页面",
+        diagnostic_code: deliver?.reason || "write_unconfirmed",
         deliver,
       };
     }
