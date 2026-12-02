@@ -116,6 +116,14 @@ pub enum AgentRequest {
         kind: String,
         origin: String,
         options: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        related_origins: Vec<String>,
+        #[serde(default)]
+        show_origin_warning: bool,
+        #[serde(default)]
+        origin_lookup_retryable: bool,
         #[serde(default)]
         suggested_linked_login_id: String,
         #[serde(default)]
@@ -125,7 +133,8 @@ pub enum AgentRequest {
     PasskeyCancel { request_id: String },
     PasskeyRequestsPending { #[serde(default)] status_only: bool },
     PasskeyResolve { request_id: String, approved: bool, #[serde(default)] credential_id: String, #[serde(default)] use_browser: bool,
-        #[serde(default)] linked_login_id: String, #[serde(default)] partition_id: Option<String> },
+        #[serde(default)] linked_login_id: String, #[serde(default)] partition_id: Option<String>,
+        #[serde(default)] retry_origin: bool },
     PasskeyList,
     BrowserMfaBegin { request_id: String, origin: String, image: String },
     BrowserMfaPoll { request_id: String, origin: String },
@@ -137,6 +146,8 @@ pub enum AgentRequest {
     AppPasskey {
         kind: String, origin: String, options: Value, package_name: String,
         #[serde(default)] client_data_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] related_origins_document: Option<String>,
+        #[serde(default)] validate_only: bool,
         #[serde(default)] complete: bool,
         #[serde(default)] credential_id: String,
         #[serde(default)] linked_login_id: String,
@@ -394,7 +405,8 @@ pub enum AgentRequest {
 
 impl AgentRequest {
     pub(crate) fn is_read_only_vault_check(&self) -> bool {
-        self.is_sync_compatibility_request() || matches!(self, Self::RestorePointsList | Self::RestorePointVerify { .. })
+        self.is_sync_compatibility_request() || matches!(self, Self::RestorePointsList | Self::RestorePointVerify { .. }
+            | Self::AppPasskey { validate_only: true, complete: false, .. })
     }
 
     pub(crate) fn is_sync_compatibility_request(&self) -> bool {

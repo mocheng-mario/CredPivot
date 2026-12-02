@@ -17,6 +17,8 @@ import android.view.WindowManager
 import android.widget.*
 import androidx.annotation.RequiresApi
 import androidx.credentials.*
+import androidx.credentials.exceptions.CreateCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.provider.CallingAppInfo
 import androidx.credentials.provider.PendingIntentHandler
 import io.flutter.plugin.common.MethodChannel
@@ -46,7 +48,8 @@ class PasskeyActivity : Activity() {
     private lateinit var info: CallingAppInfo
     private lateinit var options: JSONObject
     private var hash: ByteArray? = null
-    private var origin = ""
+    private var source: PasskeyCaller.Source? = null
+    private val origin: String get() = source?.origin.orEmpty()
     private var create = false
     private var partition = "00000000-0000-4000-8000-000000000001"
     private var active = true
@@ -87,7 +90,7 @@ class PasskeyActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(themeColor(android.R.attr.textColorPrimary, 0xFF1C1B1F.toInt()))
         })
-        root.addView(spaced(TextView(this).apply {
+        if (!create) root.addView(spaced(TextView(this).apply {
             text = strings.get(R.string.passkey_subtitle)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(themeColor(android.R.attr.textColorSecondary, 0xFF5C5F6A.toInt()))
@@ -118,24 +121,41 @@ class PasskeyActivity : Activity() {
         root.addView(spaced(rows, 8))
         confirmButton = primaryButton(strings.get(R.string.passkey_confirm)) { authorizeSelection() }
         confirmButton.visibility = View.GONE
-        val cancelButton = secondaryButton(strings.get(android.R.string.cancel)) { finish() }
+        val alternateButton = secondaryButton(strings.get(R.string.passkey_use_other)) { leaveRequest(rejected = false) }
+        val rejectButton = secondaryButton(strings.get(R.string.passkey_reject)) { leaveRequest(rejected = true) }
         root.addView(spaced(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            val half = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            addView(cancelButton, half)
-            addView(confirmButton, LinearLayout.LayoutParams(half).apply { marginStart = dp(12) })
+            addView(rejectButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(alternateButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
         }, 16))
+        root.addView(spaced(confirmButton, 8))
         prepare()
         main.postDelayed({ if (active && !isFinishing) finish() }, 120_000)
     }
 
+    private fun leaveRequest(rejected: Boolean) {
+        if (!active || isFinishing || delivering) return
+        if (rejected) {
+            val result = Intent()
+            if (create) PendingIntentHandler.setCreateCredentialException(result, CreateCredentialCancellationException())
+            else PendingIntentHandler.setGetCredentialException(result, GetCredentialCancellationException())
+            setResult(RESULT_OK, result)
+        } else {
+            // Credential Manager 可重新显示提供方选择器，让用户继续原请求。
+            setResult(RESULT_CANCELED)
+        }
+        endSession()
+        finish()
+    }
+
     private fun prepare(mode: String = "authenticateTouchId") {
         if (busy || !active) return
+        source = null
         updateBusy(true)
         showNotice(strings.get(R.string.passkey_preparing), false)
         execute({
             val rp = if (create) options.getJSONObject("rp").getString("id") else options.getString("rpId")
-            origin = PasskeyCaller.origin(info, rp, hash)
+            source = PasskeyCaller.origin(info, rp, hash)
         }, stage = "source_validation") { updateBusy(false); authenticate(mode, unlockOnly = true) { load() } }
     }
 
@@ -162,9 +182,11 @@ class PasskeyActivity : Activity() {
                 main.post { if (active && current == epoch.get()) {
                     delivering = false
                     updateBusy(false)
-                    showNotice(if (error is AgentFailure) errorText(error.code, error.message, error.details, stage)
-                        else strings.get(R.string.passkey_failed), true)
-                    showVerification()
+                    if (error !is AgentFailure || !showOriginWarning(error.code, error.details)) {
+                        showNotice(if (error is AgentFailure) errorText(error.code, error.message, error.details, stage)
+                            else strings.get(R.string.passkey_failed), true)
+                        showVerification()
+                    }
                     releasePromptGuard()
                 } }
             }
@@ -189,21 +211,30 @@ class PasskeyActivity : Activity() {
             override fun error(code: String, message: String?, details: Any?) {
                 updateBusy(false)
                 if (!active) return
-                showNotice(errorText(code, message, details, "vault_authentication"), true)
-                showVerification()
+                if (!showOriginWarning(code, details)) {
+                    showNotice(errorText(code, message, details, "vault_authentication"), true)
+                    showVerification()
+                }
                 releasePromptGuard()
             }
             override fun notImplemented() { updateBusy(false); releasePromptGuard() }
         }
-        if (unlockOnly) verification.unlock(uiOwner, mode, strings.get(R.string.passkey_verify), callback)
-        else verification.authenticate(mode, strings.get(R.string.passkey_verify), callback)
+        if (unlockOnly) {
+            verification.unlock(uiOwner, mode, strings.get(R.string.passkey_verify), callback) {
+                if (origin.startsWith("https://")) NativeAgent.call(passkeyRequest().put("validate_only", true))
+            }
+        } else verification.authenticate(mode, strings.get(R.string.passkey_verify), callback)
     }
 
-    private fun call(complete: Boolean = false, credential: String = "", linkedLoginId: String = ""): JSONObject = NativeAgent.call("partition_request", "partition_id" to partition,
-        "request" to JSONObject().put("type", "app_passkey").put("kind", if (create) "create" else "get")
+    private fun passkeyRequest(complete: Boolean = false, credential: String = "", linkedLoginId: String = "") =
+        JSONObject().put("type", "app_passkey").put("kind", if (create) "create" else "get")
             .put("origin", origin).put("package_name", info.packageName).put("options", options)
+            .put("related_origins_document", source?.relatedOriginsDocument)
             .put("client_data_hash", hash?.let { Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING) } ?: JSONObject.NULL)
-            .put("complete", complete).put("credential_id", credential).put("linked_login_id", linkedLoginId))
+            .put("complete", complete).put("credential_id", credential).put("linked_login_id", linkedLoginId)
+
+    private fun call(complete: Boolean = false, credential: String = "", linkedLoginId: String = ""): JSONObject =
+        NativeAgent.call("partition_request", "partition_id" to partition, "request" to passkeyRequest(complete, credential, linkedLoginId))
 
     private fun load() {
         updateBusy(true)
@@ -360,7 +391,7 @@ class PasskeyActivity : Activity() {
             else strings.get(R.string.passkey_linked_account, "${login.getString("title")} · ${login.getString("username")} · ${login.getString("origin")}"))
         AlertDialog.Builder(this, R.style.CredentialDialogTheme).setTitle(strings.get(if (create) R.string.passkey_create else R.string.passkey_login_title))
             .setMessage(site.text.toString() + association).setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ -> authenticate {
+            .setPositiveButton(strings.get(R.string.passkey_add)) { _, _ -> authenticate {
                 finishSelection(credential, linkedLoginId, selectedPartition)
             } }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
@@ -448,6 +479,28 @@ class PasskeyActivity : Activity() {
         notice.setTextColor(if (error) themeColor(android.R.attr.colorError, 0xFFB3261E.toInt())
             else themeColor(android.R.attr.textColorSecondary, 0xFF5C5F6A.toInt()))
         notice.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
+    }
+
+    private fun showOriginWarning(code: String, details: Any?): Boolean {
+        if (!create) return false
+        val reason = when (code) {
+            "related_origins_timeout" -> R.string.passkey_origin_timeout
+            "related_origins_unavailable" -> R.string.passkey_origin_unavailable
+            "passkey_origin_unverified" -> R.string.passkey_origin_not_authorized
+            else -> return false
+        }
+        val sites = NativeAgent.value(details) as? Map<*, *> ?: return false
+        val origin = sites["origin"] as? String ?: return false
+        val rpId = sites["rp_id"] as? String ?: return false
+        if (origin.isEmpty() || rpId.isEmpty()) return false
+        site.text = strings.get(R.string.passkey_origin_target, origin, rpId)
+        site.visibility = View.VISIBLE
+        showNotice(strings.get(reason), true)
+        unlockButton.visibility = View.GONE
+        passwordButton.visibility = View.GONE
+        confirmButton.visibility = View.GONE
+        rows.removeAllViews()
+        return true
     }
 
     private fun showVerification() {

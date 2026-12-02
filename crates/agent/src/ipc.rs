@@ -2,6 +2,7 @@ use crate::extension_gate::{clear_persisted_extension_gate, extension_gate_idle_
 use crate::error::AgentError;
 #[cfg(not(target_os = "android"))]
 use crate::error::Result;
+use crate::passkey::OriginWarning;
 use crate::peer_auth::PeerAuthConfig;
 #[cfg(not(target_os = "android"))]
 use crate::peer_auth::authorize_peer;
@@ -13,10 +14,11 @@ use crate::ssh_session::SshSessionGrant;
 use crate::session_guard::expire_idle_session;
 use crate::protocol::{AgentRequest, AgentResponse, BrowserKind, BrowserSession};
 use crate::vault_session::{FillGrant, VaultSession};
+use credpivot_core::passkey::BrowserRequest;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(target_os = "android"))]
@@ -74,7 +76,7 @@ async fn revoke_browser_gate(st: &mut IpcState, browser: BrowserKind) {
         let _ = crate::paths::clear_extension_gate_pending();
     }
     let mut vault = st.vault.lock().await;
-    vault.passkey_requests.0.retain(|_, request| request.session.browser != browser);
+    vault.passkey_requests.retain(|request| request.session.browser != browser);
     vault.browser_mfa_requests.0.retain(|_, request| request.session.browser != browser);
     crate::browser_clipboard::clear_pending(browser);
 }
@@ -587,6 +589,7 @@ async fn handle_request_inner(
         | AgentRequest::UnlockLocal { .. } | AgentRequest::UnlockPassword { .. }
         | AgentRequest::VerifyMasterPassword { .. }
         | AgentRequest::SshAuthorizationsPending | AgentRequest::PasskeyRequestsPending { .. }
+        | AgentRequest::PasskeyPoll { .. } | AgentRequest::PasskeyCancel { .. }
         | AgentRequest::TerminalConnectPending | AgentRequest::TerminalConnectResolve { .. }
         | AgentRequest::BrowserMfaPending { .. } | AgentRequest::BrowserMfaPoll { .. } | AgentRequest::BrowserMfaCancel { .. }
         | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesReport { .. } | AgentRequest::PasskeySitesGet
@@ -598,13 +601,18 @@ async fn handle_request_inner(
         }
     }
     maybe_expire_extension_gate_idle(st);
-    let vault_locked = {
+    let (vault_locked, warning_poll) = {
         let mut v = st.vault.lock().await;
         // 已完成的 MFA 结果保留到领取或请求过期，避免将已经落库的保存误报为取消。
         v.browser_mfa_requests.expire();
         v.browser_mfa_requests.0.retain(|_, p| p.outcome.is_some() || extension_gate_active(st, Some(p.session)));
-        v.passkey_requests.0.retain(|_, p| extension_gate_active(st, Some(p.session)));
-        !v.unlocked
+        v.passkey_requests.retain(|p| p.is_origin_warning() || extension_gate_active(st, Some(p.session)));
+        let warning_poll = match &req {
+            AgentRequest::PasskeyPoll { request_id, origin } => v.passkey_requests.0.get(request_id).is_some_and(|p|
+                p.is_origin_warning() && Some(p.session) == peer.browser_session && p.request.origin() == origin.as_str()),
+            _ => false,
+        };
+        (!v.unlocked, warning_poll)
     };
     if vault_locked {
         st.pending_ssh_sessions.clear();
@@ -616,16 +624,67 @@ async fn handle_request_inner(
             "browser extension cannot invoke this agent operation",
         );
     }
-    if peer.from_native_host && req_requires_extension_gate(&req) {
+    let browser_passkey = if let AgentRequest::PasskeyBegin {
+        request_id, kind, origin, options, deadline_ms, related_origins, show_origin_warning, origin_lookup_retryable, ..
+    } = &req {
+        let Some(session) = peer.browser_session.filter(|_| peer.from_native_host) else {
+            return AgentResponse::err("forbidden", "browser only");
+        };
+        let Ok(id) = uuid::Uuid::parse_str(request_id) else {
+            return AgentResponse::err("bad_args", "invalid request id");
+        };
+        let max_ms = crate::passkey::REQUEST_TTL.as_millis();
+        let max_ms = options["timeout"].as_u64().filter(|&ms| ms > 0)
+            .map_or(max_ms, |ms| u128::from(ms).min(max_ms));
+        let remaining_ms = deadline_ms.map_or(max_ms, |deadline| u128::from(deadline).saturating_sub(now_ms()).min(max_ms));
+        if remaining_ms == 0 {
+            return AgentResponse::err("request_gone", "通行密钥请求已取消或过期");
+        }
+        let deadline = Instant::now() + Duration::from_millis(remaining_ms as u64);
+        // 在触发 App 验证前检查来源授权。related_origins 只接受受信 Native Host 转发的扩展结果。
+        match credpivot_core::passkey::Request::parse_browser(kind, origin, options, related_origins) {
+            Ok(BrowserRequest::Authorized(request)) => Some((session, id, request, deadline)),
+            Ok(warning @ BrowserRequest::OriginUnverified { .. }) if *show_origin_warning => {
+                let mut v = st.vault.lock().await;
+                if Instant::now() >= deadline {
+                    return AgentResponse::err("request_gone", "通行密钥请求已取消或过期");
+                }
+                if !v.passkey_requests.can_insert(request_id) {
+                    return AgentResponse::err("busy", "已有通行密钥请求正在处理");
+                }
+                let reason = if !related_origins.is_empty() {
+                    OriginWarning::NotAuthorized
+                } else if *origin_lookup_retryable && deadline_ms.is_some() {
+                    OriginWarning::LookupFailed
+                } else {
+                    OriginWarning::DeclarationUnavailable
+                };
+                v.passkey_requests.insert(request_id.clone(), warning, session, None, None, Some(reason), deadline);
+                crate::diagnostics::debug("passkey", "origin warning pending");
+                return AgentResponse::ok(json!({"state":"pending"}));
+            }
+            Ok(BrowserRequest::OriginUnverified { .. }) | Err(_) => {
+                if !related_origins.is_empty() {
+                    crate::diagnostics::debug("passkey", "related origin request failed validation");
+                }
+                return AgentResponse::ok(json!({"state":"fallback"}));
+            }
+        }
+    } else {
+        None
+    };
+    let bump_gate_activity = peer.from_native_host && req_requires_extension_gate(&req) && !warning_poll;
+    if bump_gate_activity {
         if !extension_gate_active(st, peer.browser_session) {
             // 读取列表、轮询和取密失败都不能重新唤起指纹；只有显式连接或新建通行密钥请求可以。
-            if let AgentRequest::PasskeyBegin { request_id, .. } = &req {
-                if let (Some(session), Ok(request)) = (peer.browser_session, uuid::Uuid::parse_str(request_id)) {
-                    match request_extension_gate(st, session, request, false) {
-                        Ok(true) => {}
-                        Ok(false) => return AgentResponse::err("extension_gate_busy", "已有浏览器验证请求正在处理中，请完成或取消后重试"),
-                        Err(_) => return AgentResponse::err("auth_request_failed", "无法建立浏览器验证请求，请重试"),
-                    }
+            if let Some((session, request_id, _, deadline)) = &browser_passkey {
+                if Instant::now() >= *deadline {
+                    return AgentResponse::err("request_gone", "通行密钥请求已取消或过期");
+                }
+                match request_extension_gate(st, *session, *request_id, false) {
+                    Ok(true) => {}
+                    Ok(false) => return AgentResponse::err("extension_gate_busy", "已有浏览器验证请求正在处理中，请完成或取消后重试"),
+                    Err(_) => return AgentResponse::err("auth_request_failed", "无法建立浏览器验证请求，请重试"),
                 }
             }
             return AgentResponse::err(
@@ -634,7 +693,6 @@ async fn handle_request_inner(
             );
         }
     }
-    let bump_gate_activity = peer.from_native_host && req_requires_extension_gate(&req);
     if peer.from_app && (matches!(&req,
         AgentRequest::CredentialGet { .. } | AgentRequest::CredentialUpdate { .. } | AgentRequest::AppCredentialPasswordUpdate { .. } | AgentRequest::AppPasskey { complete: true, .. }
         | AgentRequest::AppAutofillLogin { expected_revision: Some(_), .. }
@@ -722,18 +780,48 @@ async fn handle_request_inner(
                 AgentResponse::ok(json!({"item":row}))
             }
         }
-        AgentRequest::AppPasskey { kind, origin, options, package_name, client_data_hash, complete, credential_id, linked_login_id } => {
+        AgentRequest::AppPasskey { kind, origin, options, package_name, client_data_hash, related_origins_document,
+            validate_only, complete, credential_id, linked_login_id } => {
             #[cfg(target_os = "android")]
             {
+                if validate_only && complete {
+                    return AgentResponse::err("bad_args", "通行密钥预校验不能同时提交凭据");
+                }
+                let related_origins = if let Some(document) = related_origins_document.as_deref() {
+                    // 浏览器的 UTF-8 解码器会移除开头的 BOM。
+                    let document = document.strip_prefix('\u{feff}').unwrap_or(document);
+                    let origins = serde_json::from_str::<Value>(document).ok()
+                        .and_then(|mut object| object.as_object_mut()?.remove("origins"))
+                        .and_then(|origins| serde_json::from_value::<Vec<String>>(origins).ok())
+                        .filter(|origins| !origins.is_empty());
+                    let Some(origins) = origins else {
+                        let rp_id = if kind == "create" { &options["rp"]["id"] } else { &options["rpId"] };
+                        return AgentResponse::err_with_details("related_origins_unavailable", "找不到可用的通行密钥关联来源声明",
+                            json!({"origin":origin,"rp_id":rp_id}));
+                    };
+                    origins
+                } else {
+                    Vec::new()
+                };
+                let request = match credpivot_core::passkey::Request::parse_android(
+                    &kind, &origin, &options, &package_name, client_data_hash.as_deref(), &related_origins,
+                ) {
+                    Ok(BrowserRequest::Authorized(request)) => request,
+                    Ok(BrowserRequest::OriginUnverified { origin, rp_id }) => {
+                        return AgentResponse::err_with_details("passkey_origin_unverified", "无法验证通行密钥请求的来源",
+                            json!({"origin":origin,"rp_id":rp_id}));
+                    }
+                    Err(_) => return AgentResponse::err("passkey_request", "通行密钥请求无效、来源未获授权或参数不受支持"),
+                };
+                if validate_only {
+                    return AgentResponse::ok(json!({"validated":true}));
+                }
                 let mut v = st.vault.lock().await;
                 if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
                 let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "vault locked"); };
-                let request = match credpivot_core::passkey::Request::parse_android(&kind, &origin, &options, &package_name, client_data_hash.as_deref()) {
-                    Ok(request) => request,
-                    Err(_) => return AgentResponse::err("passkey_request", "通行密钥请求无效或不受支持"),
-                };
                 let result = if complete {
-                    request.complete_in_partition(db.conn(), &credential_id, partition.unwrap_or(credpivot_core::partitions::PERSONAL), &linked_login_id)
+                    request.complete_in_partition(db.conn(), &credential_id,
+                        partition.unwrap_or(credpivot_core::partitions::PERSONAL), &linked_login_id, None)
                         // WebAuthn 结果不使用通用 credential 字段，避免附加本地分区名称后交给网站。
                         .map(|credential|json!({"result":credential}))
                 } else {
@@ -764,7 +852,7 @@ async fn handle_request_inner(
             }
             #[cfg(not(target_os = "android"))]
             {
-                let _ = (kind, origin, options, package_name, client_data_hash, complete, credential_id, linked_login_id);
+                let _ = (kind, origin, options, package_name, client_data_hash, related_origins_document, validate_only, complete, credential_id, linked_login_id);
                 AgentResponse::err("unsupported", "Android credential provider only")
             }
         }
@@ -880,24 +968,17 @@ async fn handle_request_inner(
                 Err(error) => AgentResponse::err("vault", error.to_string()),
             }
         }
-        AgentRequest::PasskeyBegin { request_id, kind, origin, options, suggested_linked_login_id, suggested_mfa_id } => {
-            let Some(session) = peer.browser_session.filter(|_|peer.from_native_host) else { return AgentResponse::err("forbidden","browser only"); };
-            if uuid::Uuid::parse_str(&request_id).is_err() { return AgentResponse::err("bad_args","invalid request id"); }
-            let request = match credpivot_core::passkey::Request::parse(&kind,&origin,&options) {
-                Ok(r) => r,
-                Err(_) => return AgentResponse::ok(json!({"state":"fallback"})),
+        AgentRequest::PasskeyBegin { request_id, related_origins, suggested_linked_login_id, suggested_mfa_id, .. } => {
+            let Some((session, _, request, deadline)) = browser_passkey else {
+                return AgentResponse::err("bad_args", "invalid passkey request");
             };
             let mut v = st.vault.lock().await;
-            v.passkey_requests.expire();
             let Some(db) = v.db.as_ref().filter(|_|v.unlocked) else { return AgentResponse::err("locked","vault locked"); };
             let candidates = match request.candidates(db.conn()) {
                 Ok(c) => c,
                 Err(_) => return AgentResponse::err("vault_error","读取通行密钥失败"),
             };
             if !request.create && candidates.is_empty() { return AgentResponse::ok(json!({"state":"fallback"})); }
-            if v.passkey_requests.0.contains_key(&request_id) || v.passkey_requests.0.len() >= 8 {
-                return AgentResponse::err("busy","已有通行密钥请求正在处理");
-            }
             let preferred = if request.create && !suggested_linked_login_id.is_empty() {
                 let selected_mfa = opt_nonempty(&suggested_mfa_id)
                     .map(|mfa| (suggested_linked_login_id.as_str(), mfa));
@@ -913,14 +994,24 @@ async fn handle_request_inner(
             let suggested_mfa_id = if preferred.is_some() && !suggested_mfa_id.is_empty() {
                 Some(suggested_mfa_id)
             } else { None };
-            v.passkey_requests.insert(request_id, request, session, preferred, suggested_mfa_id);
+            if Instant::now() >= deadline {
+                return AgentResponse::err("request_gone", "通行密钥请求已取消或过期");
+            }
+            if !v.passkey_requests.can_insert(&request_id) {
+                return AgentResponse::err("busy","已有通行密钥请求正在处理");
+            }
+            v.passkey_requests.insert(request_id, BrowserRequest::Authorized(request), session, preferred, suggested_mfa_id, None, deadline);
+            if !related_origins.is_empty() {
+                crate::diagnostics::debug("passkey", "related origin request pending approval");
+            }
             v.touch_activity();
             AgentResponse::ok(json!({"state":"pending"}))
         }
         AgentRequest::PasskeyPoll { request_id, origin } => {
             let mut v = st.vault.lock().await;
             v.passkey_requests.expire();
-            let Some(pending) = v.passkey_requests.0.get(&request_id).filter(|p|peer.from_native_host && Some(p.session) == peer.browser_session && p.request.origin == origin) else {
+            let Some(pending) = v.passkey_requests.0.get(&request_id).filter(|p|
+                peer.from_native_host && Some(p.session) == peer.browser_session && p.request.origin() == origin.as_str()) else {
                 return AgentResponse::err("request_gone","通行密钥请求已取消或过期");
             };
             if let Some(outcome) = pending.outcome.clone() {
@@ -931,25 +1022,34 @@ async fn handle_request_inner(
         AgentRequest::PasskeyCancel { request_id } => {
             let mut v = st.vault.lock().await;
             if v.passkey_requests.0.get(&request_id).is_some_and(|p|peer.from_native_host && Some(p.session) == peer.browser_session) {
-                v.passkey_requests.0.remove(&request_id);
+                v.passkey_requests.cancel(&request_id);
             }
             AgentResponse::ok(json!({"cancelled":true}))
         }
         AgentRequest::PasskeyRequestsPending { status_only } => {
             let mut v = st.vault.lock().await;
             v.passkey_requests.expire();
-            let Some(db) = v.db.as_ref().filter(|_|v.unlocked) else { return AgentResponse::ok(json!({"requests":[]})); };
-            let pending = v.passkey_requests.0.iter().filter(|(_,p)|p.outcome.is_none() && extension_gate_active(st, Some(p.session)));
+            let db = v.db.as_ref().filter(|_|v.unlocked);
+            let pending = v.passkey_requests.0.iter().filter(|(_,p)|p.outcome.is_none()
+                && (p.is_origin_warning() || (db.is_some() && extension_gate_active(st, Some(p.session)))));
             if status_only {
                 // 弹窗存活检查只依赖请求状态，不重复读取可选账号或凭据资料。
                 let ids: Vec<_> = pending.map(|(id,_)|id).collect();
                 return AgentResponse::ok(json!({"request_ids":ids}));
             }
             let requests: Vec<_> = pending.filter_map(|(id,p)| {
-                let c = p.request.candidates(db.conn()).ok()?;
-                let (logins, unavailable) = if p.request.create {
+                let request = match &p.request {
+                    BrowserRequest::Authorized(request) => request,
+                    BrowserRequest::OriginUnverified { origin, rp_id } => {
+                        return Some(json!({"id":id,"create":true,"origin":origin,"rp_id":rp_id,
+                            "origin_unverified":true,"origin_warning":p.origin_warning}));
+                    }
+                };
+                let db = db?;
+                let c = request.candidates(db.conn()).ok()?;
+                let (logins, unavailable) = if request.create {
                     let selected_mfa = p.preferred_linked_login_id.as_deref().zip(p.suggested_mfa_id.as_deref());
-                    match p.request.login_candidates_with_mfa(db.conn(), selected_mfa) {
+                    match request.login_candidates_with_mfa(db.conn(), selected_mfa) {
                         Ok(logins) => (logins, false),
                         Err(_) => {
                             crate::diagnostics::warn("passkey", "linked account list unavailable");
@@ -957,51 +1057,70 @@ async fn handle_request_inner(
                         }
                     }
                 } else { (Vec::new(), false) };
-                Some(json!({"id":id,"create":p.request.create,
-                    "origin":p.request.origin,"rp_id":p.request.rp_id,"username":p.request.username,
-                    "display_name":p.request.display_name,"candidates":c,"login_candidates":logins,
+                Some(json!({"id":id,"create":request.create,
+                    "origin":request.origin,"rp_id":request.rp_id,"username":request.username,
+                    "display_name":request.display_name,"candidates":c,"login_candidates":logins,
                     "login_candidates_unavailable":unavailable,
                     "preferred_linked_login_id":p.preferred_linked_login_id.clone().unwrap_or_default()}))
             }).collect();
             AgentResponse::ok(json!({"requests":requests}))
         }
-        AgentRequest::PasskeyResolve { request_id, approved, credential_id, use_browser, linked_login_id, partition_id } => {
+        AgentRequest::PasskeyResolve { request_id, approved, credential_id, use_browser, linked_login_id, partition_id, retry_origin } => {
             let mut v = st.vault.lock().await;
             v.passkey_requests.expire();
-            let Some(pending) = v.passkey_requests.0.get(&request_id).filter(|p|p.outcome.is_none() && extension_gate_active(st, Some(p.session))) else {
+            let Some(pending) = v.passkey_requests.0.get(&request_id).filter(|p|p.outcome.is_none()
+                && (p.is_origin_warning() || extension_gate_active(st, Some(p.session)))) else {
                 return AgentResponse::err("request_gone","通行密钥请求已取消或过期");
             };
-            let request = pending.request.clone();
-            let outcome = if use_browser { json!({"state":"fallback"}) }
+            let origin_warning = pending.is_origin_warning();
+            let deadline = pending.deadline;
+            let outcome = if retry_origin {
+                if approved || use_browser || pending.origin_warning != Some(OriginWarning::LookupFailed) {
+                    return AgentResponse::err("passkey_origin_not_retryable", "当前通行密钥请求无法重新校验");
+                }
+                json!({"state":"retry_origin"})
+            } else if use_browser {
+                let creating = !matches!(&pending.request, BrowserRequest::Authorized(request) if !request.create);
+                json!({"state":"fallback","wait_for_focus":creating})
+            }
             else if !approved { crate::passkey::rejected("NotAllowedError","用户取消了通行密钥操作") }
             else {
+                let BrowserRequest::Authorized(request) = &pending.request else {
+                    return AgentResponse::err("passkey_origin_unverified", "无法验证通行密钥请求的来源");
+                };
+                let request = request.clone();
                 if !v.unlocked || !v.authorize_sensitive_operation() { return AgentResponse::err("auth_required","请先验证身份"); }
                 let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked","vault locked"); };
-                if request.excluded(db.conn()).unwrap_or(true) {
+                let outcome = if request.excluded(db.conn()).unwrap_or(true) {
                     crate::passkey::rejected("InvalidStateError","此网站已经注册过该通行密钥")
                 } else {
+                    if Instant::now() >= deadline {
+                        return AgentResponse::err("request_gone", "通行密钥请求已取消或过期");
+                    }
                     let completed = if request.create && linked_login_id.is_empty() {
                         request.complete_in_partition(db.conn(), &credential_id,
-                            partition_id.as_deref().unwrap_or(credpivot_core::partitions::PERSONAL), &linked_login_id)
+                            partition_id.as_deref().unwrap_or(credpivot_core::partitions::PERSONAL), &linked_login_id, Some(deadline))
                     } else {
-                        request.complete(db.conn(), &credential_id, &linked_login_id)
+                        request.complete(db.conn(), &credential_id, &linked_login_id, Some(deadline))
                     };
                     match completed {
                         Ok(credential) => json!({"state":"done","credential":credential}),
+                        Err(_) if Instant::now() >= deadline => crate::passkey::rejected("NotAllowedError","通行密钥请求已超时"),
                         Err(_) => crate::passkey::rejected("UnknownError","通行密钥操作失败，请重试"),
                     }
+                };
+                if outcome.get("credential").is_some() {
+                    if request.create {
+                        crate::passkey_sites::queue_if_unset(&request.origin);
+                        v.data_revision = uuid::Uuid::new_v4().to_string();
+                        v.ssh_authorization.clear();
+                    }
+                    crate::diagnostics::info("passkey", if request.create { "credential created" } else { "assertion signed" });
                 }
+                outcome
             };
-            if outcome.get("credential").is_some() {
-                if request.create {
-                    crate::passkey_sites::queue_if_unset(&request.origin);
-                    v.data_revision = uuid::Uuid::new_v4().to_string();
-                    v.ssh_authorization.clear();
-                }
-                crate::diagnostics::info("passkey", if request.create { "credential created" } else { "assertion signed" });
-            }
             if let Some(pending) = v.passkey_requests.0.get_mut(&request_id) { pending.outcome = Some(outcome); }
-            v.touch_activity();
+            if !origin_warning { v.touch_activity(); }
             AgentResponse::ok(json!({"resolved":true}))
         }
         AgentRequest::SyncPolicyGet { location } => {

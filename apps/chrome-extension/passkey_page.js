@@ -7,6 +7,7 @@
   const originalCreate = container.create.bind(container);
   const originalGet = container.get.bind(container);
   const channel = "credpivot.passkey.v1";
+  const DELIVERY_GRACE_MS = 2000;
 
   function encode(value) {
     const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) :
@@ -53,12 +54,21 @@
       });
     }
     const value = Object.create(PublicKeyCredential.prototype);
-    // 不挂自有 toJSON：GitHub 等站点的 webauthn-json 会在 create/get 返回后赋值 toJSON；只读属性会抛 TypeError。
     Object.defineProperties(value, {
       id: {value: data.id, enumerable: true}, rawId: {value: decode(data.rawId), enumerable: true},
       type: {value: "public-key", enumerable: true}, response: {value: response, enumerable: true},
       authenticatorAttachment: {value: data.authenticatorAttachment, enumerable: true},
       getClientExtensionResults: {value: () => structuredClone(data.clientExtensionResults)},
+      // 原生方法需要浏览器内部状态；网站的 WebAuthn 库仍可覆盖此方法。
+      toJSON: {configurable: true, writable: true, value: () => {
+        const names = create
+          ? ["clientDataJSON", "attestationObject", "authenticatorData", "transports", "publicKey", "publicKeyAlgorithm"]
+          : ["clientDataJSON", "authenticatorData", "signature", "userHandle"];
+        const response = Object.fromEntries(names.filter((name) => fields[name] != null)
+          .map((name) => [name, structuredClone(fields[name])]));
+        return {id:data.id, rawId:data.rawId, type:"public-key", response,
+          authenticatorAttachment:data.authenticatorAttachment, clientExtensionResults:structuredClone(data.clientExtensionResults)};
+      }},
     });
     return value;
   }
@@ -75,7 +85,8 @@
       const ports = new MessageChannel();
       let finished = false;
       const requested = Number(options.publicKey.timeout);
-      const timeout = Number.isFinite(requested) && requested > 0 ? Math.min(120_000, requested) : 120_000;
+      const timeout = Number.isFinite(requested) && requested > 0 ? Math.floor(Math.min(120_000, requested)) : 120_000;
+      const deadlineMs = Date.now() + timeout;
       let timer;
       const cleanup = () => {
         clearTimeout(timer);
@@ -89,15 +100,21 @@
         cleanup();
         reject(new DOMException("WebAuthn request aborted or timed out", options.signal?.aborted ? "AbortError" : "NotAllowedError"));
       };
-      timer = setTimeout(abort, timeout);
+      // 原始期限仍发给 Agent。这里的余量只用来接收期限内已完成的凭据。
+      timer = setTimeout(abort, timeout + DELIVERY_GRACE_MS);
       options.signal?.addEventListener("abort", abort, {once: true});
       ports.port1.onmessage = (event) => {
         if (finished) return;
+        const now = Date.now();
+        if (now >= deadlineMs + DELIVERY_GRACE_MS || (now >= deadlineMs && !event.data?.credential)) {
+          abort();
+          return;
+        }
         finished = true;
         cleanup();
         resolve(event.data);
       };
-      window.postMessage({channel, kind: create ? "create" : "get", options: publicKey}, location.origin, [ports.port2]);
+      window.postMessage({channel, kind: create ? "create" : "get", options: publicKey, deadline_ms:deadlineMs}, location.origin, [ports.port2]);
     });
     if (options.signal?.aborted) throw new DOMException("WebAuthn request aborted", "AbortError");
     if (reply?.fallback) return original(options);

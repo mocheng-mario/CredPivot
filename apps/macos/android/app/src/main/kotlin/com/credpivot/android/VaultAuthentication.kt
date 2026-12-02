@@ -124,7 +124,7 @@ internal class VaultAuthentication(
     }
 
     /** 系统凭据请求先建立自己的会话，再沿用 App 的解锁策略，成功后继续原请求。 */
-    fun unlock(owner: String, mode: String, reason: String, callback: MethodChannel.Result) {
+    fun unlock(owner: String, mode: String, reason: String, callback: MethodChannel.Result, validateRequest: (() -> Unit)? = null) {
         work(object : MethodChannel.Result {
             override fun success(value: Any?) {
                 when (value) {
@@ -139,6 +139,7 @@ internal class VaultAuthentication(
             check(NativeAgent.initialize(activity.filesDir.absolutePath, activity.cacheDir.absolutePath) == 0)
             NativeAgent.claimUiSession(owner)
             if (NativeAgent.isRunning() != 1 && NativeAgent.start() != 0) throw AgentFailure("agent_start", "Agent 启动失败")
+            validateRequest?.invoke()
             restorePolicy()
             val state = status()
             if (mode != "password" && state.optBoolean("unlocked") && !state.optBoolean("master_password_required")) "unlocked" else "locked"

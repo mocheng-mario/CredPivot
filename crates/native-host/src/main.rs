@@ -188,6 +188,11 @@ fn map_extension_to_agent(
             kind: envelope["kind"].as_str().unwrap_or("").into(),
             origin: envelope["origin"].as_str().unwrap_or("").into(),
             options: envelope["options"].clone(),
+            deadline_ms: envelope["deadline_ms"].as_u64(),
+            related_origins: envelope.get("related_origins").cloned()
+                .map(serde_json::from_value).transpose()?.unwrap_or_default(),
+            show_origin_warning: envelope["show_origin_warning"] == true,
+            origin_lookup_retryable: envelope["origin_lookup_retryable"] == true,
             suggested_linked_login_id: envelope
                 .get("suggested_linked_login_id")
                 .and_then(|v| v.as_str())

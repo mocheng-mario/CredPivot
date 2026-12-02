@@ -8,6 +8,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -25,6 +27,21 @@ pub struct Request {
     appid: bool,
     client_data_hash: Option<[u8; 32]>,
     android_package: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum BrowserRequest {
+    Authorized(Request),
+    OriginUnverified { origin: String, rp_id: String },
+}
+
+impl BrowserRequest {
+    pub fn origin(&self) -> &str {
+        match self {
+            Self::Authorized(request) => &request.origin,
+            Self::OriginUnverified { origin, .. } => origin,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +71,34 @@ fn rp_id_matches_host(rp_id: &str, host: &str) -> bool {
             && psl::domain(rp_id.as_bytes()).is_some())
 }
 
+fn valid_related_rp_id(rp_id: &str) -> bool {
+    rp_id.len() <= 253
+        && url::Url::parse(&format!("https://{rp_id}")).is_ok_and(|url| url.domain() == Some(rp_id))
+        && psl::domain(rp_id.as_bytes()).is_some()
+}
+
+fn related_origin_allowed(origin: &url::Origin, related_origins: &[String]) -> bool {
+    // WebAuthn 按可注册域名中紧邻公共后缀的标签计数，例如 example.co.uk 的 example。
+    const MAX_REGISTRABLE_LABELS: usize = 5;
+    let mut labels = HashSet::<String>::new();
+    for allowed_origin in related_origins {
+        let Ok(url) = url::Url::parse(allowed_origin) else { continue };
+        let Some(label) = url.domain().and_then(psl::domain_str)
+            .and_then(|domain| domain.split_once('.').map(|(label, _)| label))
+        else { continue };
+        if labels.len() >= MAX_REGISTRABLE_LABELS && !labels.contains(label) {
+            continue;
+        }
+        if &url.origin() == origin {
+            return true;
+        }
+        if labels.len() < MAX_REGISTRABLE_LABELS {
+            labels.insert(label.to_owned());
+        }
+    }
+    false
+}
+
 fn bytes(value: &Value, max: usize) -> Result<Vec<u8>> {
     let input = value.as_str().ok_or_else(invalid)?;
     if input.len() > max * 2 {
@@ -68,6 +113,14 @@ fn bytes(value: &Value, max: usize) -> Result<Vec<u8>> {
 
 impl Request {
     pub fn parse(kind: &str, origin: &str, options: &Value) -> Result<Self> {
+        match Self::parse_browser(kind, origin, options, &[])? {
+            BrowserRequest::Authorized(request) => Ok(request),
+            BrowserRequest::OriginUnverified { .. } => Err(invalid()),
+        }
+    }
+
+    /// 关联来源声明必须由受信浏览器扩展从 RP 的 HTTPS 端点取得。
+    pub fn parse_browser(kind: &str, origin: &str, options: &Value, related_origins: &[String]) -> Result<BrowserRequest> {
         let create = match kind {
             "create" => true,
             "get" => false,
@@ -92,13 +145,23 @@ impl Request {
         } else {
             requested_rp.as_str().ok_or_else(invalid)?
         };
-        if !rp_id_matches_host(rp_id, host) {
-            return Err(invalid());
-        }
+        let origin_authorized = if rp_id_matches_host(rp_id, host) {
+            true
+        } else {
+            if !valid_related_rp_id(rp_id) {
+                return Err(invalid());
+            }
+            let authorized = related_origin_allowed(&url.origin(), related_origins);
+            if !authorized && !create {
+                return Err(invalid());
+            }
+            authorized
+        };
         let challenge = URL_SAFE_NO_PAD.encode(bytes(&options["challenge"], 1024)?);
+        // WebAuthn 把空算法列表视为允许 ES256 和 RS256。
         if create
             && !options["pubKeyCredParams"].as_array().is_some_and(|p| {
-                p.iter()
+                p.is_empty() || p.iter()
                     .any(|v| v["type"] == "public-key" && v["alg"] == -7)
             })
         {
@@ -167,7 +230,10 @@ impl Request {
         } else {
             (String::new(), String::new(), String::new())
         };
-        Ok(Self {
+        if !origin_authorized {
+            return Ok(BrowserRequest::OriginUnverified { origin: origin.into(), rp_id: rp_id.into() });
+        }
+        Ok(BrowserRequest::Authorized(Self {
             create,
             origin: origin.into(),
             rp_id: rp_id.into(),
@@ -180,30 +246,32 @@ impl Request {
             appid: !create && options["extensions"].get("appid").is_some(),
             client_data_hash: None,
             android_package: None,
-        })
+        }))
     }
 
     /// 仅供 Android App 的受保护系统提供方使用；签名和 Asset Links 由原生层先行验证。
     #[cfg(target_os = "android")]
-    pub fn parse_android(kind: &str, origin: &str, options: &Value, package: &str, client_hash: Option<&str>) -> Result<Self> {
+    pub fn parse_android(
+        kind: &str, origin: &str, options: &Value, package: &str, client_hash: Option<&str>, related_origins: &[String],
+    ) -> Result<BrowserRequest> {
         if package.is_empty() || package.len() > 255 || !package.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_') { return Err(invalid()); }
         let rp = if kind == "create" { options["rp"]["id"].as_str() } else { options["rpId"].as_str() }.ok_or_else(invalid)?;
-        let mut request = Self::parse(kind, &format!("https://{rp}"), options)?;
         if let Some(hash) = origin.strip_prefix("android:apk-key-hash:") {
             let decoded = URL_SAFE_NO_PAD.decode(hash).map_err(|_| invalid())?;
             if decoded.len() != 32 || URL_SAFE_NO_PAD.encode(&decoded) != hash || client_hash.is_some() { return Err(invalid()); }
+            let mut request = Self::parse(kind, &format!("https://{rp}"), options)?;
             request.android_package = Some(package.into());
-        } else {
-            let browser = Self::parse(kind, origin, options)?;
-            if browser.rp_id != request.rp_id { return Err(invalid()); }
-            // 浏览器可省略 hash，此时保留 None，交由响应生成逻辑计算并返回 clientDataJSON。
-            if let Some(hash) = client_hash {
-                let hash = URL_SAFE_NO_PAD.decode(hash).map_err(|_| invalid())?;
-                request.client_data_hash = Some(hash.try_into().map_err(|_| invalid())?);
-            }
+            request.origin = origin.into();
+            return Ok(BrowserRequest::Authorized(request));
         }
-        request.origin = origin.into();
-        Ok(request)
+        // HTTPS 来源和声明由受信 Android 凭据提供方传入，沿用桌面端的 PSL 和关联来源校验。
+        let mut parsed = Self::parse_browser(kind, origin, options, related_origins)?;
+        // 浏览器可省略 hash，此时由响应生成逻辑计算并返回 clientDataJSON。
+        if let (BrowserRequest::Authorized(request), Some(hash)) = (&mut parsed, client_hash) {
+            let hash = URL_SAFE_NO_PAD.decode(hash).map_err(|_| invalid())?;
+            request.client_data_hash = Some(hash.try_into().map_err(|_| invalid())?);
+        }
+        Ok(parsed)
     }
 
     pub fn candidates(&self, conn: &Connection) -> Result<Vec<Summary>> {
@@ -258,7 +326,7 @@ impl Request {
     }
 
     /// 仅在 App 对本次请求确认并完成身份验证后调用。
-    pub fn complete(&self, conn: &Connection, selected: &str, linked_login_id: &str) -> Result<Value> {
+    pub fn complete(&self, conn: &Connection, selected: &str, linked_login_id: &str, deadline: Option<Instant>) -> Result<Value> {
         let partition = if self.create {
             if linked_login_id.is_empty() { crate::partitions::PERSONAL.to_string() } else {
                 let login = crate::repo_m2::get_login_row(conn, linked_login_id)?;
@@ -267,10 +335,12 @@ impl Request {
         } else {
             conn.query_row("SELECT i.partition_id FROM passkey_credentials p JOIN items i ON i.id=p.item_id WHERE p.credential_id=?1 AND i.trashed=0", [selected], |r|r.get::<_,String>(0))?
         };
-        self.complete_in_partition(conn, selected, &partition, linked_login_id)
+        self.complete_in_partition(conn, selected, &partition, linked_login_id, deadline)
     }
 
-    pub fn complete_in_partition(&self, conn: &Connection, selected: &str, partition: &str, linked_login_id: &str) -> Result<Value> {
+    pub fn complete_in_partition(
+        &self, conn: &Connection, selected: &str, partition: &str, linked_login_id: &str, deadline: Option<Instant>,
+    ) -> Result<Value> {
         crate::partitions::require(conn, partition)?;
         let tx = conn.unchecked_transaction()?;
         let mut client_json = json!({"type":if self.create {"webauthn.create"} else {"webauthn.get"},
@@ -383,6 +453,9 @@ impl Request {
         };
         if self.create {
             crate::mark_restore_dirty(&tx)?;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(CoreError::format("通行密钥请求已超时"));
         }
         tx.commit()?;
         Ok(result)

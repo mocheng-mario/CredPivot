@@ -2021,20 +2021,38 @@ final class CredPivotPlatform: NSObject {
           let request = requests.first, let id = request["id"] as? String else { return }
     showingPasskeyAuthorization = true
     let create = request["create"] as? Bool == true
+    let originUnverified = create && (request["origin_unverified"] as? Bool == true)
+    let originWarning = request["origin_warning"] as? String ?? ""
+    let canRetryOrigin = originUnverified && originWarning == "lookup_failed"
     let origin = request["origin"] as? String ?? ""
+    let rpId = request["rp_id"] as? String ?? ""
     let candidates = request["candidates"] as? [[String: Any]] ?? []
     let alert = NSAlert()
-    alert.messageText = NativePresentation.tr(create ? NativePresentation.tr("passkey.authorization.createTitle") : NativePresentation.tr("passkey.authorization.loginTitle"))
-    let website = NativePresentation.tr("passkey.authorization.website", arguments: ["origin": origin])
-    let account = passkeyAccountLabel(request["username"] as? String ?? "", request["display_name"] as? String ?? "")
-    alert.informativeText = create
-      ? website + "\n" + NativePresentation.tr("passkey.authorization.createBody", arguments: ["account": account])
-      : website + "\n\n" + NativePresentation.tr("native.consumePasskeyAuthorization.text.item3")
+    alert.messageText = NativePresentation.tr(originUnverified ? "passkey.authorization.originUnverifiedTitle"
+      : (create ? "passkey.authorization.createTitle" : "passkey.authorization.loginTitle"))
+    var website = NativePresentation.tr("passkey.authorization.website", arguments: ["origin": origin])
+    if !rpId.isEmpty, URL(string: origin)?.host != rpId {
+      website += "\n" + NativePresentation.tr("passkey.authorization.relyingParty", arguments: ["rpId": rpId])
+    }
     let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 28), pullsDown: false)
     let partitionPicker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 380, height: 28), pullsDown: false)
     var accountButtons: [NSButton] = []
     var accountIds = [""]
-    if create {
+    if originUnverified {
+      alert.alertStyle = .warning
+      let message: String
+      switch originWarning {
+      case "lookup_failed":
+        message = "passkey.authorization.originLookupFailed"
+      case "not_authorized":
+        message = "passkey.authorization.originNotAuthorized"
+      default:
+        message = "passkey.authorization.originUnverifiedBody"
+      }
+      alert.informativeText = website + "\n\n" + NativePresentation.tr(message)
+    } else if create {
+      let account = passkeyAccountLabel(request["username"] as? String ?? "", request["display_name"] as? String ?? "")
+      alert.informativeText = website + "\n" + NativePresentation.tr("passkey.authorization.createBody", arguments: ["account": account])
       if request["login_candidates_unavailable"] as? Bool == true {
         alert.informativeText += "\n\n" + NativePresentation.tr("passkey.links.unavailable")
       }
@@ -2096,6 +2114,7 @@ final class CredPivotPlatform: NSObject {
       accessory.addSubview(partitionPicker)
       alert.accessoryView = accessory
     } else {
+      alert.informativeText = website + "\n\n" + NativePresentation.tr("native.consumePasskeyAuthorization.text.item3")
       for (index, candidate) in candidates.enumerated() {
         let label = passkeyAccountLabel(candidate["username"] as? String ?? "", candidate["display_name"] as? String ?? "")
         let partition = candidate["partition_name"] as? String ?? ""
@@ -2105,11 +2124,15 @@ final class CredPivotPlatform: NSObject {
       }
       alert.accessoryView = picker
     }
-    alert.addButton(withTitle: NativePresentation.tr(create ? NativePresentation.tr("passkey.authorization.save") : NativePresentation.tr("passkey.authorization.login")))
-    alert.addButton(withTitle: NativePresentation.tr("passkey.authorization.useBrowser"))
-    alert.addButton(withTitle: NativePresentation.tr("common.cancel"))
-    alert.buttons[1].keyEquivalent = ""
-    alert.buttons.last?.keyEquivalent = "\u{1b}"
+    if !originUnverified {
+      alert.addButton(withTitle: NativePresentation.tr(create ? "passkey.authorization.save" : "passkey.authorization.login"))
+    } else if canRetryOrigin {
+      alert.addButton(withTitle: NativePresentation.tr("passkey.authorization.retryOrigin"))
+    }
+    let skip = alert.addButton(withTitle: NativePresentation.tr(create ? "passkey.authorization.skip" : "passkey.authorization.useBrowser"))
+    skip.keyEquivalent = ""
+    let reject = alert.addButton(withTitle: NativePresentation.tr(create ? "common.deny" : "common.cancel"))
+    reject.keyEquivalent = "\u{1b}"
     // 取消、跳转、锁库后关闭失效确认窗；实际签名前 Agent 还会再次校验请求。
     let expiry = Timer(timeInterval: 0.5, repeats: true) { _ in
       guard let pending = LocalVaultUnlock.request(["type": "passkey_requests_pending", "status_only": true])?["request_ids"] as? [String],
@@ -2120,20 +2143,30 @@ final class CredPivotPlatform: NSObject {
       }
     }
     RunLoop.main.add(expiry, forMode: .modalPanel)
+    let previousApp = NSWorkspace.shared.frontmostApplication
     NSApp.activate(ignoringOtherApps: true)
     let decision = alert.runModal()
     expiry.invalidate()
+    let useBrowser = decision == (originUnverified && !canRetryOrigin ? .alertFirstButtonReturn : .alertSecondButtonReturn)
+    let retryOrigin = canRetryOrigin && decision == .alertFirstButtonReturn
+    if create, useBrowser || retryOrigin, NSApp.isActive, previousApp?.bundleIdentifier != Bundle.main.bundleIdentifier {
+      if #available(macOS 14.0, *) {
+        previousApp?.activate()
+      } else {
+        previousApp?.activate(options: [.activateIgnoringOtherApps])
+      }
+    }
     let selected = create ? accountIds[accountButtons.first(where: { $0.state == .on })?.tag ?? 0]
       : (picker.selectedItem?.representedObject as? String ?? "")
     let destination = partitionPicker.selectedItem?.representedObject as? String ?? "00000000-0000-4000-8000-000000000001"
     let complete: (Bool) -> Void = { [weak self] approved in
       let result = LocalVaultUnlock.request(["type": "passkey_resolve", "request_id": id, "partition_id": destination,
         "approved": approved, "credential_id": create ? "" : selected,
-        "linked_login_id": create ? selected : "", "use_browser": decision == .alertSecondButtonReturn])
+        "linked_login_id": create ? selected : "", "use_browser": useBrowser, "retry_origin": retryOrigin])
       if approved && result?["resolved"] as? Bool == true { self?.channel.invokeMethod("onVaultChanged", arguments: nil) }
       self?.showingPasskeyAuthorization = false
     }
-    guard decision == .alertFirstButtonReturn else { complete(false); return }
+    guard !originUnverified, decision == .alertFirstButtonReturn else { complete(false); return }
     // WebAuthn 的 UV 标志对应本次真实验证，不借用浏览器会话或敏感操作宽限期。
     TouchIdGate.shared.authenticateForExtensionGate(
       reason: NativePresentation.tr(create ? NativePresentation.tr("passkey.authorization.createReason") : NativePresentation.tr("passkey.authorization.loginReason")),

@@ -6992,9 +6992,76 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "passkey.authorization.originLookupFailed": {
+      "source": "读取关联来源声明失败。可以重新校验、通过其他方式继续，或拒绝本次请求。",
+      "translation": "读取关联来源声明失败。可以重新校验、通过其他方式继续，或拒绝本次请求。",
+      "description": "native: consumePasskeyAuthorization; text.",
+      "placeholders": {},
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "passkey.authorization.originNotAuthorized": {
+      "source": "通行密钥所属网站的声明未授权此发起网站。可以通过其他方式继续，或拒绝本次请求。",
+      "translation": "通行密钥所属网站的声明未授权此发起网站。可以通过其他方式继续，或拒绝本次请求。",
+      "description": "native: consumePasskeyAuthorization; text.",
+      "placeholders": {},
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "passkey.authorization.originUnverifiedBody": {
+      "source": "找不到可用的关联来源声明。可以通过其他方式继续，或拒绝本次请求。",
+      "translation": "找不到可用的关联来源声明。可以通过其他方式继续，或拒绝本次请求。",
+      "description": "native: consumePasskeyAuthorization; text.",
+      "placeholders": {},
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "passkey.authorization.originUnverifiedTitle": {
+      "source": "无法验证通行密钥请求来源",
+      "translation": "无法验证通行密钥请求来源",
+      "description": "native: consumePasskeyAuthorization; text.",
+      "placeholders": {},
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "passkey.authorization.relyingParty": {
+      "source": "通行密钥所属网站：{rpId}",
+      "translation": "通行密钥所属网站：{rpId}",
+      "description": "native: consumePasskeyAuthorization; text.",
+      "placeholders": {
+        "rpId": {
+          "description": "Value for rpId. Keep {rpId} unchanged."
+        }
+      },
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "passkey.authorization.retryOrigin": {
+      "source": "重新校验",
+      "translation": "重新校验",
+      "description": "native: consumePasskeyAuthorization; text.",
+      "placeholders": {},
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
     "passkey.authorization.save": {
-      "source": "保存到 CredPivot",
-      "translation": "保存到 CredPivot",
+      "source": "添加到 CredPivot",
+      "translation": "添加到 CredPivot",
+      "description": "native: consumePasskeyAuthorization; text.",
+      "placeholders": {},
+      "locations": [
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "passkey.authorization.skip": {
+      "source": "通过其他方式",
+      "translation": "通过其他方式",
       "description": "native: consumePasskeyAuthorization; text.",
       "placeholders": {},
       "locations": [
@@ -17419,6 +17486,27 @@
         "arg2": "Text",
         "arg3": "Text"
       },
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.passkeyOriginTarget": {
+      "source": "发起网页：{arg1}\n通行密钥所属网站：{arg2}",
+      "translation": "发起网页：{arg1}\n通行密钥所属网站：{arg2}",
+      "description": "Android system credential interface.",
+      "placeholders": {
+        "arg1": "Text",
+        "arg2": "Text"
+      },
+      "locations": [
+        "AndroidStrings.kt"
+      ]
+    },
+    "android.native.passkeyOriginTimeout": {
+      "source": "读取关联来源声明超时。可以通过其他方式继续，或拒绝本次请求。",
+      "translation": "读取关联来源声明超时。可以通过其他方式继续，或拒绝本次请求。",
+      "description": "Android system credential interface.",
+      "placeholders": {},
       "locations": [
         "AndroidStrings.kt"
       ]

@@ -4,7 +4,9 @@
   const documentToken = crypto.randomUUID();
   let active = null;
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
-    if (message?.type === "passkey_document_check") respond({document_token: documentToken});
+    if (message?.type === "passkey_document_check") {
+      respond({document_token: documentToken, focused: document.hasFocus()});
+    }
   });
   window.addEventListener("message", (event) => {
     if (event.source !== window || event.origin !== location.origin || event.data?.channel !== "credpivot.passkey.v1" ||
@@ -19,7 +21,7 @@
     const leave = () => cancel();
     window.addEventListener("pagehide", leave, {once:true});
     chrome.runtime.sendMessage({type:"passkey_request",request_id:requestId,document_token:documentToken,
-      kind:event.data.kind,options:event.data.options}).then((response) => {
+      kind:event.data.kind,options:event.data.options,deadline_ms:event.data.deadline_ms}).then((response) => {
       port.postMessage(response);
     }).catch(() => {
       port.postMessage({error:{name:"NotAllowedError",message:"CredPivot 插件连接中断，请刷新页面后重试"}});

@@ -37,6 +37,11 @@ internal class AndroidStrings(private val context: Context) {
             val key = when (resource) {
                 android.R.string.cancel -> "common.cancel"
                 android.R.string.ok -> "common.continue"
+                R.string.passkey_add -> "passkey.authorization.save"
+                R.string.passkey_use_other -> "passkey.authorization.skip"
+                R.string.passkey_reject -> "common.deny"
+                R.string.passkey_origin_unavailable -> "passkey.authorization.originUnverifiedBody"
+                R.string.passkey_origin_not_authorized -> "passkey.authorization.originNotAuthorized"
                 else -> "android.native.$name"
             }
             val translation = translations.optJSONObject(key)?.optString("translation").orEmpty()
