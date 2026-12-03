@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "CredPivot",
-  "version": "0.9.51",
+  "version": "0.9.53",
   "minimum_chrome_version": "121",
   "description": "Connects to CredPivot Mac App with fingerprint or in-app master password verification.",
   "permissions": ["nativeMessaging", "storage", "scripting", "tabs", "contextMenus", "alarms"],
+  "optional_permissions": ["privacy"],
   "host_permissions": ["<all_urls>"],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' https: data:"
