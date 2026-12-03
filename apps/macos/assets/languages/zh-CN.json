@@ -9795,9 +9795,9 @@
       ]
     },
     "vault.unlockTouchId.reconfigure": {
-      "source": "若指纹已变更或持续无法解锁，请使用主密码，在「设置 → 安全与解锁」重新配置 Touch ID 加密方式。",
-      "translation": "若指纹已变更或持续无法解锁，请使用主密码，在「设置 → 安全与解锁」重新配置 Touch ID 加密方式。",
-      "description": "Guide the user to reconfigure local unlock after a biometric change or repeated ML-KEM unlock failure.",
+      "source": "指纹配置已变更。请用主密码解锁，再到「安全中心 → Touch ID 加密方式」重新配置。",
+      "translation": "指纹配置已变更。请用主密码解锁，再到「安全中心 → Touch ID 加密方式」重新配置。",
+      "description": "Guide the user to reconfigure local unlock after a confirmed biometric enrollment change.",
       "placeholders": {},
       "locations": ["CredPivotPlatform.swift", "main.dart"]
     },
@@ -15687,35 +15687,49 @@
       "translation": "Touch ID 加密方式",
       "description": "Local Touch ID encryption setting and confirmation dialog title.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.standard": {
       "source": "标准加密",
       "translation": "标准加密",
       "description": "Name of the P-256 ECDH option for local unlock.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.quantum": {
       "source": "后量子加密",
       "translation": "后量子加密",
       "description": "Name of the ML-KEM-768 option for local unlock.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.requirements": {
       "source": "标准加密 · P-256 ECDH，需要 macOS 15 或更新版本和 Touch ID。\n后量子加密 · ML-KEM-768，需要 macOS 26 或更新版本、Touch ID 及支持该算法的安全隔区。",
       "translation": "标准加密 · P-256 ECDH，需要 macOS 15 或更新版本和 Touch ID。\n后量子加密 · ML-KEM-768，需要 macOS 26 或更新版本、Touch ID 及支持该算法的安全隔区。",
       "description": "Algorithm names and system requirements for the two options.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.reconfigure": {
       "source": "重新配置",
       "translation": "重新配置",
       "description": "Set up the currently selected local unlock algorithm again.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
+    },
+    "settings.security.touchIdEncryption.start": {
+      "source": "开始设置",
+      "translation": "开始设置",
+      "description": "Start verification and apply the selected Touch ID encryption method.",
+      "placeholders": {},
+      "locations": ["credentials_page.dart"]
+    },
+    "settings.security.touchIdEncryption.current": {
+      "source": "当前配置",
+      "translation": "当前配置",
+      "description": "Mark the Touch ID encryption method saved on this Mac.",
+      "placeholders": {},
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.verify": {
       "source": "请验证指纹以设置 CredPivot 的 Touch ID 加密方式",
@@ -15729,56 +15743,56 @@
       "translation": "验证主密码和 Touch ID 后生效。",
       "description": "Progress feedback while authorizing a key change.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.applied": {
       "source": "Touch ID 加密方式已生效。",
       "translation": "Touch ID 加密方式已生效。",
       "description": "The new key was verified and committed.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.unsupportedSystem": {
       "source": "当前系统不支持后量子加密。需要 macOS 26 或更新版本，原配置已保留。",
       "translation": "当前系统不支持后量子加密。需要 macOS 26 或更新版本，原配置已保留。",
       "description": "Decline a switch to ML-KEM-768 on macOS versions older than 26.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.unsupportedDevice": {
       "source": "当前设备的安全隔区不支持后量子加密。原配置已保留。",
       "translation": "当前设备的安全隔区不支持后量子加密。原配置已保留。",
       "description": "Decline the switch when the hardware lacks the required support.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.quantumUnavailable": {
       "source": "当前安全隔区未能创建受 Touch ID 保护的后量子密钥。原配置已保留。",
       "translation": "当前安全隔区未能创建受 Touch ID 保护的后量子密钥。原配置已保留。",
       "description": "The protected ML-KEM-768 key could not be created.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.biometryUnavailable": {
       "source": "Touch ID 当前不可用。原配置已保留。",
       "translation": "Touch ID 当前不可用。原配置已保留。",
       "description": "The user cannot currently authenticate using Touch ID.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.cancelled": {
       "source": "验证已取消或超时。原配置已保留。",
       "translation": "验证已取消或超时。原配置已保留。",
       "description": "The attempt was cancelled or timed out.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.security.touchIdEncryption.failed": {
       "source": "未能配置 Touch ID 加密。原配置已保留。",
       "translation": "未能配置 Touch ID 加密。原配置已保留。",
       "description": "The requested configuration could not be applied.",
       "placeholders": {},
-      "locations": ["settings_page.dart"]
+      "locations": ["credentials_page.dart"]
     },
     "settings.language.packActions": {
       "source": "语言包",

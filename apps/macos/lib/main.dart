@@ -1293,7 +1293,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
             active: _pageIndex == 2, busy: _busy,
             openExtensions: _pageIndex == 2 && _openPageSection);
       case 3:
-        return SecurityCenterTab(key: ValueKey(_status['vault_id']));
+        return SecurityCenterTab(key: ValueKey(_status['vault_id']), busy: _busy);
       case passwordGeneratorPageIndex:
         return const PasswordGeneratorPage();
       case vaultTransferPageIndex:

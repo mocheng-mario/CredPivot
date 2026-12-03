@@ -1389,12 +1389,18 @@ class _SshKeysPanelState extends State<_SshKeysPanel> {
 }
 
 class SecurityCenterTab extends StatelessWidget {
-  const SecurityCenterTab({super.key});
+  const SecurityCenterTab({super.key, this.busy = false});
+
+  final bool busy;
 
   @override
   Widget build(BuildContext context) => ListView(
     padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
     children: [
+      if (defaultTargetPlatform == TargetPlatform.macOS) ...[
+        _TouchIdEncryptionPanel(busy: busy),
+        const SizedBox(height: 16),
+      ],
       const CredentialSecurityReport(),
       if (defaultTargetPlatform != TargetPlatform.android) ...const [
         SizedBox(height: 16),
@@ -1402,4 +1408,173 @@ class SecurityCenterTab extends StatelessWidget {
       ],
     ],
   );
+}
+
+class _TouchIdEncryptionPanel extends StatefulWidget {
+  const _TouchIdEncryptionPanel({required this.busy});
+
+  final bool busy;
+
+  @override
+  State<_TouchIdEncryptionPanel> createState() => _TouchIdEncryptionPanelState();
+}
+
+class _TouchIdEncryptionPanelState extends State<_TouchIdEncryptionPanel> {
+  static const _schemes = {
+    'p256': 'settings.security.touchIdEncryption.standard',
+    'mlkem768': 'settings.security.touchIdEncryption.quantum',
+  };
+
+  Map<String, String> _encryption = {};
+  String? _selectedScheme;
+  String _message = '';
+  bool _loading = false;
+  bool _configuring = false;
+  bool get _busy => widget.busy || _loading || _configuring;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _message = '';
+    });
+    try {
+      final encryption = await AgentBridge.touchIdEncryptionStatus();
+      if (!mounted) return;
+      setState(() {
+        _encryption = encryption;
+        _selectedScheme = encryption['scheme'];
+      });
+    } catch (_) {
+      if (mounted) setState(() => _message = tr('settings.load.status'));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  String _resultMessage(String code) => tr(switch (code) {
+    'ok' => 'settings.security.touchIdEncryption.applied',
+    'unsupportedSystem' => 'settings.security.touchIdEncryption.unsupportedSystem',
+    'unsupportedDevice' => 'settings.security.touchIdEncryption.unsupportedDevice',
+    'quantumUnavailable' => 'settings.security.touchIdEncryption.quantumUnavailable',
+    'biometryUnavailable' => 'settings.security.touchIdEncryption.biometryUnavailable',
+    'wrongPassword' => 'vault.unlock.text.item2',
+    'cancelled' => 'settings.security.touchIdEncryption.cancelled',
+    _ => 'settings.security.touchIdEncryption.failed',
+  });
+
+  Future<void> _configure(String scheme) async {
+    if (_busy) return;
+    final blocker = _encryption['quantum_blocker'];
+    if (scheme == 'mlkem768' && blocker != null) {
+      setState(() => _message = _resultMessage(blocker));
+      return;
+    }
+    setState(() {
+      _configuring = true;
+      _message = '';
+    });
+    var password = '';
+    try {
+      final accepted = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+        title: const LText('settings.security.touchIdEncryption.label'),
+        content: TextField(
+          obscureText: true,
+          autofocus: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: InputDecoration(labelText: tr('auth.masterPassword.placeholder')),
+          onChanged: (value) => password = value,
+          onSubmitted: (value) { if (value.isNotEmpty) Navigator.pop(ctx, true); },
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
+          FilledButton(
+            onPressed: () { if (password.isNotEmpty) Navigator.pop(ctx, true); },
+            child: const LText('auth.verify'),
+          ),
+        ],
+      ));
+      if (accepted != true || !mounted) return;
+      final pending = AgentBridge.configureTouchIdEncryption(scheme, password);
+      password = '';
+      final result = await pending;
+      if (!mounted) return;
+      setState(() {
+        if (result == 'ok') {
+          _encryption = {..._encryption, 'scheme': scheme, 'configured_scheme': scheme};
+        }
+        _message = _resultMessage(result);
+      });
+    } catch (_) {
+      if (mounted) setState(() => _message = _resultMessage('failed'));
+    } finally {
+      password = '';
+      if (mounted) setState(() => _configuring = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = _selectedScheme;
+    final configured = _encryption['configured_scheme'];
+    final blocker = _encryption['quantum_blocker'];
+    final canChange = !_busy && _schemes.containsKey(_encryption['scheme']);
+    final message = _message.isEmpty && blocker != null ? _resultMessage(blocker) : _message;
+    return AppPanel(
+      title: 'settings.security.touchIdEncryption.label',
+      subtitle: 'settings.security.touchIdEncryption.requirements',
+      icon: Icons.fingerprint_rounded,
+      trailing: IconButton(
+        onPressed: _busy ? null : _load,
+        tooltip: tr('common.reload'),
+        icon: const Icon(Icons.refresh_rounded),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        RadioGroup<String>(
+          groupValue: selected,
+          onChanged: (value) {
+            if (!canChange || value == null) return;
+            setState(() {
+              _selectedScheme = value;
+              _message = '';
+            });
+          },
+          child: Column(children: [
+            for (final entry in _schemes.entries)
+              RadioListTile<String>(
+                value: entry.key,
+                enabled: canChange,
+                contentPadding: EdgeInsets.zero,
+                title: LText(entry.value),
+                secondary: configured == entry.key
+                    ? const LText('settings.security.touchIdEncryption.current')
+                    : null,
+              ),
+          ]),
+        ),
+        const SizedBox(height: 12),
+        FilledButton(
+          onPressed: canChange && selected != null ? () => _configure(selected) : null,
+          child: LText(selected == configured && configured != null
+              ? 'settings.security.touchIdEncryption.reconfigure'
+              : 'settings.security.touchIdEncryption.start'),
+        ),
+        if (_loading || _configuring || message.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          if (_loading)
+            const LinearProgressIndicator()
+          else if (_configuring)
+            const LText('settings.security.touchIdEncryption.verifying')
+          else
+            AppNotice(message),
+        ],
+      ]),
+    );
+  }
 }

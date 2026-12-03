@@ -55,18 +55,15 @@ class _SettingsPageState extends State<SettingsPage> {
   String _message = '';
   String _backupPath = '';
   String _sshMessage = '';
-  String _touchIdEncryptionMessage = '';
-  Map<String, String> _touchIdEncryption = {};
   bool? _sshConfigured;
   bool _loading = false;
   bool _saving = false;
   bool _restoringDefaults = false;
   bool _updatingSsh = false;
   bool _choosingGitTrust = false;
-  bool _configuringTouchIdEncryption = false;
   bool _dirty = false;
   bool get _busy => widget.busy || _loading || _saving ||
-      _restoringDefaults || _updatingSsh || _choosingGitTrust || _configuringTouchIdEncryption;
+      _restoringDefaults || _updatingSsh || _choosingGitTrust;
   bool get _isMacOS => defaultTargetPlatform == TargetPlatform.macOS;
   bool get _loginNeedsApply =>
       _login['supported'] == true &&
@@ -90,10 +87,8 @@ class _SettingsPageState extends State<SettingsPage> {
     'password_reminder_days',
   ];
   static const _touchIdCancelLimitKey = 'automatic_touch_id_cancel_limit';
-  static const _touchIdTerms = [
+  static const _touchIdCancelLimitTerms = [
     _touchIdCancelLimitKey, 'settings.security.touchIdCancelLimit', 'settings.security.touchIdCancelLimitHelp',
-    'settings.security.touchIdEncryption.label', 'settings.security.touchIdEncryption.standard',
-    'settings.security.touchIdEncryption.quantum', 'settings.security.touchIdEncryption.requirements',
   ];
 
   Iterable<String> get _visibleNumericKeys => [
@@ -169,7 +164,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final section = _sections[id]!;
     final terms = [
       ...section.terms,
-      if (id == 'security' && _isMacOS) ..._touchIdTerms,
+      if (id == 'security' && _isMacOS) ..._touchIdCancelLimitTerms,
     ];
     final text = [id, tr(section.title), for (final term in terms) ...[term, tr(term)]].join(' ').toLowerCase();
     return query.split(RegExp(r'\s+')).every(text.contains);
@@ -370,9 +365,6 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final payload = await AgentBridge.fetchAppSettings();
       final login = await AgentBridge.loginItemStatus();
-      final touchId = _isMacOS
-          ? await AgentBridge.touchIdEncryptionStatus().catchError((Object _) => <String, String>{})
-          : <String, String>{};
       await _refreshAppSource();
       await _refreshSshStatus();
       if (!mounted) return;
@@ -384,7 +376,6 @@ class _SettingsPageState extends State<SettingsPage> {
         _vaultPath = payload['vault_path']?.toString() ?? '';
         _warning = payload['warning']?.toString() ?? '';
         _login = login;
-        _touchIdEncryption = touchId;
         _dirty = false;
       });
     } catch (_) {
@@ -485,99 +476,6 @@ class _SettingsPageState extends State<SettingsPage> {
       await _refreshSshStatus();
       if (mounted) setState(() => _updatingSsh = false);
     }
-  }
-
-  String _touchIdEncryptionResult(String code) => tr(switch (code) {
-    'ok' => 'settings.security.touchIdEncryption.applied',
-    'unsupportedSystem' => 'settings.security.touchIdEncryption.unsupportedSystem',
-    'unsupportedDevice' => 'settings.security.touchIdEncryption.unsupportedDevice',
-    'quantumUnavailable' => 'settings.security.touchIdEncryption.quantumUnavailable',
-    'biometryUnavailable' => 'settings.security.touchIdEncryption.biometryUnavailable',
-    'wrongPassword' => 'vault.unlock.text.item2',
-    'cancelled' => 'settings.security.touchIdEncryption.cancelled',
-    _ => 'settings.security.touchIdEncryption.failed',
-  });
-
-  Future<void> _configureTouchIdEncryption(String scheme) async {
-    if (_busy) return;
-    final blocker = _touchIdEncryption['quantum_blocker'];
-    if (scheme == 'mlkem768' && blocker != null) {
-      setState(() => _touchIdEncryptionMessage = _touchIdEncryptionResult(blocker));
-      return;
-    }
-    setState(() {
-      _configuringTouchIdEncryption = true;
-      _touchIdEncryptionMessage = '';
-    });
-    var password = '';
-    try {
-      final accepted = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
-        title: const LText('settings.security.touchIdEncryption.label'),
-        content: TextField(
-          obscureText: true,
-          autofocus: true,
-          autocorrect: false,
-          enableSuggestions: false,
-          decoration: InputDecoration(labelText: tr('auth.masterPassword.placeholder')),
-          onChanged: (value) => password = value,
-          onSubmitted: (value) { if (value.isNotEmpty) Navigator.pop(ctx, true); },
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
-          FilledButton(
-            onPressed: () { if (password.isNotEmpty) Navigator.pop(ctx, true); },
-            child: const LText('auth.verify'),
-          ),
-        ],
-      ));
-      if (accepted != true || !mounted) return;
-      final pending = AgentBridge.configureTouchIdEncryption(scheme, password);
-      password = '';
-      final result = await pending;
-      if (!mounted) return;
-      setState(() {
-        if (result == 'ok') _touchIdEncryption = {..._touchIdEncryption, 'scheme': scheme};
-        _touchIdEncryptionMessage = _touchIdEncryptionResult(result);
-      });
-    } catch (_) {
-      if (mounted) setState(() => _touchIdEncryptionMessage = _touchIdEncryptionResult('failed'));
-    } finally {
-      password = '';
-      if (mounted) setState(() => _configuringTouchIdEncryption = false);
-    }
-  }
-
-  Widget _touchIdEncryptionRow() {
-    final selected = _touchIdEncryption['scheme'];
-    final blocker = _touchIdEncryption['quantum_blocker'];
-    return AppFieldRow(
-      label: tr('settings.security.touchIdEncryption.label'),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        DropdownButton<String>(
-          value: selected == 'p256' || selected == 'mlkem768' ? selected : null,
-          isExpanded: true,
-          items: const [
-            DropdownMenuItem(value: 'p256', child: LText('settings.security.touchIdEncryption.standard')),
-            DropdownMenuItem(value: 'mlkem768', child: LText('settings.security.touchIdEncryption.quantum')),
-          ],
-          onChanged: _busy || selected == null ? null : (value) {
-            if (value != null) _configureTouchIdEncryption(value);
-          },
-        ),
-        LText('settings.security.touchIdEncryption.requirements', style: Theme.of(context).textTheme.bodySmall),
-        if (selected != null && (selected == 'p256' || blocker == null))
-          TextButton(
-            onPressed: _busy ? null : () => _configureTouchIdEncryption(selected),
-            child: const LText('settings.security.touchIdEncryption.reconfigure'),
-          ),
-        if (_configuringTouchIdEncryption)
-          const LText('settings.security.touchIdEncryption.verifying')
-        else if (_touchIdEncryptionMessage.isNotEmpty)
-          Text(_touchIdEncryptionMessage)
-        else if (blocker != null)
-          Text(_touchIdEncryptionResult(blocker)),
-      ]),
-    );
   }
 
   Future<void> _restoreDefaults() async {
@@ -816,7 +714,6 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         ),
                       ),
-                      if (_isMacOS) _touchIdEncryptionRow(),
                       if (_isMacOS)
                         _number(_touchIdCancelLimitKey, tr('settings.security.touchIdCancelLimit'),
                             tr('settings.security.touchIdCancelLimitHelp'), tr('common.units.times'), 1, 20),

@@ -3119,8 +3119,12 @@ enum LocalVaultUnlock {
     let blocker = quantumBlocker()
     if let blocker { status["quantum_blocker"] = blocker.rawValue }
     let record = try? currentRecord()
-    let selected = record.flatMap { try? scheme(of: $0) } ?? (blocker == nil ? .quantum : .standard)
+    let recordedScheme = record.flatMap { try? scheme(of: $0) }
+    let selected = recordedScheme ?? (blocker == nil ? .quantum : .standard)
     status["scheme"] = selected.rawValue
+    if record?["binding"]?.isEmpty == false, let recordedScheme {
+      status["configured_scheme"] = recordedScheme.rawValue
+    }
     return status
   }
 
@@ -3504,10 +3508,7 @@ enum LocalVaultUnlock {
         }
         completion(ok)
       case .failure(let error):
-        if current {
-          if automatic { TouchIdGate.recordAutomaticPromptCancellation(error) }
-          if quantum && !TouchIdGate.isUserCancellation(error) { setupNoticeKey = reconfigurationNoticeKey }
-        }
+        if current && automatic { TouchIdGate.recordAutomaticPromptCancellation(error) }
         completion(false)
       }
     })
