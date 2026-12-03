@@ -1531,8 +1531,14 @@ async fn handle_request_inner(
                 Err(_) => AgentResponse::err("locked", "master password required"),
             }
         }
-        AgentRequest::UnlockLocal { material } => {
-            match st.vault.lock().await.unlock_local(material) {
+        AgentRequest::UnlockLocal { material, expected_lock_generation } => {
+            let mut vault = st.vault.lock().await;
+            if expected_lock_generation.is_some_and(|generation| {
+                generation != crate::paths::read_vault_lock_generation()
+            }) {
+                return AgentResponse::err("bad_unlock", "vault locked during local authentication");
+            }
+            match vault.unlock_local(material) {
                 Ok(()) => AgentResponse::ok(json!({ "unlocked": true })),
                 Err(_) => AgentResponse::err("bad_unlock", "local unlock unavailable; use master password"),
             }

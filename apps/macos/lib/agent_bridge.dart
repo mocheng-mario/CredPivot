@@ -269,6 +269,14 @@ class AgentBridge {
     return await _channel.invokeMethod<bool>(method) ?? false;
   }
 
+  static Future<Map<String, String>> touchIdEncryptionStatus() async =>
+      await _channel.invokeMapMethod<String, String>('touchIdEncryptionStatus') ?? {};
+
+  static Future<String> configureTouchIdEncryption(String scheme, String password) async =>
+      await _channel.invokeMethod<String>('configureTouchIdEncryption', {
+        'scheme': scheme, 'password': password,
+      }) ?? 'failed';
+
   /// 身份验证按用户配置限时复用，过期后优先 Touch ID、可回退主密码。
   static Future<bool> authenticateTouchId([String reason = 'agent.authenticateTouchId.reason']) async {
     return await _channel.invokeMethod<bool>('authenticateTouchId', reason) ?? false;

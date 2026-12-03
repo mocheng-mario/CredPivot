@@ -201,6 +201,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
       } else if (agentUnlocked && _lastVaultLockGen != 0 && gen != _lastVaultLockGen) {
         notifyVaultLocked();
       } else if (_status['master_password_required'] != payload['master_password_required'] ||
+          _status['local_unlock_configured'] != payload['local_unlock_configured'] ||
+          _status['local_unlock_reconfigure'] != payload['local_unlock_reconfigure'] ||
           _status['sync_host_name'] != payload['sync_host_name'] ||
           _status['vault_path'] != payload['vault_path'] ||
           _vaultExists != (payload['vault_exists'] == true)) {
@@ -796,20 +798,21 @@ class _VaultHomePageState extends State<VaultHomePage> {
     if (_busy) return;
     setState(() => _unlockMessage = '');
     await _run('Touch ID', () async {
-      final ok = await AgentBridge.unlockWithTouchId(automatic: automatic)
-          .timeout(const Duration(seconds: 120), onTimeout: () => false);
+      final ok = await AgentBridge.unlockWithTouchId(automatic: automatic);
       if (!ok) {
-        if (!mounted) return;
+        await _refreshStatus();
+        if (!mounted || _unlocked) return;
         setState(() {
           _showMasterPassword = true;
-          _unlockMessage = tr('vault.unlockTouchId.text');
+          if (_status['local_unlock_reconfigure'] != true) {
+            _unlockMessage = tr('vault.unlockTouchId.text');
+          }
         });
-        await _refreshStatus();
         return;
       }
       await _refreshStatus();
     });
-    if (mounted && !_unlocked && _unlockMessage.isEmpty) {
+    if (mounted && !_unlocked && _unlockMessage.isEmpty && _status['local_unlock_reconfigure'] != true) {
       setState(() {
         _showMasterPassword = true;
         _unlockMessage = tr('vault.unlockTouchId.text.item2');
@@ -1237,6 +1240,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
                   const SizedBox(height: 16),
                 ],
                 if (_operationMessage.isNotEmpty) _vaultOperationNotice(),
+                if (_status['local_unlock_reconfigure'] == true)
+                  AppNotice(_status['local_unlock_notice'].toString()),
                 if (_unlockMessage.isNotEmpty) AppNotice(_unlockMessage),
                 if (_needsMasterPassword) ...[
                   AppFieldRow(label: tr('vault.fields.masterPasswordLabel'), child: TextField(

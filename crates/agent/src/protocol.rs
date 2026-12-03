@@ -108,7 +108,11 @@ pub enum AgentRequest {
     UnlockPassword { password: String },
     LocalUnlockPolicySet { policy: crate::vault_session::LocalUnlockPolicy },
     LocalUnlockMaterial,
-    UnlockLocal { material: crate::vault_session::LocalUnlockMaterial },
+    UnlockLocal {
+        material: crate::vault_session::LocalUnlockMaterial,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_lock_generation: Option<u64>,
+    },
     VerifyMasterPassword { password: String },
     SensitiveAuthGrant,
     PasskeyBegin {

@@ -2388,7 +2388,7 @@ final class CredPivotPlatform: NSObject {
       let action = (requestObject?["action"] as? [String: Any])?["action"] as? String
       if ["status", "sync_status", "app_settings_get", "browser_mfa_pending"].contains(requestType) ||
          (requestType == "vault_manage" && action == "ssh_auth_log") {
-        let notice = LocalVaultUnlock.setupNotice
+        let noticeKey = LocalVaultUnlock.setupNoticeKey
         // 后台入口的解锁由对应请求协调，避免 Flutter 启动时再弹一次验证。
         let backgroundLaunch = AppDelegate.launchedForBrowser || AppDelegate.launchedForTerminal
         DispatchQueue.global(qos: .userInitiated).async {
@@ -2396,8 +2396,13 @@ final class CredPivotPlatform: NSObject {
           if requestType == "status", let responseData = response.data(using: .utf8),
              var object = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
              var payload = object["payload"] as? [String: Any] {
-            payload["local_unlock_configured"] = LocalVaultUnlock.configured
-            payload["local_unlock_notice"] = notice
+            let state = LocalVaultUnlock.configurationState
+            let reconfigureKey = LocalVaultUnlock.reconfigurationNoticeKey
+            let needsReconfiguration = state.biometryChanged || noticeKey == reconfigureKey
+            payload["local_unlock_configured"] = state.configured
+            payload["local_unlock_reconfigure"] = needsReconfiguration
+            let messageKey = needsReconfiguration ? reconfigureKey : noticeKey
+            payload["local_unlock_notice"] = messageKey.isEmpty ? "" : NativePresentation.tr(messageKey)
             payload["browser_background_launch"] = backgroundLaunch
             for (key, value) in AppPreferences.syncHostInfo(vaultId: payload["vault_id"] as? String ?? "") {
               payload[key] = value
@@ -2418,7 +2423,7 @@ final class CredPivotPlatform: NSObject {
             if let data = response.data(using: .utf8),
                let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                object["type"] as? String == "ok" {
-              if requestType == "vault_export_bundle" { _ = LocalVaultUnlock.persist(enroll: false) }
+              if requestType == "vault_export_bundle" { LocalVaultUnlock.persistPolicy() }
               if requestType == "vault_import_bundle" {
                 NativePresentation.reload()
                 self.applyInteractionSettings()
@@ -2431,6 +2436,7 @@ final class CredPivotPlatform: NSObject {
       }
       let previousSettings = requestObject?["type"] as? String == "app_settings_set" ? AppPreferences.settings() : nil
       var response = credpivotAgentRequestJsonString(json)
+      var refreshLocalUnlock = false
       if let data = json.data(using: .utf8),
          let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
          response.contains("\"type\":\"ok\"") {
@@ -2438,7 +2444,7 @@ final class CredPivotPlatform: NSObject {
         case "vault_create", "vault_create_from_template", "vault_create_at", "vault_security_rebuild":
           if request["type"] as? String == "vault_create_at", response.contains("\"active\":false") { break }
           Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.errors.localControlChanged") }
-          LocalVaultUnlock.enroll()
+          refreshLocalUnlock = true
           if request["type"] as? String == "vault_create_from_template" || request["template"] is [String: Any] {
             NativePresentation.reload()
             applyInteractionSettings()
@@ -2450,8 +2456,8 @@ final class CredPivotPlatform: NSObject {
           }
         case "vault_change_password", "vault_reset_recovery_key":
           Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.errors.localChanged") }
-          LocalVaultUnlock.enroll()
-        case "vault_export_ovb", "vault_export_json": _ = LocalVaultUnlock.persist(enroll: false)
+          refreshLocalUnlock = true
+        case "vault_export_ovb", "vault_export_json": LocalVaultUnlock.persistPolicy()
         case "vault_open_dir":
           LocalVaultUnlock.invalidate()
           Task { @MainActor in CredPivotWebDAV.shared.cancel() }
@@ -2459,7 +2465,7 @@ final class CredPivotPlatform: NSObject {
           if let data = response.data(using:.utf8),
              let object = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
              let payload = object["payload"] as? [String:Any], payload["vault_switched"] as? Bool == true {
-            LocalVaultUnlock.enroll()
+            refreshLocalUnlock = true
           }
         case "app_settings_set":
           var notices: [String] = []
@@ -2482,7 +2488,12 @@ final class CredPivotPlatform: NSObject {
         default: break
         }
       }
-      result(response)
+      if refreshLocalUnlock {
+        let reply = response
+        LocalVaultUnlock.enroll(allowBiometricPrompt: requestType != "sync_apply") { result(reply) }
+      } else {
+        result(response)
+      }
     case "lockVault":
       TouchIdGate.invalidateInFlightAuthentication()
       _ = credpivotAgentRequestJsonString(#"{"type":"lock"}"#)
@@ -2493,7 +2504,16 @@ final class CredPivotPlatform: NSObject {
         result(false)
         return
       }
-      result(LocalVaultUnlock.unlockPassword(password))
+      LocalVaultUnlock.unlockPassword(password) { result($0) }
+    case "touchIdEncryptionStatus":
+      result(LocalVaultUnlock.encryptionStatus())
+    case "configureTouchIdEncryption":
+      guard let args = call.arguments as? [String: String], let scheme = args["scheme"],
+            let password = args["password"] else {
+        result("failed")
+        return
+      }
+      LocalVaultUnlock.configureEncryption(scheme, password: password) { result($0) }
     case "authenticateTouchId":
       let reason = (call.arguments as? String) ?? NativePresentation.tr("agent.authenticateTouchId.reason")
       TouchIdGate.shared.authenticateSensitiveOperation(reason: reason) { ok in
@@ -2948,16 +2968,30 @@ enum AppPreferences {
 // MARK: - 本机解锁（Secure Enclave + 登录钥匙串，不依赖共享钥匙串 entitlement）
 
 enum LocalVaultUnlock {
+  private enum Scheme: String {
+    case standard = "p256"
+    case quantum = "mlkem768"
+  }
+
+  private enum Failure: String, Error {
+    case unsupportedSystem, unsupportedDevice, biometryUnavailable, quantumUnavailable
+    case wrongPassword, cancelled, failed
+  }
+
   private static let service = AppDelegate.keychainService("com.credpivot.macos.local-unlock.v1")
   private static let materialAccount = "encrypted-vmk"
   private static let policyAccount = "verification-policy"
-  private(set) static var setupNotice = ""
+  private static let quantumKeyPrefix = "mlkem-key-"
+  private static let biometryStatePrefix = "\(ProcessInfo.processInfo.operatingSystemVersion.majorVersion):"
+  static let reconfigurationNoticeKey = "vault.unlockTouchId.reconfigure"
+  private(set) static var setupNoticeKey = ""
 
   static func clearMaterial() {
+    TouchIdGate.invalidateInFlightAuthentication()
     let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service, kSecUseDataProtectionKeychain as String: false]
     SecItemDelete(query as CFDictionary)
-    setupNotice = ""
+    setupNoticeKey = ""
     // Debug 只清除自己的钥匙串记录，避免扫描 Release 仍在用的硬件密钥。
     guard !AppDelegate.isDebugBuild else { return }
     // dataRepresentation 只是引用。安全芯片里的密钥要按本应用能访问的 Secure Enclave 项删除。
@@ -2965,16 +2999,6 @@ enum LocalVaultUnlock {
       kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
       kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave]
     SecItemDelete(enclave as CFDictionary)
-  }
-
-  static func enroll() {
-    if persist(enroll: true) {
-      setupNotice = ""
-    } else {
-      _ = SecItemDelete(query(materialAccount) as CFDictionary)
-      _ = SecItemDelete(query(policyAccount) as CFDictionary)
-      setupNotice = NativePresentation.tr("native.enroll.text")
-    }
   }
 
   static func request(_ body: [String: Any]) -> [String: Any]? {
@@ -2997,18 +3021,19 @@ enum LocalVaultUnlock {
      kSecUseDataProtectionKeychain as String: false]
   }
 
-  private static func read(_ account: String, allowPrompt: Bool = true) -> Data? {
+  private static func read(_ account: String, allowPrompt: Bool = false) throws -> Data? {
     var q = query(account)
     q[kSecReturnData as String] = true
     q[kSecMatchLimit as String] = kSecMatchLimitOne
-    if !allowPrompt {
-      let context = LAContext()
-      context.interactionNotAllowed = true
-      q[kSecUseAuthenticationContext as String] = context
-    }
+    let context = LAContext()
+    context.interactionNotAllowed = !allowPrompt
+    defer { context.invalidate() }
+    q[kSecUseAuthenticationContext as String] = context
     var item: CFTypeRef?
-    guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess else { return nil }
-    return item as? Data
+    let status = SecItemCopyMatching(q as CFDictionary, &item)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let data = item as? Data else { throw Failure.failed }
+    return data
   }
 
   private static func write(_ account: String, data: Data) -> Bool {
@@ -3021,126 +3046,471 @@ enum LocalVaultUnlock {
     return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
   }
 
-  static var configured: Bool { read(materialAccount, allowPrompt: false) != nil }
+  private static func currentRecord(allowPrompt: Bool = false) throws -> [String: String]? {
+    guard let data = try read(materialAccount, allowPrompt: allowPrompt) else { return nil }
+    return try JSONDecoder().decode([String: String].self, from: data)
+  }
+
+  private static func scheme(of record: [String: String]) throws -> Scheme {
+    if record.count == 1, let selection = record["selection"].flatMap(Scheme.init(rawValue:)) { return selection }
+    if record["version"] == "2", record["algorithm_suite"] == Scheme.quantum.rawValue { return .quantum }
+    // 旧记录没有版本字段，按原字段和原 KDF 读取。
+    if record["version"] == nil, record["algorithm_suite"] == nil,
+       record["enclave_key"] != nil, record["ephemeral_public_key"] != nil { return .standard }
+    throw Failure.failed
+  }
+
+  private static func quantumKeyAccount(for record: [String: String]) -> String? {
+    guard (try? scheme(of: record)) == .quantum, let id = record["key_id"],
+          UUID(uuidString: id)?.uuidString == id else { return nil }
+    return quantumKeyPrefix + id
+  }
+
+  private static func removeUncommittedQuantumKey(_ record: [String: String]) {
+    if let account = quantumKeyAccount(for: record) { SecItemDelete(query(account) as CFDictionary) }
+  }
+
+  private static func quantumBlocker() -> Failure? {
+    guard #available(macOS 26.0, *) else { return .unsupportedSystem }
+    return SecureEnclave.isAvailable ? nil : .unsupportedDevice
+  }
+
+  private static func readyForBiometrics() -> Bool {
+    let context = LAContext()
+    defer { context.invalidate() }
+    return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) &&
+      context.biometryType == .touchID
+  }
+
+  private static func usableRecord(_ record: [String: String]) -> Bool {
+    guard record["binding"]?.isEmpty == false, let selected = try? scheme(of: record) else { return false }
+    if selected == .standard { return true }
+    guard quantumBlocker() == nil, let account = quantumKeyAccount(for: record) else { return false }
+    return (try? read(account)) != nil
+  }
+
+  private static func quantumBiometryChanged(_ record: [String: String]) -> Bool {
+    // 系统大版本升级也可能改变摘要，更新后由实际解封装重新确认。
+    guard (try? scheme(of: record)) == .quantum, let enrolled = record["biometry_state"],
+          enrolled.hasPrefix(biometryStatePrefix) else { return false }
+    let context = LAContext()
+    defer { context.invalidate() }
+    if let current = biometryState(in: context) { return current != enrolled }
+    var error: NSError?
+    _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+    return error?.domain == LAError.errorDomain && error?.code == LAError.Code.biometryNotEnrolled.rawValue
+  }
+
+  private static func biometryState(in context: LAContext) -> String? {
+    context.domainState.biometry.stateHash.map { biometryStatePrefix + $0.base64EncodedString() }
+  }
+
+  static var configurationState: (configured: Bool, biometryChanged: Bool) {
+    guard let record = try? currentRecord(), usableRecord(record), let policy = storedPolicy(),
+          policy["binding"] as? String == record["binding"] else { return (false, false) }
+    let changed = quantumBiometryChanged(record)
+    return (!changed, changed)
+  }
+
+  static var configured: Bool { configurationState.configured }
+
+  static func encryptionStatus() -> [String: String] {
+    var status: [String: String] = [:]
+    let blocker = quantumBlocker()
+    if let blocker { status["quantum_blocker"] = blocker.rawValue }
+    let record = try? currentRecord()
+    let selected = record.flatMap { try? scheme(of: $0) } ?? (blocker == nil ? .quantum : .standard)
+    status["scheme"] = selected.rawValue
+    return status
+  }
+
+  private static func storedPolicy() -> [String: Any]? {
+    guard let data = try? read(policyAccount) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+  }
+
+  private static func removeQuantumKeys(except account: String?) {
+    var q = query(materialAccount)
+    q.removeValue(forKey: kSecAttrAccount as String)
+    q[kSecReturnAttributes as String] = true
+    q[kSecMatchLimit as String] = kSecMatchLimitAll
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    defer { context.invalidate() }
+    q[kSecUseAuthenticationContext as String] = context
+    var items: CFTypeRef?
+    guard SecItemCopyMatching(q as CFDictionary, &items) == errSecSuccess,
+          let entries = items as? [[String: Any]] else { return }
+    for entry in entries {
+      guard let name = entry[kSecAttrAccount as String] as? String, name != account,
+            name.hasPrefix(quantumKeyPrefix),
+            UUID(uuidString: String(name.dropFirst(quantumKeyPrefix.count))) != nil else { continue }
+      SecItemDelete(query(name) as CFDictionary)
+    }
+  }
 
   static func restorePolicy() {
+    do {
+      // 重启后清理未提交或已被替换的密钥。读取出错时保留现有项。
+      if let record = try currentRecord() {
+        let selected = try scheme(of: record)
+        let account = quantumKeyAccount(for: record)
+        if selected == .standard || account != nil || record["selection"] != nil {
+          removeQuantumKeys(except: account)
+        }
+      } else {
+        removeQuantumKeys(except: nil)
+      }
+    } catch {
+      // 原记录无法读取，无法判断哪些密钥可以删除。
+    }
     if request(["type": "status"])?["unlocked"] as? Bool == true { return }
-    guard let data = read(policyAccount, allowPrompt: false),
-          let policy = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+    guard let policy = storedPolicy() else { return }
     _ = request(["type": "local_unlock_policy_set", "policy": policy])
   }
 
   static func invalidate() {
-    _ = SecItemDelete(query(materialAccount) as CFDictionary)
+    TouchIdGate.invalidateInFlightAuthentication()
+    if let record = try? currentRecord(), let scheme = try? scheme(of: record),
+       let preference = try? JSONEncoder().encode(["selection": scheme.rawValue]),
+       write(materialAccount, data: preference) {
+      removeQuantumKeys(except: nil)
+    }
     _ = SecItemDelete(query(policyAccount) as CFDictionary)
     _ = request(["type": "local_unlock_policy_set", "policy": ["binding": "", "last_master_ms": 0, "last_unlock_ms": 0]])
+    setupNoticeKey = ""
   }
 
   @discardableResult
-  static func persist(enroll: Bool) -> Bool {
+  static func persistPolicy() -> Bool {
     guard let material = request(["type": "local_unlock_material"])?["material"] as? [String: Any],
-          let policy = material["policy"] as? [String: Any],
-          let binding = policy["binding"] as? String,
-          let policyData = try? JSONSerialization.data(withJSONObject: policy) else { return false }
-    if enroll {
-      guard SecureEnclave.isAvailable,
-            let encoded = material["vmk"] as? String,
-            var vmk = Data(base64Encoded: encoded),
-            let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                                        [.privateKeyUsage, .biometryCurrentSet], nil) else { return false }
-      defer { vmk.resetBytes(in: 0..<vmk.count) }
-      do {
-        // 临时 Secure Enclave 密钥的 dataRepresentation 是硬件封装数据，不是私钥。
-        // 加密只用其公钥；解密必须由同一设备、同一指纹集合完成私钥运算。
-        let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
-        let ephemeral = P256.KeyAgreement.PrivateKey()
-        let secret = try ephemeral.sharedSecretFromKeyAgreement(with: enclave.publicKey)
-        let aad = Data(binding.utf8)
-        let key = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: aad,
-                                                sharedInfo: Data("CredPivot local unlock v1".utf8), outputByteCount: 32)
-        let sealed = try AES.GCM.seal(vmk, using: key, authenticating: aad)
-        guard let combined = sealed.combined else { return false }
-        let record: [String: Any] = ["enclave_key": enclave.dataRepresentation.base64EncodedString(),
-                                    "ephemeral_public_key": ephemeral.publicKey.x963Representation.base64EncodedString(),
-                                    "sealed_vmk": combined.base64EncodedString(), "binding": binding]
-        let recordData = try JSONSerialization.data(withJSONObject: record)
-        guard write(materialAccount, data: recordData) else { return false }
-      } catch { return false }
+          let policy = material["policy"] as? [String: Any] else { return false }
+    return savePolicy(policy)
+  }
+
+  private static func savePolicy(_ policy: [String: Any]) -> Bool {
+    guard let data = try? JSONSerialization.data(withJSONObject: policy) else { return false }
+    return write(policyAccount, data: data)
+  }
+
+  private static func p256WrappingKey(_ secret: SharedSecret, aad: Data) -> SymmetricKey {
+    secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: aad,
+                                  sharedInfo: Data("CredPivot local unlock v1".utf8), outputByteCount: 32)
+  }
+
+  private static func quantumContext(binding: String, id: String, encapsulated: Data) -> Data {
+    // binding 已包含保险库、控制配置和主密码槽。固定长度的 ID 同时标识本机槽和密钥。
+    var aad = Data("CredPivot local unlock v2\0ML-KEM-768/HKDF-SHA256/AES-256-GCM\0".utf8)
+    let bindingData = Data(binding.utf8)
+    var length = UInt64(bindingData.count).bigEndian
+    withUnsafeBytes(of: &length) { aad.append(contentsOf: $0) }
+    aad.append(bindingData)
+    aad.append(contentsOf: id.utf8)
+    aad.append(contentsOf: SHA256.hash(data: encapsulated))
+    return aad
+  }
+
+  @available(macOS 26.0, *)
+  private static func sealQuantum(_ vmk: Data, binding: String, access: SecAccessControl) throws -> [String: String] {
+    let creation = LAContext()
+    creation.interactionNotAllowed = true
+    defer { creation.invalidate() }
+    let enclave: SecureEnclave.MLKEM768.PrivateKey
+    do {
+      enclave = try SecureEnclave.MLKEM768.PrivateKey(accessControl: access, authenticationContext: creation)
+    } catch {
+      let failure = error as NSError
+      if failure.domain == NSOSStatusErrorDomain && failure.code == Int(errSecUnimplemented) {
+        throw Failure.unsupportedDevice
+      }
+      throw Failure.quantumUnavailable
     }
-    return write(policyAccount, data: policyData)
+    let encapsulation = try enclave.publicKey.encapsulate()
+    let id = UUID().uuidString
+    let salt = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+    let aad = quantumContext(binding: binding, id: id, encapsulated: encapsulation.encapsulated)
+    let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: encapsulation.sharedSecret, salt: salt, info: aad, outputByteCount: 32)
+    let sealed = try AES.GCM.seal(vmk, using: key, authenticating: aad)
+    guard let combined = sealed.combined,
+          write(quantumKeyPrefix + id, data: enclave.dataRepresentation) else { throw Failure.failed }
+    return ["version": "2", "algorithm_suite": Scheme.quantum.rawValue, "binding": binding,
+            "key_id": id, "kem_encapsulated": encapsulation.encapsulated.base64EncodedString(),
+            "kdf_salt": salt.base64EncodedString(), "sealed_vmk": combined.base64EncodedString()]
   }
 
-  static func unlockPassword(_ password: String) -> Bool {
-    TouchIdGate.invalidateInFlightAuthentication()
-    guard request(["type": "unlock_password", "password": password])?["unlocked"] as? Bool == true else { return false }
+  private static func sealStandard(_ vmk: Data, binding: String, access: SecAccessControl) throws -> [String: String] {
+    let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access)
+    let ephemeral = P256.KeyAgreement.PrivateKey()
+    let secret = try ephemeral.sharedSecretFromKeyAgreement(with: enclave.publicKey)
+    let aad = Data(binding.utf8)
+    let sealed = try AES.GCM.seal(vmk, using: p256WrappingKey(secret, aad: aad), authenticating: aad)
+    guard let combined = sealed.combined else { throw Failure.failed }
+    return ["enclave_key": enclave.dataRepresentation.base64EncodedString(),
+            "ephemeral_public_key": ephemeral.publicKey.x963Representation.base64EncodedString(),
+            "sealed_vmk": combined.base64EncodedString(), "binding": binding]
+  }
+
+  private static func open(_ record: [String: String], context: LAContext) throws -> Data {
+    guard let binding = record["binding"], !binding.isEmpty,
+          let sealed = record["sealed_vmk"].flatMap({ Data(base64Encoded: $0) }), sealed.count == 60 else {
+      throw Failure.failed
+    }
+    let box = try AES.GCM.SealedBox(combined: sealed)
+    switch try scheme(of: record) {
+    case .standard:
+      guard let enclaveData = record["enclave_key"].flatMap({ Data(base64Encoded: $0) }),
+            let publicData = record["ephemeral_public_key"].flatMap({ Data(base64Encoded: $0) }),
+            publicData.count == 65 else { throw Failure.failed }
+      let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: enclaveData,
+                                                                  authenticationContext: context)
+      let publicKey = try P256.KeyAgreement.PublicKey(x963Representation: publicData)
+      let secret = try enclave.sharedSecretFromKeyAgreement(with: publicKey)
+      let aad = Data(binding.utf8)
+      return try AES.GCM.open(box, using: p256WrappingKey(secret, aad: aad), authenticating: aad)
+    case .quantum:
+      guard #available(macOS 26.0, *), let id = record["key_id"],
+            let account = quantumKeyAccount(for: record), let enclaveData = try read(account),
+            let encapsulated = record["kem_encapsulated"].flatMap({ Data(base64Encoded: $0) }), encapsulated.count == 1088,
+            let salt = record["kdf_salt"].flatMap({ Data(base64Encoded: $0) }), salt.count == 32 else {
+        throw Failure.failed
+      }
+      let enclave = try SecureEnclave.MLKEM768.PrivateKey(dataRepresentation: enclaveData, authenticationContext: context)
+      let secret = try enclave.decapsulate(encapsulated)
+      let aad = quantumContext(binding: binding, id: id, encapsulated: encapsulated)
+      let key = HKDF<SHA256>.deriveKey(inputKeyMaterial: secret, salt: salt, info: aad, outputByteCount: 32)
+      return try AES.GCM.open(box, using: key, authenticating: aad)
+    }
+  }
+
+  private static func biometricOperation<T>(reason: String, work: @escaping (LAContext) throws -> T,
+                                            discardLateResult: @escaping (T) -> Void = { _ in },
+                                            completion: @escaping (Result<T, Error>, Bool) -> Void) {
+    let context = LAContext()
+    context.localizedReason = NativePresentation.tr(reason)
+    context.localizedFallbackTitle = ""
+    context.touchIDAuthenticationAllowableReuseDuration = 0
+    let epoch = TouchIdGate.beginAuthentication(context: context)
+    let deadline = DispatchTime.now() + .seconds(120)
+    // 超时与系统回调都在主线程完成，超时后的结果只做清理。
+    var reply: ((Result<T, Error>, Bool) -> Void)? = completion
+    let timeout = DispatchWorkItem {
+      guard let send = reply else { return }
+      reply = nil
+      if TouchIdGate.isAuthenticating && TouchIdGate.authenticationEpoch == epoch {
+        TouchIdGate.invalidateInFlightAuthentication()
+      }
+      send(.failure(Failure.cancelled), false)
+    }
+    DispatchQueue.main.asyncAfter(deadline: deadline, execute: timeout)
+    DispatchQueue.global(qos: .userInitiated).async {
+      let outcome = Result { try work(context) }
+      DispatchQueue.main.async {
+        guard let send = reply else {
+          if case .success(let value) = outcome { discardLateResult(value) }
+          return
+        }
+        reply = nil
+        timeout.cancel()
+        let current = TouchIdGate.endAuthentication(epoch) && DispatchTime.now() < deadline
+        context.invalidate()
+        send(outcome, current)
+      }
+    }
+  }
+
+  private static func enroll(as requested: Scheme?, allowBiometricPrompt: Bool = true,
+                             completion: @escaping (Failure?) -> Void) {
+    guard !TouchIdGate.isAuthenticating,
+          let generation = request(["type": "status"])?["vault_lock_generation"] as? NSNumber,
+          let material = request(["type": "local_unlock_material"])?["material"] as? [String: Any],
+          let policy = material["policy"] as? [String: Any],
+          let binding = policy["binding"] as? String, !binding.isEmpty,
+          let encoded = material["vmk"] as? String else { completion(.failed); return }
+    let previous: [String: String]?
+    let selected: Scheme
+    do {
+      if let requested {
+        previous = nil
+        selected = requested
+      } else {
+        previous = try currentRecord(allowPrompt: allowBiometricPrompt)
+        if let previous { selected = try scheme(of: previous) }
+        else { selected = quantumBlocker() == nil ? .quantum : .standard }
+      }
+    } catch { completion(.failed); return }
+    if selected == .quantum, let blocker = quantumBlocker() { completion(blocker); return }
+    if requested == nil, selected == .quantum, let previous,
+       previous["binding"] == binding, usableRecord(previous) {
+      if quantumBiometryChanged(previous) { setupNoticeKey = reconfigurationNoticeKey }
+      completion(savePolicy(policy) ? nil : .failed)
+      return
+    }
+    let verify = selected == .quantum || (requested != nil && allowBiometricPrompt)
+    if verify && !allowBiometricPrompt {
+      completion(savePolicy(policy) ? nil : .failed)
+      return
+    }
+    if verify && !readyForBiometrics() { completion(.biometryUnavailable); return }
+    biometricOperation(reason: "settings.security.touchIdEncryption.verify", work: { context in
+      guard SecureEnclave.isAvailable, var vmk = Data(base64Encoded: encoded), vmk.count == 32,
+            let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                                        [.privateKeyUsage, .biometryCurrentSet], nil) else {
+        throw Failure.failed
+      }
+      defer { vmk.resetBytes(in: 0..<vmk.count) }
+      var candidate: [String: String]
+      switch selected {
+      case .standard:
+        candidate = try sealStandard(vmk, binding: binding, access: access)
+      case .quantum:
+        guard #available(macOS 26.0, *) else { throw Failure.unsupportedSystem }
+        candidate = try sealQuantum(vmk, binding: binding, access: access)
+      }
+      if verify {
+        do {
+          var recovered = try open(candidate, context: context)
+          defer { recovered.resetBytes(in: 0..<recovered.count) }
+          guard recovered == vmk else { throw Failure.failed }
+          if selected == .quantum {
+            candidate["biometry_state"] = biometryState(in: context)
+          }
+        } catch {
+          removeUncommittedQuantumKey(candidate)
+          throw error
+        }
+      }
+      return candidate
+    }, discardLateResult: removeUncommittedQuantumKey, completion: { outcome, current in
+      switch outcome {
+      case .success(let candidate):
+        // 只有仍处于同一次已验证会话，才提交新记录。失败时旧记录继续可用。
+        let status = request(["type": "status"])
+        guard current, status?["unlocked"] as? Bool == true,
+              status?["vault_lock_generation"] as? NSNumber == generation,
+              let fresh = request(["type": "local_unlock_material"])?["material"] as? [String: Any],
+              let freshPolicy = fresh["policy"] as? [String: Any],
+              freshPolicy["binding"] as? String == binding, fresh["vmk"] as? String == encoded,
+              let data = try? JSONEncoder().encode(candidate), savePolicy(freshPolicy),
+              write(materialAccount, data: data) else {
+          removeUncommittedQuantumKey(candidate)
+          completion(current ? .failed : .cancelled)
+          return
+        }
+        removeQuantumKeys(except: quantumKeyAccount(for: candidate))
+        setupNoticeKey = ""
+        completion(nil)
+      case .failure(let error):
+        if !current || TouchIdGate.isUserCancellation(error) {
+          completion(.cancelled)
+        } else if requested == nil, previous == nil, (error as? Failure) == .unsupportedDevice {
+          enroll(as: .standard, allowBiometricPrompt: false, completion: completion)
+        } else {
+          completion(error as? Failure ?? .failed)
+        }
+      }
+    })
+  }
+
+  static func enroll(allowBiometricPrompt: Bool = true, completion: @escaping () -> Void) {
+    enroll(as: nil, allowBiometricPrompt: allowBiometricPrompt) { failure in
+      if setupNoticeKey != reconfigurationNoticeKey {
+        setupNoticeKey = failure == nil ? "" : "native.enroll.text"
+      }
+      completion()
+    }
+  }
+
+  static func configureEncryption(_ rawScheme: String, password: String, completion: @escaping (String) -> Void) {
+    guard let scheme = Scheme(rawValue: rawScheme), !TouchIdGate.isAuthenticating else {
+      completion(Failure.failed.rawValue)
+      return
+    }
+    if scheme == .quantum, let blocker = quantumBlocker() { completion(blocker.rawValue); return }
+    guard request(["type": "verify_master_password", "password": password])?["verified"] as? Bool == true else {
+      completion(Failure.wrongPassword.rawValue)
+      return
+    }
     TouchIdGate.resetAutomaticPromptCancellations()
-    enroll()
-    return true
+    enroll(as: scheme) { failure in
+      completion(failure?.rawValue ?? "ok")
+    }
   }
 
-  static func verifyPassword(_ password: String) -> Bool {
+  static func unlockPassword(_ password: String, completion: @escaping (Bool) -> Void) {
+    TouchIdGate.invalidateInFlightAuthentication()
+    guard request(["type": "unlock_password", "password": password])?["unlocked"] as? Bool == true else {
+      completion(false)
+      return
+    }
+    TouchIdGate.resetAutomaticPromptCancellations()
+    enroll { completion(request(["type": "status"])?["unlocked"] as? Bool == true) }
+  }
+
+  static func verifyPassword(_ password: String, completion: @escaping (Bool) -> Void) {
     TouchIdGate.invalidateInFlightAuthentication()
     let unlocked = request(["type": "status"])?["unlocked"] as? Bool == true
-    if !unlocked { return unlockPassword(password) }
-    guard request(["type": "verify_master_password", "password": password])?["verified"] as? Bool == true else { return false }
+    let type = unlocked ? "verify_master_password" : "unlock_password"
+    let success = unlocked ? "verified" : "unlocked"
+    guard request(["type": type, "password": password])?[success] as? Bool == true else {
+      completion(false)
+      return
+    }
     TouchIdGate.resetAutomaticPromptCancellations()
-    enroll()
-    return true
+    // 后台授权已通过主密码，留待 App 前台解锁或设置时验证新密钥。
+    enroll(allowBiometricPrompt: false) { completion(request(["type": "status"])?["unlocked"] as? Bool == true) }
   }
 
   static func unlockBiometric(preparedStatus: [String: Any]? = nil, automatic: Bool = false,
                               completion: @escaping (Bool) -> Void) {
+    let status = preparedStatus ?? request(["type": "status"]) ?? [:]
     guard !TouchIdGate.isAuthenticating,
           !automatic || TouchIdGate.automaticPromptsAllowed,
-          (preparedStatus ?? request(["type": "status"]) ?? [:])["master_password_required"] as? Bool == false,
-          let data = read(materialAccount),
-          let record = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+          status["master_password_required"] as? Bool == false,
+          let generation = status["vault_lock_generation"] as? NSNumber,
+          let record = try? currentRecord(), usableRecord(record),
           let binding = record["binding"],
-          let policyData = read(policyAccount),
-          let storedPolicy = try? JSONSerialization.jsonObject(with: policyData) as? [String: Any],
-          storedPolicy["binding"] as? String == binding,
-          let enclaveData = record["enclave_key"].flatMap({ Data(base64Encoded: $0) }),
-          let publicData = record["ephemeral_public_key"].flatMap({ Data(base64Encoded: $0) }),
-          let sealedData = record["sealed_vmk"].flatMap({ Data(base64Encoded: $0) }) else { completion(false); return }
-    let context = LAContext()
-    context.localizedReason = NativePresentation.tr("auth.biometric.unlockReason")
-    context.localizedFallbackTitle = ""
-    let epoch = TouchIdGate.beginAuthentication(context: context)
-    DispatchQueue.global(qos: .userInitiated).async {
-      let decrypted: Data?
-      let decryptionError: Error?
-      do {
-        let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: enclaveData,
-                                                                    authenticationContext: context)
-        let publicKey = try P256.KeyAgreement.PublicKey(x963Representation: publicData)
-        let secret = try enclave.sharedSecretFromKeyAgreement(with: publicKey)
-        let aad = Data(binding.utf8)
-        let key = secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: aad,
-                                                sharedInfo: Data("CredPivot local unlock v1".utf8), outputByteCount: 32)
-        decrypted = try AES.GCM.open(AES.GCM.SealedBox(combined: sealedData), using: key, authenticating: aad)
-        decryptionError = nil
-      } catch {
-        decrypted = nil
-        decryptionError = error
-      }
-      DispatchQueue.main.async {
-        var vmk = decrypted
-        defer { if let count = vmk?.count { vmk?.resetBytes(in: 0..<count) } }
-        guard TouchIdGate.endAuthentication(epoch) else { completion(false); return }
-        guard let key = vmk else {
-          if automatic { TouchIdGate.recordAutomaticPromptCancellation(decryptionError) }
-          completion(false)
-          return
-        }
-        let material: [String: Any] = ["vmk": key.base64EncodedString(), "policy": storedPolicy]
-        let ok = request(["type": "unlock_local", "material": material])?["unlocked"] as? Bool == true
+          let policy = storedPolicy(),
+          policy["binding"] as? String == binding else { completion(false); return }
+    if quantumBiometryChanged(record) {
+      setupNoticeKey = reconfigurationNoticeKey
+      completion(false)
+      return
+    }
+    let quantum = (try? scheme(of: record)) == .quantum
+    biometricOperation(reason: "auth.biometric.unlockReason", work: { context in
+      let vmk = try open(record, context: context)
+      let state = quantum ? biometryState(in: context) : nil
+      return (vmk: vmk, biometryState: state)
+    }, completion: { outcome, current in
+      switch outcome {
+      case .success(let unlocked):
+        var vmk = unlocked.vmk
+        defer { vmk.resetBytes(in: 0..<vmk.count) }
+        guard current else { completion(false); return }
+        let material: [String: Any] = ["vmk": vmk.base64EncodedString(), "policy": policy]
+        let ok = request(["type": "unlock_local", "material": material,
+                          "expected_lock_generation": generation])?["unlocked"] as? Bool == true
         if ok {
           TouchIdGate.resetAutomaticPromptCancellations()
-          _ = persist(enroll: false)
+          persistPolicy()
+          setupNoticeKey = ""
+          // 旧后量子记录和跨系统大版本的记录，在实际解封装成功后补记指纹状态。
+          if let state = unlocked.biometryState, state != record["biometry_state"],
+             (try? currentRecord()) == record {
+            var updated = record
+            updated["biometry_state"] = state
+            if let data = try? JSONEncoder().encode(updated) { _ = write(materialAccount, data: data) }
+          }
         }
         completion(ok)
+      case .failure(let error):
+        if current {
+          if automatic { TouchIdGate.recordAutomaticPromptCancellation(error) }
+          if quantum && !TouchIdGate.isUserCancellation(error) { setupNoticeKey = reconfigurationNoticeKey }
+        }
+        completion(false)
       }
-    }
+    })
   }
 }
 
@@ -3161,16 +3531,20 @@ final class TouchIdGate {
   static func resetAutomaticPromptCancellations() { automaticPromptCancellations = 0 }
 
   static func recordAutomaticPromptCancellation(_ error: Error?) {
+    if isUserCancellation(error) { automaticPromptCancellations += 1 }
+  }
+
+  static func isUserCancellation(_ error: Error?) -> Bool {
     // Secure Enclave 解锁也可能把用户取消包装为 Security 错误。
     var current = error.map { $0 as NSError }
     while let failure = current {
       if (failure.domain == LAError.errorDomain && failure.code == LAError.Code.userCancel.rawValue) ||
          (failure.domain == NSOSStatusErrorDomain && failure.code == Int(errSecUserCanceled)) {
-        automaticPromptCancellations += 1
-        return
+        return true
       }
       current = failure.userInfo[NSUnderlyingErrorKey] as? NSError
     }
+    return false
   }
 
   static func invalidateInFlightAuthentication() {
@@ -3210,7 +3584,7 @@ final class TouchIdGate {
     let accepted = alert.runModal() == .alertFirstButtonReturn
     defer { field.stringValue = "" }
     guard TouchIdGate.endAuthentication(epoch), accepted else { completion(false); return }
-    completion(LocalVaultUnlock.verifyPassword(field.stringValue))
+    LocalVaultUnlock.verifyPassword(field.stringValue, completion: completion)
   }
 
   func authenticateForExtensionGate(reason: String, preparedStatus: [String: Any]? = nil, automatic: Bool,
