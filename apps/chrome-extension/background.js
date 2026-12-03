@@ -829,13 +829,17 @@ async function handleInlineMessage(message, sender) {
     if (!fromPage || typeof message.target_id !== 'string' || message.target_id.length > 80) throw inlineError('请点击输入框旁的填充图标');
     const pageOrigin = new URL(sender.url).origin;
     if (!siteEnabled((await readBrowserSettings()).fill, pageOrigin)) throw inlineError('此网站已关闭密码填充');
+    const page = await requestPageContext(sender.tab.id,message.target_id);
     const tab = await chrome.tabs.get(sender.tab.id);
     if (!tab.active) throw inlineError('标签页已切换，请返回原标签页后重新点击填充图标','tab_inactive');
-    const page = await requestPageContext(tab.id,message.target_id);
     if (!page?.documentId || page.documentId !== message.document_id) {
       throw inlineError('网页已重新加载或连接失效，请重新点击填充图标','document_mismatch');
     }
-    if (tab.url !== sender.url || page.url !== tab.url) {
+    if (page.origin !== pageOrigin) {
+      throw inlineError('网站已改变，请在当前页面重新点击填充图标','origin_mismatch');
+    }
+    // 同一文档内切换路由后，Firefox 的 sender.url 可能仍是消息通道建立时的地址。
+    if (page.url !== message.url || page.url !== tab.url) {
       throw inlineError('页面地址已改变，请在当前页面重新点击填充图标','url_mismatch');
     }
     if (page.targetId !== message.target_id || !page.targetValid) {

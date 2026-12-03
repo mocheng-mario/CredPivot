@@ -285,7 +285,7 @@
       clearInlineError();
       badge.title = 'CredPivot：正在打开填充面板';
       badge.setAttribute('aria-label','使用 CredPivot 填充');
-      const pending = runtimeMessage({type:'inline_open', document_id:documentId, target_id:target.id});
+      const pending = runtimeMessage({type:'inline_open', document_id:documentId, target_id:target.id, url:target.url});
       // 只给创建面板的非敏感请求限时；不重放取密请求，也不截断用户的指纹验证。
       void pending.then((response) => {
         if ((generation !== current || !valid(target)) && response?.token)
