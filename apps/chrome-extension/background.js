@@ -830,9 +830,17 @@ async function handleInlineMessage(message, sender) {
     const pageOrigin = new URL(sender.url).origin;
     if (!siteEnabled((await readBrowserSettings()).fill, pageOrigin)) throw inlineError('此网站已关闭密码填充');
     const tab = await chrome.tabs.get(sender.tab.id);
+    if (!tab.active) throw inlineError('标签页已切换，请返回原标签页后重新点击填充图标','tab_inactive');
     const page = await requestPageContext(tab.id,message.target_id);
-    if (!tab.active || tab.url !== sender.url || page?.documentId !== message.document_id ||
-        page.url !== tab.url || page.targetId !== message.target_id || !page.targetValid) throw inlineError('目标输入框已改变');
+    if (!page?.documentId || page.documentId !== message.document_id) {
+      throw inlineError('网页已重新加载或连接失效，请重新点击填充图标','document_mismatch');
+    }
+    if (tab.url !== sender.url || page.url !== tab.url) {
+      throw inlineError('页面地址已改变，请在当前页面重新点击填充图标','url_mismatch');
+    }
+    if (page.targetId !== message.target_id || !page.targetValid) {
+      throw inlineError('目标输入框已改变，请重新选择输入框并点击填充图标','target_changed');
+    }
     for (const record of inlineSessions.values()) {
       if (record.tabId === tab.id || Date.now() > record.expires) cancelInline(record);
     }

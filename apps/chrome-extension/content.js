@@ -262,7 +262,10 @@
   }
   function showBadge(target) {
     if (hidden || !valid(target)) return;
-    if (anchor?.id !== target.id) closePanel();
+    if (anchor?.id !== target.id) {
+      closePanel();
+      clearInlineError();
+    }
     try {
       ensureHost(); anchor = target; badge.hidden = false;
       observer.observe(document.documentElement, {childList:true,subtree:true});
