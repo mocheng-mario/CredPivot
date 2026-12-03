@@ -1693,6 +1693,7 @@ final class CredPivotPlatform: NSObject {
   private var pollingAuthorizations = false
   private var showingSshAuthorization = false
   private var showingPasskeyAuthorization = false
+  private var updatePasskeyPartition: ((Int) -> Void)?
   private var shortcutController: CredPivotShortcuts?
   private var foregroundUnlockArmed = true
 
@@ -2014,12 +2015,14 @@ final class CredPivotPlatform: NSObject {
     for case let button as NSButton in sender.superview?.subviews ?? [] {
       button.state = button === sender ? .on : .off
     }
+    updatePasskeyPartition?(sender.tag)
   }
 
   private func consumePasskeyAuthorization(requests: [[String: Any]]) {
     guard !showingPasskeyAuthorization, !showingSshAuthorization, !TouchIdGate.isAuthenticating, NSApp.modalWindow == nil,
           let request = requests.first, let id = request["id"] as? String else { return }
     showingPasskeyAuthorization = true
+    defer { updatePasskeyPartition = nil }
     let create = request["create"] as? Bool == true
     let originUnverified = create && (request["origin_unverified"] as? Bool == true)
     let originWarning = request["origin_warning"] as? String ?? ""
@@ -2057,6 +2060,7 @@ final class CredPivotPlatform: NSObject {
         alert.informativeText += "\n\n" + NativePresentation.tr("passkey.links.unavailable")
       }
       var labels = [NativePresentation.tr("passkey.links.none")]
+      var accountPartitionIds: [String?] = [nil]
       let logins = request["login_candidates"] as? [[String: Any]] ?? []
       for (index, login) in logins.enumerated() {
         guard let loginId = login["id"] as? String, !loginId.isEmpty else { continue }
@@ -2066,6 +2070,7 @@ final class CredPivotPlatform: NSObject {
         let prefix = partition.isEmpty ? "" : "[\(partition)] "
         labels.append("\(index + 1). \(prefix)\(label) · \(site)")
         accountIds.append(loginId)
+        accountPartitionIds.append(login["partition_id"] as? String)
       }
       // 直接显示可取消的单选列表，避免下拉菜单的跟踪循环挡住确认窗操作。
       let contentHeight = CGFloat(labels.count) * 32
@@ -2102,10 +2107,23 @@ final class CredPivotPlatform: NSObject {
       if let personal = partitions.firstIndex(where: { $0["id"] as? String == "00000000-0000-4000-8000-000000000001" }) {
         partitionPicker.selectItem(at: personal)
       }
+      var unlinkedPartition = partitionPicker.selectedItem
+      let updatePartition: (Int) -> Void = { [accountPartitionIds] index in
+        if partitionPicker.isEnabled {
+          unlinkedPartition = partitionPicker.selectedItem
+        }
+        let linkedPartition = accountPartitionIds[index].flatMap { partitionId in
+          partitionPicker.itemArray.first { $0.representedObject as? String == partitionId }
+        }
+        partitionPicker.select(index == 0 ? unlinkedPartition : linkedPartition)
+        partitionPicker.isEnabled = index == 0
+      }
+      updatePasskeyPartition = updatePartition
+      updatePartition(defaultTag)
       let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: listHeight + 96))
       let label = NSTextField(labelWithString: NativePresentation.tr("passkey.links.label"))
       label.frame = NSRect(x: 0, y: listHeight + 74, width: 380, height: 20)
-      let partitionLabel = NSTextField(labelWithString: NativePresentation.tr("partitions.unlinkedDestination"))
+      let partitionLabel = NSTextField(labelWithString: NativePresentation.tr("sync.itemType.partition"))
       partitionLabel.frame = NSRect(x: 0, y: 32, width: 380, height: 20)
       scroll.frame.origin.y = 66
       accessory.addSubview(label)
