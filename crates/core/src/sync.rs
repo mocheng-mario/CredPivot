@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const FORMAT: &str = "credpivot-sync";
+const PRF_VERSION: u32 = 3;
 pub const MAX_SYNC_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +155,13 @@ pub struct Record {
 pub struct Document {
     pub records: BTreeMap<String, Record>,
     pub tombstones: BTreeMap<String, i64>,
+}
+
+fn has_prf_keys(document: &Document) -> bool {
+    document.records.values()
+        .filter_map(|record| record.tables.get("passkey_credentials"))
+        .flatten()
+        .any(|row| !row["prf_key"].is_null())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -616,6 +624,9 @@ pub fn capture(conn: &Connection) -> Result<Document> {
                         .remove("is_default");
                 }
             }
+            if *table == "passkey_credentials" {
+                crate::passkey::omit_absent_prf_keys(&mut values);
+            }
             if !values.is_empty() {
                 tables.insert(table.to_string(), values);
             }
@@ -1068,7 +1079,7 @@ fn verify_head(head: &Head, vmk: &[u8; 32]) -> Result<()> {
 }
 
 pub fn validate_head(head: &Head) -> Result<()> {
-    if ![1, 2].contains(&head.version) {
+    if !(1..=PRF_VERSION).contains(&head.version) {
         return Err(CoreError::format("sync.errors.clientUpgrade"));
     }
     if head.format != FORMAT
@@ -1189,6 +1200,7 @@ fn decode_remote(
         || envelope.parent != head.parent
         || config.vault_id != head.vault_id
         || config.vault_id != header.vault_id.to_string()
+        || (envelope.version < PRF_VERSION && has_prf_keys(&envelope.document))
     {
         return Err(invalid());
     }
@@ -1681,9 +1693,11 @@ impl Plan {
         let parent = self.remote_head.as_ref().map(|h| h.revision.clone());
         let mut document = self.result.clone();
         normalize_legacy_ssh_details(&mut document)?;
+        // 只有包含 PRF 密钥的快照才需要阻止旧客户端读取或覆盖。
+        let version = if has_prf_keys(&document) { PRF_VERSION } else { 2 };
         let envelope = Envelope {
             format: FORMAT.into(),
-            version: 2,
+            version,
             schema_version: crate::SCHEMA_USER_VERSION,
             generation: generation.clone(),
             revision: revision.clone(),
@@ -1705,7 +1719,7 @@ impl Plan {
         }
         let mut head = Head {
             format: FORMAT.into(),
-            version: 2,
+            version,
             vault_id: vault_id.to_string(),
             generation,
             revision,
@@ -2253,9 +2267,10 @@ pub(crate) fn unpack_sync_snapshot(
 ) -> Result<()> {
     let envelope: Envelope = serde_json::from_slice(plain).map_err(|_| invalid())?;
     if envelope.format != FORMAT
-        || ![1, 2].contains(&envelope.version)
+        || !(1..=PRF_VERSION).contains(&envelope.version)
         || envelope.schema_version != crate::SCHEMA_USER_VERSION
         || !valid_host_name(&envelope.host_name)
+        || (envelope.version < PRF_VERSION && has_prf_keys(&envelope.document))
     {
         return Err(invalid());
     }

@@ -1,4 +1,4 @@
-// 网页世界只接触 WebAuthn 公共参数和响应；私钥生成与签名均在 App 内完成。
+// 签名私钥和 PRF 密钥留在 App，网页只收到 WebAuthn 规范定义的结果。
 (() => {
   if (globalThis.__credpivotPasskeyPageReady) return;
   if (!window.isSecureContext || window !== window.top || !navigator.credentials || !window.PublicKeyCredential) return;
@@ -9,10 +9,10 @@
   const channel = "credpivot.passkey.v1";
   const DELIVERY_GRACE_MS = 2000;
 
-  function encode(value) {
+  function encode(value, maxLength = 4096, allowEmpty = false) {
     const bytes = value instanceof ArrayBuffer ? new Uint8Array(value) :
       ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
-    if (!bytes || !bytes.length || bytes.length > 4096) throw new TypeError("Invalid WebAuthn BufferSource");
+    if (!bytes || (!allowEmpty && !bytes.length) || bytes.length > maxLength) throw new TypeError("Invalid WebAuthn BufferSource");
     let text = "";
     for (const byte of bytes) text += String.fromCharCode(byte);
     return btoa(text).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
@@ -24,10 +24,35 @@
     return Uint8Array.from(text, (c) => c.charCodeAt(0)).buffer;
   }
 
+  function serializePrf(prf) {
+    if (prf == null) return {};
+    if (typeof prf !== "object") throw new TypeError("Invalid WebAuthn PRF input");
+    let remaining = 48 * 1024; // Base64url 编码后仍受整份请求的 64 KiB 上限约束。
+    const salt = (value) => {
+      const encoded = encode(value, remaining, true);
+      remaining -= Math.floor(encoded.length * 3 / 4);
+      return encoded;
+    };
+    const values = ({first, second}) => ({first:salt(first),
+      ...(second !== undefined ? {second:salt(second)} : {})});
+    const result = {};
+    if (prf.eval !== undefined) result.eval = values(prf.eval);
+    if (prf.evalByCredential !== undefined) {
+      if (prf.evalByCredential === null || typeof prf.evalByCredential !== "object") throw new TypeError("Invalid PRF credential map");
+      const entries = Object.entries(prf.evalByCredential);
+      if (entries.length > 128) throw new TypeError("Too many PRF credential inputs");
+      result.evalByCredential = Object.fromEntries(entries.map(([id,input]) => [id,values(input)]));
+    }
+    return result;
+  }
+
   function serialize(pk, create) {
     const result = { challenge: encode(pk.challenge) };
     for (const field of ["rpId", "rp", "timeout", "pubKeyCredParams", "authenticatorSelection", "userVerification", "attestation", "extensions", "hints"]) {
       if (pk[field] !== undefined) result[field] = pk[field];
+    }
+    if (result.extensions?.prf !== undefined) {
+      result.extensions = {...result.extensions, prf:serializePrf(result.extensions.prf)};
     }
     if (create) result.user = { id: encode(pk.user.id), name: pk.user.name, displayName: pk.user.displayName };
     for (const field of ["excludeCredentials", "allowCredentials"]) {
@@ -58,7 +83,15 @@
       id: {value: data.id, enumerable: true}, rawId: {value: decode(data.rawId), enumerable: true},
       type: {value: "public-key", enumerable: true}, response: {value: response, enumerable: true},
       authenticatorAttachment: {value: data.authenticatorAttachment, enumerable: true},
-      getClientExtensionResults: {value: () => structuredClone(data.clientExtensionResults)},
+      getClientExtensionResults: {value: () => {
+        const extensions = structuredClone(data.clientExtensionResults);
+        const results = extensions?.prf?.results;
+        if (results) {
+          results.first = decode(results.first);
+          if (results.second !== undefined) results.second = decode(results.second);
+        }
+        return extensions;
+      }},
       // 原生方法需要浏览器内部状态；网站的 WebAuthn 库仍可覆盖此方法。
       toJSON: {configurable: true, writable: true, value: () => {
         const names = create
@@ -75,12 +108,31 @@
 
   async function request(options, create) {
     const original = create ? originalCreate : originalGet;
+    if (!options?.publicKey) return original(options);
+    const kind = create ? "create" : "get";
+    const mediation = options.mediation;
+    const diagnosticMediation = mediation === undefined || ["optional", "required", "conditional", "silent"].includes(mediation)
+      ? mediation : "unknown";
+    function reportFallback(reason) {
+      try {
+        const rpId = create ? options.publicKey.rp?.id : options.publicKey.rpId;
+        window.postMessage({channel, kind, mediation:diagnosticMediation,
+          rpId:typeof rpId === "string" && rpId.length <= 253 ? rpId : rpId == null ? undefined : "-",
+          fallback_reason:reason}, location.origin);
+      } catch (_) { /* 诊断不能影响浏览器原生请求。 */ }
+    }
     // 自动填充条件请求暂交浏览器处理，不抢占其已有凭据提供器。
-    if (!options?.publicKey || ["conditional", "silent"].includes(options.mediation)) return original(options);
+    if (["conditional", "silent"].includes(mediation)) {
+      reportFallback("mediation_delegated");
+      return original(options);
+    }
     if (options.signal?.aborted) throw new DOMException("WebAuthn request aborted", "AbortError");
     let publicKey;
     try { publicKey = serialize(options.publicKey, create); }
-    catch (_) { return original(options); }
+    catch (_) {
+      reportFallback("serialization_failed");
+      return original(options);
+    }
     const reply = await new Promise((resolve, reject) => {
       const ports = new MessageChannel();
       let finished = false;
@@ -114,7 +166,8 @@
         cleanup();
         resolve(event.data);
       };
-      window.postMessage({channel, kind: create ? "create" : "get", options: publicKey, deadline_ms:deadlineMs}, location.origin, [ports.port2]);
+      window.postMessage({channel, kind, mediation:diagnosticMediation,
+        options:publicKey, deadline_ms:deadlineMs}, location.origin, [ports.port2]);
     });
     if (options.signal?.aborted) throw new DOMException("WebAuthn request aborted", "AbortError");
     if (reply?.fallback) return original(options);

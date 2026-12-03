@@ -84,6 +84,16 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, io::Err
 async fn forward_to_agent(envelope: Value, browser: BrowserKind) -> Result<Value, Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let action = envelope.get("action").and_then(Value::as_str).unwrap_or("unknown");
+    let request_id = envelope.get("request_id").cloned();
+    if matches!(action, "passkey.diagnostic" | "passkey.begin") {
+        let field = |key: &str| envelope.get(key).and_then(Value::as_str).unwrap_or("");
+        let stage = if action == "passkey.begin" { "native_begin" } else { field("stage") };
+        diagnostics::browser_passkey_event(field("passkey_request_id"), field("kind"), field("rp_id"),
+            field("mediation"), stage, field("reason"), field("unsupported_extensions"));
+        if action == "passkey.diagnostic" {
+            return Ok(agent_to_extension(AgentResponse::ok(json!({})), request_id));
+        }
+    }
     let verification = matches!(action, "handshake" | "extension.connect" | "extension.cancel" | "passkey.begin");
     if verification {
         let queued_ms = envelope.get("verification_started_ms").and_then(Value::as_u64).map(|sent| {
@@ -93,7 +103,6 @@ async fn forward_to_agent(envelope: Value, browser: BrowserKind) -> Result<Value
         }).unwrap_or(0);
         diagnostics::browser_auth_event("native received verification command", queued_ms);
     }
-    let request_id = envelope.get("request_id").cloned();
     let socket = agent_socket_path();
     // 文件存在也可能是崩溃遗留的 socket；以实际可连接性判断。
     if !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), tokio::net::UnixStream::connect(&socket)).await, Ok(Ok(_))) {

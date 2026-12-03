@@ -1284,10 +1284,11 @@ pub fn export_logical_json(conn: &Connection) -> Result<String> {
     let tx = conn.unchecked_transaction()?;
     let mut tables = serde_json::Map::new();
     for &table in LOGICAL_TABLES {
-        tables.insert(
-            table.into(),
-            json!(rows(&tx, &format!("SELECT * FROM {table}"), [])?),
-        );
+        let mut values = rows(&tx, &format!("SELECT * FROM {table}"), [])?;
+        if table == "passkey_credentials" {
+            crate::passkey::omit_absent_prf_keys(&mut values);
+        }
+        tables.insert(table.into(), json!(values));
     }
     let output=serde_json::to_string_pretty(&json!({"format":"credpivot-logical","version":1,"schema_version":crate::SCHEMA_USER_VERSION,"exported_at_ms":now_ms(),"tables":tables}))
         .map_err(|_| CoreError::format("导出失败"))?;

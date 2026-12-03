@@ -8,7 +8,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -25,8 +26,90 @@ pub struct Request {
     credential_ids: Vec<String>,
     cred_props: bool,
     appid: bool,
+    prf: Option<PrfInputs>,
     client_data_hash: Option<[u8; 32]>,
     android_package: Option<String>,
+}
+
+const PRF_KEY_LEN: usize = 32;
+
+#[derive(Clone)]
+struct PrfInputs {
+    eval: Option<PrfSalts>,
+    eval_by_credential: BTreeMap<String, PrfSalts>,
+}
+
+impl fmt::Debug for PrfInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrfInputs").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+struct PrfSalts {
+    first: [u8; 32],
+    second: Option<[u8; 32]>,
+}
+
+impl PrfSalts {
+    fn parse(input: &Value) -> Result<Self> {
+        let input = input.as_object().ok_or_else(invalid)?;
+        Ok(Self {
+            first: Self::salt(input.get("first").ok_or_else(invalid)?)?,
+            second: input.get("second").map(Self::salt).transpose()?,
+        })
+    }
+
+    fn salt(input: &Value) -> Result<[u8; 32]> {
+        let encoded = input.as_str().filter(|s| s.len() <= 64 * 1024).ok_or_else(invalid)?;
+        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?);
+        // WebAuthn §10.1.4 要求使用带域分隔符的 SHA-256 盐值。
+        let mut hash = Sha256::new();
+        hash.update(b"WebAuthn PRF\0");
+        hash.update(bytes.as_slice());
+        Ok(hash.finalize().into())
+    }
+
+    fn evaluate(&self, key: &[u8]) -> Value {
+        let evaluate = |salt: &[u8; 32]| {
+            let output = Zeroizing::new(crate::crypto::hmac_sha256(key, salt));
+            URL_SAFE_NO_PAD.encode(output.as_slice())
+        };
+        let mut results = json!({"first":evaluate(&self.first)});
+        if let Some(second) = &self.second {
+            results["second"] = json!(evaluate(second));
+        }
+        results
+    }
+}
+
+impl PrfInputs {
+    fn parse(value: &Value, create: bool, allowed: &[String]) -> Result<Self> {
+        let inputs = value.as_object().ok_or_else(invalid)?;
+        let eval = inputs.get("eval").map(PrfSalts::parse).transpose()?;
+        let mut eval_by_credential = BTreeMap::new();
+        if let Some(by_credential) = inputs.get("evalByCredential") {
+            if create {
+                return Err(invalid());
+            }
+            for (id, values) in by_credential.as_object().ok_or_else(invalid)? {
+                // 允许列表中的 ID 已经按规范的 base64url 格式校验过。
+                if !allowed.contains(id) {
+                    return Err(invalid());
+                }
+                eval_by_credential.insert(id.clone(), PrfSalts::parse(values)?);
+            }
+        }
+        Ok(Self { eval, eval_by_credential })
+    }
+}
+
+pub(crate) fn omit_absent_prf_keys(rows: &mut [Value]) {
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        if row.get("prf_key").is_some_and(Value::is_null) {
+            row.remove("prf_key");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -179,9 +262,9 @@ impl Request {
         if let Some(extensions) = options.get("extensions") {
             let extensions = extensions.as_object().ok_or_else(invalid)?;
             // AppID 只兼容旧 U2F：本实现始终使用 RP ID，明确返回 appid=false。
-            // 其他未实现扩展交还浏览器，避免静默忽略 PRF/支付等安全语义。
+            // 未实现扩展交还浏览器，避免静默忽略其安全语义。
             if extensions.keys().any(|k| {
-                k != "credProps" && !(k == "appid" && !create) && !(k == "appidExclude" && create)
+                k != "credProps" && k != "prf" && !(k == "appid" && !create) && !(k == "appidExclude" && create)
             }) {
                 return Err(invalid());
             }
@@ -214,6 +297,10 @@ impl Request {
                 credential_ids.push(URL_SAFE_NO_PAD.encode(bytes(&descriptor["id"], 1024)?));
             }
         }
+        let prf = options["extensions"]
+            .get("prf")
+            .map(|value| PrfInputs::parse(value, create, &credential_ids))
+            .transpose()?;
         let (username, display_name, user_handle) = if create {
             let username = options["user"]["name"].as_str().ok_or_else(invalid)?;
             let display = options["user"]["displayName"]
@@ -244,6 +331,7 @@ impl Request {
             credential_ids,
             cred_props: options["extensions"]["credProps"] == true,
             appid: !create && options["extensions"].get("appid").is_some(),
+            prf,
             client_data_hash: None,
             android_package: None,
         }))
@@ -379,13 +467,19 @@ impl Request {
             let ts = now_ms();
             let title = format!("{} · {}", self.rp_id, self.username);
             let secret = Zeroizing::new(key.to_bytes().to_vec());
+            let prf_key = self.prf.as_ref().map(|_| {
+                let mut key = Zeroizing::new([0u8; PRF_KEY_LEN]);
+                OsRng.fill_bytes(key.as_mut());
+                key
+            });
             tx.execute(
                 "INSERT INTO items(id,kind,title,current_revision,created_at_ms,updated_at_ms,partition_id)
                 VALUES (?1,'passkey',?2,?3,?4,?4,?5)",
                 params![item, title, new_revision(), ts, partition],
             )?;
-            tx.execute("INSERT INTO passkey_credentials(credential_id,item_id,rp_id,user_handle,username,display_name,private_key,created_at_ms)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![id,item,self.rp_id,self.user_handle,self.username,self.display_name,secret.as_slice(),ts])?;
+            tx.execute("INSERT INTO passkey_credentials(credential_id,item_id,rp_id,user_handle,username,display_name,private_key,created_at_ms,prf_key)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,item,self.rp_id,self.user_handle,self.username,self.display_name,
+                    secret.as_slice(),ts,prf_key.as_ref().map(|key| key.as_slice())])?;
             if let Some(login) = linked_login {
                 crate::associations::link_passkey(&tx, &login.item_id, &item, ts)?;
                 let revision = new_revision();
@@ -411,11 +505,18 @@ impl Request {
             let mut spki = hex::decode("3059301306072a8648ce3d020106082a8648ce3d030107034200")
                 .map_err(|_| invalid())?;
             spki.extend_from_slice(encoded.as_bytes());
-            let extensions = if self.cred_props {
+            let mut extensions = if self.cred_props {
                 json!({"credProps":{"rk":true}})
             } else {
                 json!({})
             };
+            if let (Some(prf), Some(key)) = (&self.prf, &prf_key) {
+                let mut output = json!({"enabled":true});
+                if let Some(salts) = &prf.eval {
+                    output["results"] = salts.evaluate(key.as_slice());
+                }
+                extensions["prf"] = output;
+            }
             json!({"id":id,"rawId":id,"type":"public-key","authenticatorAttachment":"platform",
                 "clientExtensionResults":extensions,"response":{"clientDataJSON":client_encoded,
                 "attestationObject":URL_SAFE_NO_PAD.encode(attestation),"authenticatorData":URL_SAFE_NO_PAD.encode(auth_data),
@@ -432,12 +533,13 @@ impl Request {
             if !tx.query_row("SELECT EXISTS(SELECT 1 FROM passkey_credentials p JOIN items i ON i.id=p.item_id WHERE p.credential_id=?1 AND i.partition_id=?2 AND i.trashed=0)", params![selected,partition], |r|r.get::<_,bool>(0))? {
                 return Err(invalid());
             }
-            let (secret, user_handle): (Vec<u8>, String) = tx.query_row(
-                "SELECT private_key,user_handle FROM passkey_credentials WHERE credential_id=?1",
-                [selected],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+            let (secret, user_handle, prf_key): (Vec<u8>, String, Option<Vec<u8>>) = tx.query_row(
+                "SELECT private_key,user_handle,CASE WHEN ?2 THEN prf_key END FROM passkey_credentials WHERE credential_id=?1",
+                params![selected,self.prf.is_some()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             let secret = Zeroizing::new(secret);
+            let prf_key = prf_key.map(Zeroizing::new);
             let key = SigningKey::from_slice(&secret)
                 .map_err(|_| CoreError::format("通行密钥数据损坏"))?;
             let mut signed = auth_data.clone();
@@ -447,8 +549,21 @@ impl Request {
             tx.execute("INSERT INTO local_usage(item_id,last_used_at_ms,use_count)
                 SELECT item_id,?1,1 FROM passkey_credentials WHERE credential_id=?2
                 ON CONFLICT(item_id) DO UPDATE SET last_used_at_ms=excluded.last_used_at_ms,use_count=use_count+1",params![now_ms(),selected])?;
+            let mut extensions = if self.appid { json!({"appid":false}) } else { json!({}) };
+            if let Some(prf) = &self.prf {
+                let mut output = json!({});
+                if let Some(key) = &prf_key {
+                    if key.len() != PRF_KEY_LEN {
+                        return Err(CoreError::format("通行密钥 PRF 数据损坏"));
+                    }
+                    if let Some(salts) = prf.eval_by_credential.get(selected).or(prf.eval.as_ref()) {
+                        output["results"] = salts.evaluate(key.as_slice());
+                    }
+                }
+                extensions["prf"] = output;
+            }
             json!({"id":selected,"rawId":selected,"type":"public-key","authenticatorAttachment":"platform",
-                "clientExtensionResults":if self.appid {json!({"appid":false})} else {json!({})},"response":{"clientDataJSON":client_encoded,
+                "clientExtensionResults":extensions,"response":{"clientDataJSON":client_encoded,
                 "authenticatorData":URL_SAFE_NO_PAD.encode(auth_data),"signature":URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),"userHandle":user_handle}})
         };
         if self.create {

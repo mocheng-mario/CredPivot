@@ -176,7 +176,8 @@ CREATE TABLE passkey_credentials (
   username TEXT NOT NULL,
   display_name TEXT NOT NULL,
   private_key BLOB NOT NULL,
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  prf_key BLOB CHECK (prf_key IS NULL OR (typeof(prf_key) = 'blob' AND length(prf_key) = 32))
 );
 CREATE INDEX idx_passkey_rp_id ON passkey_credentials(rp_id);
 
@@ -247,7 +248,7 @@ pub fn validate_schema_version(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// 现有版本 14 的库补上关联恢复和 MFA 恢复码所需的表，不改变数据库版本。
+/// 为现有版本 14 的库补齐可选功能所需的表和列。
 pub fn ensure_runtime_extras(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS trashed_credential_links (
@@ -265,6 +266,20 @@ pub fn ensure_runtime_extras(conn: &Connection) -> Result<()> {
     )?;
     if has_mfa == 0 {
         conn.execute_batch("ALTER TABLE recovery_code_items ADD COLUMN mfa_item_id TEXT")?;
+    }
+    let has_prf_key = || conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('passkey_credentials') WHERE name='prf_key')",
+        [],
+        |row| row.get::<_, bool>(0),
+    );
+    if !has_prf_key()? {
+        if let Err(error) = conn.execute_batch(
+            "ALTER TABLE passkey_credentials ADD COLUMN prf_key BLOB
+             CHECK (prf_key IS NULL OR (typeof(prf_key) = 'blob' AND length(prf_key) = 32))",
+        ) {
+            // 其他连接可能已在检查之后补齐该列。
+            if !has_prf_key()? { return Err(error.into()); }
+        }
     }
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_one_mfa ON recovery_code_items(mfa_item_id) WHERE mfa_item_id IS NOT NULL;

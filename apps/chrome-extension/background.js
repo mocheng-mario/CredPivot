@@ -448,6 +448,34 @@ async function sendNative(message) {
   }
 }
 
+let lastDetachedPasskeyDiagnostic = 0;
+async function reportPasskeyDiagnostic(message, sender, stage, reason, extensionNames = []) {
+  try {
+    if (sender.frameId !== 0 || !sender.url?.startsWith("https://") || !["create", "get"].includes(message.kind)) return;
+    if (typeof message.request_id !== "string" || !/^[0-9a-f-]{36}$/.test(message.request_id)) return;
+    const rpId = message.type === "passkey_page_fallback" ? message.rpId :
+      message.kind === "create" ? message.options?.rp?.id : message.options?.rpId;
+    const domain = rpId ?? new URL(sender.url).hostname;
+    const unsupportedExtensions = extensionNames.filter((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name)).slice(0,16).join(",");
+    const diagnostic = {
+      action: "passkey.diagnostic", passkey_request_id: message.request_id, kind: message.kind,
+      rp_id: typeof domain === "string" && domain.length <= 253 && /^[a-z0-9.-]+$/i.test(domain) ? domain : "-",
+      mediation: ["optional", "required", "conditional", "silent"].includes(message.mediation)
+        ? message.mediation : message.mediation == null ? "default" : "unknown",
+      stage, reason:typeof reason === "string" && /^[a-z0-9_]{1,64}$/.test(reason) ? reason : undefined,
+      ...(unsupportedExtensions ? {unsupported_extensions:unsupportedExtensions} : {}),
+    };
+    console.debug("[CredPivot] passkey", diagnostic);
+    // 诊断消息不建立验证会话，也不接管现有的 Native Host 连接状态。
+    if (nativePort) {
+      nativePort.postMessage(diagnostic);
+    } else if (Date.now() - lastDetachedPasskeyDiagnostic >= 1000) {
+      lastDetachedPasskeyDiagnostic = Date.now();
+      await chrome.runtime.sendNativeMessage(HOST_NAME, diagnostic);
+    }
+  } catch (_) { /* 日志发送失败不能改变通行密钥结果。 */ }
+}
+
 function remindAppClosed() {
   chrome.action.setBadgeBackgroundColor({color: "#B45309"}).catch(() => {});
   chrome.action.setBadgeText({text: "!"}).catch(() => {});
@@ -1289,9 +1317,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         catch (error) { sendResponse({ok:false,code:error.code,message:error.message || '操作未完成，请重试'}); }
         return;
       }
-      if (sender.id === chrome.runtime.id && sender.tab && ["passkey_request","passkey_cancel"].includes(msg?.type)) {
+      if (sender.id === chrome.runtime.id && sender.tab && ["passkey_request","passkey_cancel","passkey_page_fallback"].includes(msg?.type)) {
         if (msg.type === "passkey_cancel") { cancelPasskey(msg,sender); sendResponse({ok:true}); }
-        else sendResponse(await handlePasskey(msg,sender,sendNative,() => nativeGateGeneration));
+        else if (msg.type === "passkey_page_fallback") {
+          if (["mediation_delegated", "serialization_failed"].includes(msg.reason)) {
+            await reportPasskeyDiagnostic(msg,sender,"fallback",msg.reason);
+          }
+          sendResponse({ok:true});
+        } else {
+          const report = (stage, reason, extensionNames) => { void reportPasskeyDiagnostic(msg,sender,stage,reason,extensionNames); };
+          sendResponse(await handlePasskey(msg,sender,sendNative,report,() => nativeGateGeneration));
+        }
         return;
       }
       // 只有扩展自己的界面能发起操作；网页及内容脚本不能自行保存或领取秘密。

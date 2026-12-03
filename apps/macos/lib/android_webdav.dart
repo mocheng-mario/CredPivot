@@ -521,8 +521,8 @@ class AndroidWebDav {
 
   String _snapshot(Map<String, dynamic> head) {
     final path = head['snapshot'], version = head['version'];
-    if (head['format'] == 'credpivot-sync' && version is int && version > 2) _fail('sync.errors.clientUpgrade');
-    if (head['format'] != 'credpivot-sync' || ![1, 2].contains(version) || path is! String || path.length > 180 ||
+    if (head['format'] == 'credpivot-sync' && version is int && version > 3) _fail('sync.errors.clientUpgrade');
+    if (head['format'] != 'credpivot-sync' || ![1, 2, 3].contains(version) || path is! String || path.length > 180 ||
         !RegExp(r'^snapshots/credpivot_[A-Za-z0-9_-]+\.ovb$').hasMatch(path)) { _fail('sync.errors.format'); }
     return path;
   }

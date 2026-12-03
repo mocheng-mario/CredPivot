@@ -954,8 +954,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     guard head["format"] as? String == "credpivot-sync", let version = head["version"] as? Int else {
       throw WebDAVFailure("sync.errors.format")
     }
-    if version > 2 { throw WebDAVFailure("sync.errors.clientUpgrade") }
-    guard [1, 2].contains(version),
+    if version > 3 { throw WebDAVFailure("sync.errors.clientUpgrade") }
+    guard [1, 2, 3].contains(version),
           let path = head["snapshot"] as? String,
           path.range(of:"^snapshots/credpivot_[A-Za-z0-9_-]+\\.ovb$", options:.regularExpression) != nil,
           path.count <= 180 else { throw WebDAVFailure("sync.errors.format") }

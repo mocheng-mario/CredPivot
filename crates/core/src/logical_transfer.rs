@@ -47,6 +47,7 @@ pub fn import_logical_json_to_dir(json: &str, target: &Path, password: &str) -> 
                     Ok(match row.get(c) {
                         None if legacy && table == "recovery_code_items" && c == "mfa_item_id" => SqlValue::Null,
                         None if legacy && table == "server_login_profiles" && c == "manual_secret" => SqlValue::Text(String::new()),
+                        None if table == "passkey_credentials" && c == "prf_key" => SqlValue::Null,
                         Some(Value::Null) => SqlValue::Null,
                         Some(Value::String(s)) => SqlValue::Text(s.clone()),
                         Some(Value::Number(n)) if n.is_i64() => SqlValue::Integer(n.as_i64().ok_or_else(invalid)?),

@@ -80,6 +80,47 @@ pub fn browser_auth_event(event: &'static str, elapsed_ms: u64) {
     log(LogLevel::Info, "browser_auth", &format!("{event}; elapsed_ms={elapsed_ms}"));
 }
 
+/// 浏览器通行密钥诊断只接受请求标识和有界的 WebAuthn 元数据。
+pub fn browser_passkey_event(
+    request_id: &str, kind: &str, rp_id: &str, mediation: &str, stage: &str, reason: &str,
+    unsupported_extensions: &str,
+) {
+    let Ok(request_id) = uuid::Uuid::parse_str(request_id) else { return; };
+    if !matches!(kind, "create" | "get") || !matches!(
+        stage, "native_begin" | "origin_check" | "gate_pending" | "app_pending" | "fallback" | "error" | "completed"
+    ) {
+        return;
+    }
+    // RP ID 只能是域名，拒绝 URL、用户名及可能改变日志格式的字符。
+    let rp_id = if rp_id.len() <= 253 && rp_id.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) { rp_id } else { "-" };
+    let mediation = match mediation {
+        "" | "default" => "default",
+        "optional" | "required" | "conditional" | "silent" => mediation,
+        _ => "unknown",
+    };
+    let reason = if !reason.is_empty() && reason.len() <= 64
+        && reason.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_') {
+        reason
+    } else { "-" };
+    let mut event = format!(
+        "request_id={request_id} kind={kind} rp_id={rp_id} mediation={mediation} stage={stage} reason={reason}"
+    );
+    if stage == "fallback" && reason == "unsupported_extensions" {
+        let names = unsupported_extensions.split(',').filter(|name| {
+            !name.is_empty() && name.len() <= 64
+                && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }).take(16).collect::<Vec<_>>();
+        if !names.is_empty() {
+            event.push_str(" unsupported_extensions=");
+            event.push_str(&names.join(","));
+        }
+    }
+    log(LogLevel::Debug, "passkey", &event);
+}
+
 /// 网络层只上报固定分类和 HTTP 状态，不能把远端地址或异常原文写进日志。
 pub fn webdav_error(operation: u32, phase: u32, directory: u32, status: u32, reason: u32) {
     let operation = match operation {

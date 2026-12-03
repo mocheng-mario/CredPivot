@@ -667,7 +667,7 @@ async fn handle_request_inner(
                 if !related_origins.is_empty() {
                     crate::diagnostics::debug("passkey", "related origin request failed validation");
                 }
-                return AgentResponse::ok(json!({"state":"fallback"}));
+                return AgentResponse::ok(json!({"state":"fallback","fallback_reason":"request_validation_failed"}));
             }
         }
     } else {
@@ -978,7 +978,9 @@ async fn handle_request_inner(
                 Ok(c) => c,
                 Err(_) => return AgentResponse::err("vault_error","读取通行密钥失败"),
             };
-            if !request.create && candidates.is_empty() { return AgentResponse::ok(json!({"state":"fallback"})); }
+            if !request.create && candidates.is_empty() {
+                return AgentResponse::ok(json!({"state":"fallback","fallback_reason":"no_matching_credential"}));
+            }
             let preferred = if request.create && !suggested_linked_login_id.is_empty() {
                 let selected_mfa = opt_nonempty(&suggested_mfa_id)
                     .map(|mfa| (suggested_linked_login_id.as_str(), mfa));
@@ -1081,7 +1083,7 @@ async fn handle_request_inner(
                 json!({"state":"retry_origin"})
             } else if use_browser {
                 let creating = !matches!(&pending.request, BrowserRequest::Authorized(request) if !request.create);
-                json!({"state":"fallback","wait_for_focus":creating})
+                json!({"state":"fallback","wait_for_focus":creating,"fallback_reason":"browser_selected"})
             }
             else if !approved { crate::passkey::rejected("NotAllowedError","用户取消了通行密钥操作") }
             else {
