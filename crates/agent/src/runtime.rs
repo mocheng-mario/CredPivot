@@ -101,6 +101,10 @@ impl AgentRuntime {
                 if v.unlocked {
                     if v.try_restore_point_if_due().is_err() {
                         crate::diagnostics::warn("backup", "scheduled restore point failed");
+                    } else if let Some(db) = &v.db {
+                        if credpivot_core::retry_restore_point_pruning(&v.vault_dir, db.conn()).is_err() {
+                            crate::diagnostics::warn("backup", "restore point retention cleanup failed; will retry");
+                        }
                     }
                 }
             }

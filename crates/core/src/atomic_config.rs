@@ -39,6 +39,7 @@ pub fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| CoreError::io("output path has no parent"))?;
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
     fs::create_dir_all(parent).map_err(|e| CoreError::io(e.to_string()))?;
     let name = path
         .file_name()

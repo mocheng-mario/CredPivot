@@ -213,6 +213,7 @@ pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>
     dest.execute("DELETE FROM local_usage", [])?;
     // 同步绑定、共同基线和临时远端解密材料属于本机状态；恢复副本须明确重新接入。
     dest.execute("DELETE FROM sync_state", [])?;
+    dest.execute("DELETE FROM vault_settings WHERE key=?1", [crate::restore_point::SETTINGS_RESTORE_PRUNE_PENDING])?;
     dest.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(dest);
     let bytes = fs::read(tmp.path()).map_err(|e| CoreError::io(e.to_string()))?;

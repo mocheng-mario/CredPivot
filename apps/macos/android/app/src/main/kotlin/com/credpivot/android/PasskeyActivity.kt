@@ -42,6 +42,7 @@ class PasskeyActivity : Activity() {
     private lateinit var unlockButton: Button
     private lateinit var passwordButton: Button
     private lateinit var confirmButton: Button
+    private lateinit var partitionControls: LinearLayout
     private lateinit var rows: LinearLayout
     private var selectedCredential = ""
     private val loginRows = mutableListOf<Pair<String, LinearLayout>>()
@@ -117,6 +118,8 @@ class PasskeyActivity : Activity() {
         passwordButton = secondaryButton(strings.get(R.string.autofill_master_password)) { prepare("password") }
         root.addView(spaced(unlockButton, 8))
         root.addView(spaced(passwordButton, 8))
+        partitionControls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(partitionControls)
         rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(spaced(rows, 8))
         confirmButton = primaryButton(strings.get(R.string.passkey_confirm)) { authorizeSelection() }
@@ -150,6 +153,9 @@ class PasskeyActivity : Activity() {
 
     private fun prepare(mode: String = "authenticateTouchId") {
         if (busy || !active) return
+        generation++
+        partitionControls.removeAllViews()
+        clearEntries()
         source = null
         updateBusy(true)
         showNotice(strings.get(R.string.passkey_preparing), false)
@@ -171,15 +177,18 @@ class PasskeyActivity : Activity() {
         }
     }
 
-    private fun execute(action: () -> Unit, stage: String = "credential_request", complete: () -> Unit = {}) {
+    private fun execute(
+        action: () -> Unit, stage: String = "credential_request", isCurrent: () -> Boolean = { true },
+        complete: () -> Unit = {},
+    ) {
         val current = epoch.get()
         worker.execute {
             try {
                 if (!active || current != epoch.get()) return@execute
                 action()
-                main.post { if (active && current == epoch.get()) complete() }
+                main.post { if (active && !isFinishing && current == epoch.get() && isCurrent()) complete() }
             } catch (error: Exception) {
-                main.post { if (active && current == epoch.get()) {
+                main.post { if (active && !isFinishing && current == epoch.get() && isCurrent()) {
                     delivering = false
                     updateBusy(false)
                     if (error !is AgentFailure || !showOriginWarning(error.code, error.details)) {
@@ -233,14 +242,13 @@ class PasskeyActivity : Activity() {
             .put("client_data_hash", hash?.let { Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING) } ?: JSONObject.NULL)
             .put("complete", complete).put("credential_id", credential).put("linked_login_id", linkedLoginId)
 
-    private fun call(complete: Boolean = false, credential: String = "", linkedLoginId: String = ""): JSONObject =
-        NativeAgent.call("partition_request", "partition_id" to partition, "request" to passkeyRequest(complete, credential, linkedLoginId))
+    private fun call(partitionId: String, complete: Boolean = false, credential: String = "", linkedLoginId: String = ""): JSONObject =
+        NativeAgent.call("partition_request", "partition_id" to partitionId, "request" to passkeyRequest(complete, credential, linkedLoginId))
 
     private fun load() {
         updateBusy(true)
         var partitions = JSONArray()
         execute({ partitions = NativeAgent.call("vault_manage", "action" to JSONObject().put("action", "partition_list")).getJSONArray("partitions") }) {
-            rows.removeAllViews()
             val values = (0 until partitions.length()).map { partitions.getJSONObject(it) }
             if (values.isEmpty()) {
                 updateBusy(false)
@@ -252,9 +260,9 @@ class PasskeyActivity : Activity() {
             passwordButton.visibility = View.GONE
             if (values.none { it.getString("id") == partition }) partition = values.first().getString("id")
             if (values.size > 1) {
-                rows.addView(sectionLabel(strings.get(R.string.passkey_partition)))
+                partitionControls.addView(sectionLabel(strings.get(R.string.passkey_partition)))
                 val names = values.map { it.getString("name") }.toTypedArray()
-                rows.addView(spaced(Button(this, null, 0, R.style.CredentialAction).apply {
+                partitionControls.addView(spaced(Button(this, null, 0, R.style.CredentialAction).apply {
                     fun selectedIndex() = values.indexOfFirst { it.getString("id") == partition }
                     fun updateLabel() { text = "${names[selectedIndex()]}  ▾" }
                     updateLabel()
@@ -275,43 +283,37 @@ class PasskeyActivity : Activity() {
                     }
                 }, 8))
             }
-            updateBusy(false); showEntries()
+            showEntries()
         }
     }
 
     private var returning = false
 
+    private fun clearEntries() {
+        rows.removeAllViews()
+        loginRows.clear()
+        selectCredential("")
+        confirmButton.visibility = View.GONE
+    }
+
     private fun showEntries() {
         val requestGeneration = ++generation
+        val requestedPartition = partition
+        val isCurrent = { requestGeneration == generation && requestedPartition == partition }
+        updateBusy(true)
+        clearEntries()
         var result = JSONObject()
         var simplify = false
         execute({
-            result = call()
+            result = call(requestedPartition)
             simplify = !create && runCatching {
                 NativeAgent.call("app_settings_get").getJSONObject("settings").optBoolean("simplify_single_confirmation", true)
             }.getOrDefault(false)
-        }) {
-            if (requestGeneration != generation) return@execute
-            val kept = if (rows.childCount > 0 && rows.getChildAt(0) is TextView && (rows.getChildAt(1) as? Spinner) != null) 2
-                else if (rows.childCount > 0 && rows.getChildAt(0) is Spinner) 1 else 0
-            if (rows.childCount > kept) rows.removeViews(kept, rows.childCount - kept)
+        }, isCurrent = isCurrent) {
+            updateBusy(false)
             site.text = strings.get(R.string.passkey_target, result.getString("rp_id"), appLabel(), origin)
             site.visibility = View.VISIBLE
             showNotice("", false)
-            val entriesForLogin = if (create) null else result.optJSONArray("items") ?: JSONArray()
-            if (entriesForLogin != null && simplify && entriesForLogin.length() == 1 && !returning) {
-                val entry = entriesForLogin.getJSONObject(0)
-                val credentialPartition = entry.optString("partition_id")
-                val credentialId = entry.optString("credential_id")
-                if (credentialPartition.isNotEmpty() && credentialId.isNotEmpty()) {
-                    partition = credentialPartition
-                    returning = true
-                    // 解锁状态不代表敏感操作授权仍有效；复用现有验证流程处理授权过期。
-                    authenticate { finishSelection(credentialId, "", credentialPartition) }
-                    return@execute
-                }
-            }
-            confirmButton.visibility = View.GONE
             if (create) {
                 val blocked = result.optBoolean("excluded")
                 val unavailable = result.optBoolean("login_candidates_unavailable")
@@ -339,14 +341,13 @@ class PasskeyActivity : Activity() {
                 }
                 rows.addView(choices)
                 rows.addView(spaced(primaryButton(strings.get(R.string.passkey_create_account, result.optString("username"))) {
-                    if (requestGeneration == generation) {
+                    if (isCurrent() && !busy) {
                         val selected = choices.findViewById<RadioButton>(choices.checkedRadioButtonId)?.tag as? Int ?: 0
-                        confirm("", logins.getOrNull(selected - 1))
+                        confirm(logins.getOrNull(selected - 1))
                     }
                 }, 12))
             } else {
                 val entries = result.optJSONArray("items") ?: JSONArray()
-                loginRows.clear()
                 rows.addView(spaced(sectionLabel(strings.get(R.string.passkey_accounts)), 16))
                 if (entries.length() == 0) rows.addView(spaced(sectionLabel(strings.get(R.string.autofill_no_results)), 8))
                 for (i in 0 until entries.length()) {
@@ -355,12 +356,18 @@ class PasskeyActivity : Activity() {
                     val username = entry.optString("username")
                     val name = entry.optString("display_name")
                     val row = credentialRow(username.ifBlank { name.ifBlank { strings.get(R.string.passkey_accounts) } },
-                        if (name == username) "" else name) { selectCredential(credentialId) }
+                        if (name == username) "" else name) { if (isCurrent() && !busy) selectCredential(credentialId) }
                     loginRows += credentialId to row
                     rows.addView(spaced(row, 8))
                 }
                 confirmButton.visibility = if (entries.length() == 0) View.GONE else View.VISIBLE
                 selectCredential(if (entries.length() == 1) entries.getJSONObject(0).getString("credential_id") else "")
+                if (simplify && !returning && entries.length() == 1 && selectedCredential.isNotEmpty() &&
+                    entries.getJSONObject(0).optString("partition_id") == requestedPartition) {
+                    returning = true
+                    // 先显示候选；取消快捷验证后仍能手动确认同一次请求。
+                    authorizeSelection()
+                }
             }
         }
     }
@@ -379,35 +386,37 @@ class PasskeyActivity : Activity() {
         if (create || busy || selectedCredential.isEmpty()) return
         val credential = selectedCredential
         val selectedPartition = partition
-        authenticate { finishSelection(credential, "", selectedPartition) }
+        val selectionGeneration = generation
+        authenticate { finishSelection(credential, "", selectedPartition, selectionGeneration) }
     }
 
-    private fun confirm(credential: String, login: JSONObject? = null) {
+    private fun confirm(login: JSONObject?) {
         if (busy) return
         val selectedPartition = partition
+        val selectionGeneration = generation
         val linkedLoginId = login?.getString("id").orEmpty()
         val association = if (!create) "" else "\n\n" + (
             if (login == null) strings.get(R.string.passkey_no_account)
             else strings.get(R.string.passkey_linked_account, "${login.getString("title")} · ${login.getString("username")} · ${login.getString("origin")}"))
         AlertDialog.Builder(this, R.style.CredentialDialogTheme).setTitle(strings.get(if (create) R.string.passkey_create else R.string.passkey_login_title))
             .setMessage(site.text.toString() + association).setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(strings.get(R.string.passkey_add)) { _, _ -> authenticate {
-                finishSelection(credential, linkedLoginId, selectedPartition)
-            } }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            .setPositiveButton(strings.get(R.string.passkey_add)) { _, _ ->
+                if (selectionGeneration == generation && selectedPartition == partition) {
+                    authenticate { finishSelection("", linkedLoginId, selectedPartition, selectionGeneration) }
+                }
+            }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
-    private fun finishSelection(credential: String, linkedLoginId: String, selectedPartition: String) {
-        delivering = true
-        if (selectedPartition != partition) {
-            delivering = false
-            returning = false
+    private fun finishSelection(credential: String, linkedLoginId: String, selectedPartition: String, selectionGeneration: Int) {
+        if (!active || isFinishing) return
+        if (selectedPartition != partition || selectionGeneration != generation) {
             showNotice(strings.get(R.string.passkey_failed), true)
-            releasePromptGuard()
             return
         }
+        delivering = true
         updateBusy(true)
         var response = ""
-        execute({ response = call(true, credential, linkedLoginId).getJSONObject("result").toString() }) {
+        execute({ response = call(selectedPartition, true, credential, linkedLoginId).getJSONObject("result").toString() }) {
             try {
                 val result = Intent()
                 if (create) PendingIntentHandler.setCreateCredentialResponse(result, CreatePublicKeyCredentialResponse(response))
@@ -498,8 +507,8 @@ class PasskeyActivity : Activity() {
         showNotice(strings.get(reason), true)
         unlockButton.visibility = View.GONE
         passwordButton.visibility = View.GONE
-        confirmButton.visibility = View.GONE
-        rows.removeAllViews()
+        partitionControls.removeAllViews()
+        clearEntries()
         return true
     }
 

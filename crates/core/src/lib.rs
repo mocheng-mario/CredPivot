@@ -62,7 +62,7 @@ pub use repo_m2::{
 };
 pub use restore_point::{
     create_restore_point, create_restore_point_for_risky_op, create_restore_point_if_due,
-    list_restore_points, mark_restore_dirty, should_create_restore_point, RestorePointInfo,
+    list_restore_points, mark_restore_dirty, retry_restore_point_pruning, should_create_restore_point, RestorePointInfo,
     MAX_RESTORE_POINTS, RESTORE_POINTS_DIR,
 };
 pub use credential_groups::{

@@ -67,7 +67,7 @@ fn publish_vault_to_empty_dir<T>(
     }
     directory.create(&staging).map_err(|e| CoreError::io(e.to_string()))?;
     let prepared = prepare(&staging)?;
-    sync_rebuilt_directory(&staging)?;
+    sync_vault_directory(&staging)?;
     ensure_empty_target(target)?;
     // rename 拒绝覆盖非空目录；失败清理只涉及本次创建的临时目录。
     fs::rename(&staging, target).map_err(vault_publish_error)?;
@@ -355,7 +355,7 @@ pub fn security_rebuild_in_dir(
     // 本地历史全部保留；复制失败时不能切换或删除原保险库。
     if let Err(e) = preserve_restore_points_from_backup(dir, &staging)
         .and_then(|_| preserve_sync_backups(dir, &staging))
-        .and_then(|_| sync_rebuilt_directory(&staging)) {
+        .and_then(|_| sync_vault_directory(&staging)) {
         cleanup_failed_target(&staging);
         return Err(e);
     }
@@ -427,13 +427,13 @@ fn exchange_vault_directories(active: &Path, staged: &Path) -> Result<()> {
     }
 }
 
-/// 交换之前落盘新库及备份目录，不能在原文件删除后才依赖尚未刷盘的复制内容。
-fn sync_rebuilt_directory(directory: &Path) -> Result<()> {
+/// 发布前同步目录及文件，确保后续切换或裁剪可依赖这份副本。
+pub(crate) fn sync_vault_directory(directory: &Path) -> Result<()> {
     for entry in fs::read_dir(directory).map_err(|error| CoreError::io(error.to_string()))? {
         let entry = entry.map_err(|error| CoreError::io(error.to_string()))?;
         let kind = entry.file_type().map_err(|error| CoreError::io(error.to_string()))?;
         if kind.is_dir() {
-            sync_rebuilt_directory(&entry.path())?;
+            sync_vault_directory(&entry.path())?;
         } else if kind.is_file() {
             fs::File::open(entry.path()).and_then(|file| file.sync_all())
                 .map_err(|error| CoreError::io(error.to_string()))?;
