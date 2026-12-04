@@ -29,11 +29,11 @@
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
 		A17C0101204400010003C045 /* credpivot-native-host in Resources */ = {isa = PBXBuildFile; fileRef = A17C0102204400010003C045 /* credpivot-native-host */; };
 		A17C0103204400010003C045 /* credpivot-chrome-extension in Resources */ = {isa = PBXBuildFile; fileRef = A17C0104204400010003C045 /* credpivot-chrome-extension */; };
-		A17C010B204400010003C045 /* credpivot-firefox-manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = A17C010C204400010003C045 /* credpivot-firefox-manifest.json */; };
 		A17C0105204400010003C045 /* credpivot-askpass in Resources */ = {isa = PBXBuildFile; fileRef = A17C0106204400010003C045 /* credpivot-askpass */; };
-		A17C0109204400010003C045 /* credpivot-git-ssh in Resources */ = {isa = PBXBuildFile; fileRef = A17C010A204400010003C045 /* credpivot-git-ssh */; };
-		A17C010D204400010003C045 /* credpivot-connect in Resources */ = {isa = PBXBuildFile; fileRef = A17C010E204400010003C045 /* credpivot-connect */; };
 		A17C0107204400010003C045 /* ssh-expect-pass.exp in Resources */ = {isa = PBXBuildFile; fileRef = A17C0108204400010003C045 /* ssh-expect-pass.exp */; };
+		A17C0109204400010003C045 /* credpivot-git-ssh in Resources */ = {isa = PBXBuildFile; fileRef = A17C010A204400010003C045 /* credpivot-git-ssh */; };
+		A17C010B204400010003C045 /* credpivot-firefox-manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = A17C010C204400010003C045 /* credpivot-firefox-manifest.json */; };
+		A17C010D204400010003C045 /* credpivot-connect in Resources */ = {isa = PBXBuildFile; fileRef = A17C010E204400010003C045 /* credpivot-connect */; };
 		CP10F0012044CP0010003C045 /* CredPivotPlatform.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0012044CP0010003C045 /* CredPivotPlatform.swift */; };
 		CP10F0022044CP0020003C045 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0022044CP0020003C045 /* MenuBarController.swift */; };
 		CP10F0032044CP0030003C045 /* LifecycleBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0032044CP0030003C045 /* LifecycleBridge.swift */; };
@@ -76,7 +76,7 @@
 		331C80D7294CF71000263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
 		333000ED22D3DE5D00554162 /* Warnings.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Warnings.xcconfig; sourceTree = "<group>"; };
 		335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GeneratedPluginRegistrant.swift; sourceTree = "<group>"; };
-		33CC10ED2044A3C60003C045 /* credpivot_macos.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = credpivot_macos.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		33CC10ED2044A3C60003C045 /* CredPivot Debug.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "CredPivot Debug.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		33CC10F02044A3C60003C045 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		33CC10F22044A3C60003C045 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = Runner/Assets.xcassets; sourceTree = "<group>"; };
 		33CC10F52044A3C60003C045 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.xib; name = Base; path = Base.lproj/MainMenu.xib; sourceTree = "<group>"; };
@@ -92,11 +92,11 @@
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		A17C0102204400010003C045 /* credpivot-native-host */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = "credpivot-native-host"; sourceTree = "<group>"; };
 		A17C0104204400010003C045 /* credpivot-chrome-extension */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "credpivot-chrome-extension"; sourceTree = "<group>"; };
-		A17C010C204400010003C045 /* credpivot-firefox-manifest.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "credpivot-firefox-manifest.json"; sourceTree = "<group>"; };
 		A17C0106204400010003C045 /* credpivot-askpass */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = "credpivot-askpass"; sourceTree = "<group>"; };
-		A17C010A204400010003C045 /* credpivot-git-ssh */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = "credpivot-git-ssh"; sourceTree = "<group>"; };
-		A17C010E204400010003C045 /* credpivot-connect */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = "credpivot-connect"; sourceTree = "<group>"; };
 		A17C0108204400010003C045 /* ssh-expect-pass.exp */ = {isa = PBXFileReference; lastKnownFileType = text.script; path = "ssh-expect-pass.exp"; sourceTree = "<group>"; };
+		A17C010A204400010003C045 /* credpivot-git-ssh */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = "credpivot-git-ssh"; sourceTree = "<group>"; };
+		A17C010C204400010003C045 /* credpivot-firefox-manifest.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "credpivot-firefox-manifest.json"; sourceTree = "<group>"; };
+		A17C010E204400010003C045 /* credpivot-connect */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = "credpivot-connect"; sourceTree = "<group>"; };
 		CP10R0012044CP0010003C045 /* CredPivotPlatform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredPivotPlatform.swift; sourceTree = "<group>"; };
 		CP10R0022044CP0020003C045 /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarController.swift; sourceTree = "<group>"; };
 		CP10R0032044CP0030003C045 /* LifecycleBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LifecycleBridge.swift; sourceTree = "<group>"; };
@@ -157,7 +157,7 @@
 		33CC10EE2044A3C60003C045 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				33CC10ED2044A3C60003C045 /* credpivot_macos.app */,
+				33CC10ED2044A3C60003C045 /* CredPivot Debug.app */,
 				331C80D5294CF71000263BE5 /* RunnerTests.xctest */,
 			);
 			name = Products;
@@ -255,7 +255,7 @@
 			);
 			name = Runner;
 			productName = Runner;
-			productReference = 33CC10ED2044A3C60003C045 /* credpivot_macos.app */;
+			productReference = 33CC10ED2044A3C60003C045 /* CredPivot Debug.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
