@@ -198,8 +198,10 @@ pub fn change_master_password_in_dir(
     let vmk = cfg.unlock_master(old_password)?;
     cfg.verify_mac(&vmk)?;
     let next = rewrap_master_password(&cfg, new_password, &vmk)?;
-    // 先持久化改密意图；配置替换后即使进程退出，也能沿用原同步基准发布新密码。
     let db = local_db::open_database(dir, &vmk)?;
+    // 验证旧主密码后再创建恢复点，避免输错密码时触发裁剪。
+    crate::create_restore_point_for_risky_op(dir, &vmk, db.conn())?;
+    // 先持久化改密意图；配置替换后即使进程退出，也能沿用原同步基准发布新密码。
     crate::sync::stage_password_change(&db, &cfg, &next, &vmk)?;
     drop(db);
     write_vault_json_atomic(dir, &next)?;

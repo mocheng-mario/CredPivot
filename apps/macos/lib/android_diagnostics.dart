@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'agent_bridge.dart';
 import 'app_ui.dart';
-import 'touch_id_gate.dart';
 import 'component_versions.dart';
 
 class AndroidDiagnosticsPage extends StatefulWidget {
@@ -57,9 +56,17 @@ class _AndroidDiagnosticsPageState extends State<AndroidDiagnosticsPage> {
             key: ValueKey(data['level']), initialValue: levels.contains(data['level']) ? data['level'] as String : 'info',
             items: levels.map((level) => DropdownMenuItem(value: level, child: Text(level.toUpperCase()))).toList(),
             onChanged: busy ? null : (value) async {
-              if (value == null || !await requireTouchId(context, reason: tr('android.diagnostics.recording')) || !mounted) return;
-              try { await AgentBridge.setDiagnosticLogLevel(value); await load(); }
-              catch (_) { if (mounted) setState(() => error = tr('android.diagnostics.failed')); }
+              if (value == null || busy) return;
+              setState(() { busy = true; error = ''; });
+              try {
+                await AgentBridge.setDiagnosticLogLevel(value);
+              } catch (_) {
+                if (mounted) setState(() => error = tr('android.diagnostics.failed'));
+                return;
+              } finally {
+                if (mounted) setState(() => busy = false);
+              }
+              if (mounted) await load();
             })),
         ])),
         const SizedBox(height: 16),

@@ -198,7 +198,7 @@ impl VaultAction {
             Self::GeneratePassword { .. }
                 | Self::PartitionList | Self::PartitionMovePreview { .. }
                 | Self::ListSort { .. }
-                | Self::DuplicateLogins { .. }
+                | Self::DuplicateLogins { .. } | Self::LoginMergePreview { .. }
                 | Self::PartitionCreate { .. } | Self::PartitionRename { .. } | Self::PartitionReorder { .. }
                 | Self::GroupRename { .. }
                 | Self::SshGitRulesTest { .. } | Self::SshGitBindings | Self::SshGitIdentityPreview { .. }

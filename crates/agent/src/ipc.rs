@@ -701,8 +701,7 @@ async fn handle_request_inner(
         | AgentRequest::TotpReveal { .. } | AgentRequest::RecoveryCodesGet { .. }
         | AgentRequest::RecoveryCodesUpdate { .. }
         | AgentRequest::ServerProfileUpdate { .. } | AgentRequest::SshSessionPrepare { .. }
-        | AgentRequest::ImportBitwarden { .. } | AgentRequest::VaultChangePassword { .. }
-        | AgentRequest::VaultExportOvb { .. } | AgentRequest::RestorePointRecover { .. }
+        | AgentRequest::ImportBitwarden { .. } | AgentRequest::RestorePointRecover { .. }
         | AgentRequest::VaultMigrate { .. } | AgentRequest::VaultSecurityRebuild { .. })
         || matches!(&req, AgentRequest::VaultManage { action } if action.requires_sensitive_auth())) {
         let mut v = st.vault.lock().await;
@@ -1252,8 +1251,8 @@ async fn handle_request_inner(
             let protection_changed = security_changed
                 || old.restore_interval_hours != settings.restore_interval_hours
                 || old.restore_keep_count != settings.restore_keep_count;
-            if protection_changed && v.vault_exists() && !v.authorize_sensitive_operation() {
-                return AgentResponse::err("auth_required", "identity verification required");
+            if protection_changed && v.vault_exists() && (!v.unlocked || v.idle_expired_with_settings(&old)) {
+                return AgentResponse::err("locked", "vault locked");
             }
             if let Err(error) = credpivot_core::write_app_settings(&settings) {
                 if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -1478,6 +1477,7 @@ async fn handle_request_inner(
                     AgentResponse::ok(json!({ "changed": true }))
                 }
                 Err(AgentError::Vault(message)) if message.starts_with("sync.") => AgentResponse::err("sync_error", message),
+                Err(AgentError::BadUnlock) => AgentResponse::err("bad_unlock", "vault.unlock.text.item2"),
                 Err(e) => AgentResponse::err("change_password", e.to_string()),
             }
         }
@@ -1488,6 +1488,7 @@ async fn handle_request_inner(
             }
             match v.export_ovb(&output_path, &password) {
                 Ok(()) => AgentResponse::ok(json!({ "exported": true, "path": output_path })),
+                Err(AgentError::BadUnlock) => AgentResponse::err("bad_unlock", "vault.exportOvb.passwordInvalid"),
                 Err(e) => AgentResponse::err("export_ovb", e.to_string()),
             }
         }

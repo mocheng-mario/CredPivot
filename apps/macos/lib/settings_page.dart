@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import 'agent_bridge.dart';
 import 'app_ui.dart';
 import 'terminal_settings.dart';
-import 'touch_id_gate.dart';
 import 'theme_color_picker.dart';
 import 'ssh_git_ui.dart';
 
@@ -557,9 +556,7 @@ class _SettingsPageState extends State<SettingsPage> {
         setState(() => _message = tr('settings.save.status'));
         return;
       }
-      if (current['vault_exists'] == true) {
-        if (!await requireTouchId(context, reason: tr('settings.save.reason'))) return;
-      } else {
+      if (current['vault_exists'] != true) {
         final confirmed = await showDialog<bool>(
             context: context,
             builder: (ctx) => AlertDialog(

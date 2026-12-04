@@ -2754,7 +2754,9 @@ final class CredPivotPlatform: NSObject {
       }
       if refreshLocalUnlock {
         let reply = response
-        LocalVaultUnlock.enroll(allowBiometricPrompt: requestType != "sync_apply") { result(reply) }
+        // 改密时只更新本机解锁策略，后量子密钥的指纹验证留到下次主动解锁或配置。
+        let allowBiometricPrompt = requestType != "sync_apply" && requestType != "vault_change_password"
+        LocalVaultUnlock.enroll(allowBiometricPrompt: allowBiometricPrompt) { result(reply) }
       } else {
         result(response)
       }

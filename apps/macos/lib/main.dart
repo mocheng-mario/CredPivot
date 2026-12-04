@@ -844,7 +844,6 @@ class _VaultHomePageState extends State<VaultHomePage> {
       _appendLog(tr('vault.changePassword.mismatch'));
       return;
     }
-    if (!await requireTouchId(context, reason: tr('vault.changePassword.reason')) || !mounted) return;
     await _run(tr('vault.changePassword.text.item2'), () async {
       await AgentBridge.vaultChangePassword(currentPassword, newPassword);
       _password.clear();
@@ -874,10 +873,6 @@ class _VaultHomePageState extends State<VaultHomePage> {
               try {
                 final path = await AgentBridge.pickSaveFile();
                 if (path == null || !ctx.mounted || closing) return;
-                // 首页密码框会在解锁后清空，不能作为导出凭据；主密码验证同时完成敏感授权。
-                // 选定路径后再验证，避免用户停留在保存面板期间授权过期。
-                await AgentBridge.request({'type': 'verify_master_password', 'password': secret});
-                if (!ctx.mounted || closing) return;
                 await AgentBridge.vaultExportOvb(path, secret);
                 if (ctx.mounted) {
                   closing = true;

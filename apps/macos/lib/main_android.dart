@@ -284,17 +284,15 @@ class _AndroidHomeState extends State<_AndroidHome> {
   });
 
   Future<void> _export() => _backupOperation('android.backup.exportReason', () async {
+    final startedGeneration = generation;
     _backupStage('android.backup.stage.password');
     final secret = await _askPassword(tr('android.backup.exportPassword'));
-    if (secret == null || !mounted) return;
-    _backupStage('android.backup.stage.authorize');
-    if (!await requireTouchId(context, reason: tr('android.backup.exportReason')) || !mounted) return;
+    if (secret == null || !mounted || !unlocked || startedGeneration != generation) return;
     final paths = await channel.invokeMapMethod<String, dynamic>('androidPaths') ?? {};
+    if (!mounted || !unlocked || startedGeneration != generation) return;
     final path = '${paths['cache']}/backup-${DateTime.now().microsecondsSinceEpoch}.ovb';
     String? saved;
     try {
-      _backupStage('android.backup.stage.verify');
-      await AgentBridge.request({'type': 'verify_master_password', 'password': secret});
       _backupStage('android.backup.stage.encrypt');
       await AgentBridge.vaultExportOvb(path, secret);
       _backupStage('android.backup.stage.save');
@@ -317,10 +315,12 @@ class _AndroidHomeState extends State<_AndroidHome> {
   });
 
   Future<void> _changePassword() async {
+    if (busy || !unlocked) return;
+    final startedGeneration = generation;
     final old = await _askPassword(tr('android.password.current'));
-    if (old == null || !mounted) return;
+    if (old == null || !mounted || !unlocked || startedGeneration != generation) return;
     final next = await _askPassword(tr('android.password.new'), confirm: true);
-    if (next == null || !mounted || !await requireTouchId(context, reason: tr('android.password.change')) || !mounted) return;
+    if (next == null || !mounted || !unlocked || startedGeneration != generation) return;
     await _run(() async {
       await AgentBridge.vaultChangePassword(old, next);
       await refresh();
@@ -402,8 +402,9 @@ class _AndroidHomeState extends State<_AndroidHome> {
   }
 
   Future<void> _hostName() async {
+    final startedGeneration = generation;
     final info = await AgentBridge.syncHostInfo();
-    if (!mounted) return;
+    if (!mounted || !unlocked || startedGeneration != generation) return;
     final controller = TextEditingController(text: info['sync_host_name_override']?.toString() ?? '');
     ModalRoute<String>? route;
     String? value;
@@ -416,7 +417,7 @@ class _AndroidHomeState extends State<_AndroidHome> {
             FilledButton(onPressed: () => Navigator.pop(ctx, controller.text.trim()), child: const LText('common.save'))]);
       });
     } finally { await route?.completed; controller.dispose(); }
-    if (value == null || !mounted || !await requireTouchId(context, reason: tr('android.sync.hostName')) || !mounted) return;
+    if (value == null || !mounted || !unlocked || startedGeneration != generation) return;
     await _run(() async { await AgentBridge.setSyncHostName(value!); if (mounted) setState(() {}); });
   }
 
@@ -688,6 +689,7 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
     } catch (_) { if (mounted) setState(() => message = tr('android.settings.loadFailed')); }
   }
   Future<void> save() async {
+    if (busy) return;
     for (final entry in limits.entries) {
       final value = int.tryParse(controllers[entry.key]?.text ?? '');
       if (value == null || value < entry.value.$1 || value > entry.value.$2 || (entry.key == 'vault_idle_seconds' && value % 60 != 0)) {
@@ -697,7 +699,6 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
         }); return;
       }
     }
-    if (busy || !await requireTouchId(context, reason: tr('android.settings.saveReason')) || !mounted) return;
     setState(() { busy = true; message = ''; });
     try {
       final current = Map<String, dynamic>.from((await AgentBridge.fetchAppSettings())['settings'] as Map);
@@ -714,8 +715,10 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
         settings = Map<String, dynamic>.from(response['settings'] as Map);
         message = tr('android.settings.saved');
       });
-    } catch (error) {
-      if (mounted) setState(() => message = error is AgentException ? error.message : tr('android.settings.invalid'));
+    } on AgentException catch (error) {
+      if (mounted) setState(() => message = error.code == 'locked' ? AgentBridge.diagnosticMessage(error) : error.message);
+    } catch (_) {
+      if (mounted) setState(() => message = tr('android.settings.invalid'));
     } finally { if (mounted) setState(() => busy = false); }
   }
   Future<void> toggleBiometric() async {
@@ -797,10 +800,18 @@ class _AndroidSettingsState extends State<_AndroidSettings> with WidgetsBindingO
   }
 
   Future<void> resetDefaults() async {
-    if (busy || !await requireTouchId(context, reason: tr('android.settings.reset')) || !mounted) return;
-    setState(() { busy = true; message = ''; });
+    if (busy) return;
+    setState(() => busy = true);
     try {
+      final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+        title: const LText('android.settings.reset'),
+        content: const LText('android.settings.resetConfirm'),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const LText('common.cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const LText('common.confirm'))]));
+      if (confirmed != true || !mounted) return;
+      setState(() => message = '');
       final backup = AgentBridge.payloadOf(await AgentBridge.request({'type': 'app_settings_backup'}));
+      if (!mounted) return;
       final next = {...settings};
       // 只恢复本页配置，不改变保险库位置、WebDAV 接入或设备名称。
       for (final key in [...fields.keys, 'theme', 'language', 'accent_color', 'auto_unlock_on_wake', 'simplify_single_confirmation']) { next[key] = defaults[key]; }

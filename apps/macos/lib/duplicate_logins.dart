@@ -44,8 +44,6 @@ class _DuplicateLoginsState extends State<_DuplicateLogins> {
     try {
       final keeper = keepers[index]!;
       final sources = (groups[index]['items'] as List).map((r) => r['id'].toString()).where((id) => id != keeper).toList();
-      if (!await requireTouchId(context, reason: 'duplicates.compare', confirmAction: false)) return;
-      if (!mounted) return;
       final plan = await AgentBridge.manage({'action':'login_merge_preview','keeper':keeper,'sources':sources});
       if (!mounted) return;
       final items = (plan['items'] as List).cast<Map>();
@@ -62,24 +60,29 @@ class _DuplicateLoginsState extends State<_DuplicateLogins> {
         tr('duplicates.customFields'): (r) => '${r['custom_field_count']}',
         tr('duplicates.servers'): (r) => '${r['server_count']}',
       };
-      final accepted = await showDialog<bool>(context:context,builder:(ctx) => AlertDialog(
-        title:const LText('duplicates.confirm'),
-        content:SizedBox(width:760,height:MediaQuery.sizeOf(ctx).height*.65,child:SingleChildScrollView(child:Column(
-          crossAxisAlignment:CrossAxisAlignment.stretch,children:[
-            const LText('duplicates.mergeHelp'),
-            const SizedBox(height:12),
-            SingleChildScrollView(scrollDirection:Axis.horizontal,child:DataTable(dataRowMaxHeight:double.infinity,
-              columns:[const DataColumn(label:Text('')),for(final item in items) DataColumn(label:SizedBox(width:160,
-                child:Text('${item['id'] == keeper ? '${tr('duplicates.keeper')} · ' : ''}${item['title']}')))],
-              rows:[for(final field in fields.entries) DataRow(cells:[DataCell(Text(field.key)),
-                for(final item in items) DataCell(SizedBox(width:160,child:SelectableText(field.value(item))))])])),
-            const SizedBox(height:12),
-            LText('duplicates.summary',args:{'count':sources.length,'history':plan['history_count'],'candidates':plan['candidate_count']}),
-            const LText('duplicates.restoreHelp'),
-          ]))),
-        actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const LText('common.cancel')),
-          FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const LText('duplicates.confirm'))],
-      )) == true;
+      ModalRoute<bool>? confirmationRoute;
+      final accepted = await showDialog<bool>(context:context,builder:(ctx) {
+        confirmationRoute ??= ModalRoute.of<bool>(ctx);
+        return AlertDialog(
+          title:const LText('duplicates.confirm'),
+          content:SizedBox(width:760,height:MediaQuery.sizeOf(ctx).height*.65,child:SingleChildScrollView(child:Column(
+            crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+              const LText('duplicates.mergeHelp'),
+              const SizedBox(height:12),
+              SingleChildScrollView(scrollDirection:Axis.horizontal,child:DataTable(dataRowMaxHeight:double.infinity,
+                columns:[const DataColumn(label:Text('')),for(final item in items) DataColumn(label:SizedBox(width:160,
+                  child:Text('${item['id'] == keeper ? '${tr('duplicates.keeper')} · ' : ''}${item['title']}')))],
+                rows:[for(final field in fields.entries) DataRow(cells:[DataCell(Text(field.key)),
+                  for(final item in items) DataCell(SizedBox(width:160,child:SelectableText(field.value(item))))])])),
+              const SizedBox(height:12),
+              LText('duplicates.summary',args:{'count':sources.length,'history':plan['history_count'],'candidates':plan['candidate_count']}),
+              const LText('duplicates.restoreHelp'),
+            ]))),
+          actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const LText('common.cancel')),
+            FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const LText('duplicates.confirm'))],
+        );
+      }) == true;
+      await confirmationRoute?.completed;
       if (!accepted || !mounted || !await requireTouchId(context,reason:'duplicates.confirm',confirmed:true)) return;
       if (!mounted) return;
       await AgentBridge.manage({'action':'login_merge_apply','keeper':keeper,'sources':sources,'fingerprint':plan['fingerprint']});

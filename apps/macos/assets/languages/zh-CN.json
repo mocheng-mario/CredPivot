@@ -18484,6 +18484,15 @@
         "main_android.dart"
       ]
     },
+    "android.settings.resetConfirm": {
+      "source": "将备份当前配置，再恢复此页默认设置。",
+      "translation": "将备份当前配置，再恢复此页默认设置。",
+      "description": "Android settings.",
+      "placeholders": {},
+      "locations": [
+        "main_android.dart"
+      ]
+    },
     "android.settings.resetDone": {
       "source": "默认设置已恢复",
       "translation": "默认设置已恢复",

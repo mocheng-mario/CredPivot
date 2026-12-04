@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import 'agent_bridge.dart';
 import 'app_ui.dart';
 import 'credential_confirm.dart';
-import 'touch_id_gate.dart';
 
 class ShortcutsPage extends StatefulWidget {
   const ShortcutsPage({super.key, required this.active, this.busy = false});
@@ -132,8 +131,6 @@ class _ShortcutsPageState extends State<ShortcutsPage> {
         setState(() => _message = tr('shortcuts.save.status.item2'));
         return;
       }
-      if (result['vault_exists'] == true && !await requireTouchId(context, reason: tr('shortcuts.save.reason'))) return;
-      if (!mounted) return;
       // 合并最新配置，只写入本页字段，避免覆盖其他设置页已经保存的修改。
       for (final entry in _bindings.entries) { current['shortcut_${entry.key}'] = entry.value; }
       await AgentBridge.saveAppSettings(current);

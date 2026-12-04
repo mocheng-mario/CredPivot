@@ -542,10 +542,6 @@ impl VaultSession {
         credpivot_core::validate_new_master_password(new)
             .map_err(|error| AgentError::Vault(error.to_string()))?;
         self.sync_plan = None;
-        if let (Some(vmk), Some(db)) = (self.vmk.as_ref(), self.db.as_ref()) {
-            create_restore_point_for_risky_op(&self.vault_dir, &**vmk, db.conn())
-                .map_err(|e| AgentError::Vault(e.to_string()))?;
-        }
         let prior_vmk = self.vmk.clone();
         self.db = None;
         if let Err(e) = change_master_password_in_dir(&self.vault_dir, old, new) {
@@ -553,10 +549,11 @@ impl VaultSession {
                 self.vmk = Some(vmk);
                 let _ = self.attach_database();
             }
-            return Err(AgentError::Vault(match e {
-                credpivot_core::CoreError::Format(message) if message.starts_with("sync.") => message,
-                error => error.to_string(),
-            }));
+            return Err(match e {
+                credpivot_core::CoreError::Format(message) if message.starts_with("sync.") => AgentError::Vault(message),
+                credpivot_core::CoreError::BadSecret | credpivot_core::CoreError::Auth => AgentError::BadUnlock,
+                error => AgentError::Vault(error.to_string()),
+            });
         }
         let cfg = read_vault_json(&self.vault_dir).map_err(|e| AgentError::Vault(e.to_string()))?;
         let vmk = cfg
@@ -610,8 +607,10 @@ impl VaultSession {
         if !self.unlocked {
             return Err(AgentError::Locked);
         }
-        let bytes = export_ovb_from_dir(&self.vault_dir, password)
-            .map_err(|e| AgentError::Vault(e.to_string()))?;
+        let bytes = export_ovb_from_dir(&self.vault_dir, password).map_err(|error| match error {
+            credpivot_core::CoreError::BadSecret | credpivot_core::CoreError::Auth => AgentError::BadUnlock,
+            error => AgentError::Vault(error.to_string()),
+        })?;
         credpivot_core::write_file_atomic(Path::new(output_path), &bytes)
             .map_err(|e| AgentError::Vault(e.to_string()))?;
         self.local_unlock_policy.last_master_ms = authentication_time_ms();
