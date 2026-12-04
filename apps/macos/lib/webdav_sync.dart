@@ -31,6 +31,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   Map<String, dynamic>? _remote;
   bool unlocked = false, busy = false, _started = false, _attention = false;
   bool _compatibilityBlocked = false;
+  bool storageUploadPaused = false;
   bool _interacting = false;
   int _epoch = 0, _failures = 0;
   DateTime _due = DateTime.now(),
@@ -135,6 +136,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       lastResult = '';
       _resetCompatibility();
       _attention = false;
+      storageUploadPaused = false;
       _invoke('webdavCancel').catchError((Object _) => <String, dynamic>{});
     } else {
       _due = DateTime.now();
@@ -183,6 +185,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       preview = {};
       cleanupNotice = '';
       settingsNotice = '';
+      storageUploadPaused = false;
       _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
       _retryAfter = _serverRetryAfter;
     }
@@ -296,6 +299,10 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       'sync.errors.remoteChanged', 'sync.errors.localChanged',
     ].contains(problem.code));
     if (localChanged) preview = {};
+    if (problem is PlatformException && const [
+      'sync.storage.limitReached', 'sync.storage.providerFull', 'sync.storage.usageUnknown',
+      'sync.storage.limitRead', 'sync.googleDrive.quota',
+    ].contains(problem.code)) storageUploadPaused = true;
     _attention = !retryable;
     final serverDelay = problem is PlatformException && problem.details is Map
         ? (problem.details as Map)['retry_after'] : null;
@@ -348,6 +355,71 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
             seconds is num ? seconds.toInt().clamp(1, 86400).toInt() : 120));
     if (until.isAfter(_serverRetryAfter)) _serverRetryAfter = until;
     if (_serverRetryAfter.isAfter(_retryAfter)) _retryAfter = _serverRetryAfter;
+  }
+
+  static const _bytesPerMiB = 1024 * 1024;
+  static const _maxStorageMiB = 2147483647;
+
+  PlatformException _storageError(String key) => PlatformException(code: key, message: tr(key));
+
+  Future<File> _storageLimitFile(String location, int epoch) async {
+    final paths = await AgentBridge.fetchAppSettings();
+    final path = paths['path'];
+    if (!unlocked || epoch != _epoch || settings['location'] != location ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(location) || path is! String || path.isEmpty) {
+      throw _storageError('sync.storage.limitRead');
+    }
+    return File('${File(path).parent.path}/sync-storage-limit-$location.json');
+  }
+
+  Future<int?> _readStorageLimit(String location, int epoch) async {
+    try {
+      final file = await _storageLimitFile(location, epoch);
+      try {
+        if (await file.length() > 32) throw const FormatException();
+      } on FileSystemException catch (problem) {
+        if (problem.osError?.errorCode == 2) return null;
+        rethrow;
+      }
+      final value = int.tryParse((await file.readAsString()).trim());
+      if (value == null || value < 0 || value > _maxStorageMiB) throw const FormatException();
+      return value == 0 ? null : value;
+    } catch (_) {
+      throw _storageError('sync.storage.limitRead');
+    }
+  }
+
+  Future<void> _saveStorageLimit(String location, int epoch, int value) async {
+    try {
+      final file = await _storageLimitFile(location, epoch);
+      if (value < 0 || value > _maxStorageMiB) throw const FormatException();
+      final temporary = File('${file.path}.tmp');
+      await temporary.writeAsString('$value', flush: true);
+      if (!unlocked || epoch != _epoch || settings['location'] != location) {
+        await temporary.delete();
+        return;
+      }
+      await temporary.rename(file.path);
+    } catch (_) {
+      throw _storageError('sync.storage.limitWrite');
+    }
+  }
+
+  Future<Map<String, dynamic>> _remoteStorage(String location, int epoch, [Map<String, String>? selected]) async {
+    if (!unlocked || busy || epoch != _epoch || settings['location'] != location) {
+      throw _storageError('sync.cleanup.changed');
+    }
+    try {
+      final result = await _native('webdavStorage', {
+        'location': location, 'allow_delete': connected && canUploadVault,
+        if (selected != null) 'selected': selected,
+      });
+      if (!unlocked || epoch != _epoch || settings['location'] != location) throw _storageError('sync.cleanup.changed');
+      return result;
+    } catch (e) {
+      _recordRateLimit(e);
+      rethrow;
+    }
   }
 
   Future<void> save(Map<String, dynamic> values) => _run((epoch) async {
@@ -440,6 +512,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         try {
           await refresh();
           if (vaultDownload && connected && epoch == _epoch && !hasPreview) {
+            if (await _resumePending(epoch) || epoch != _epoch || !unlocked) return;
             await _prepare(epoch);
             final planId = preview['plan_id'];
             if (epoch == _epoch && planId is String && conflicts.isEmpty) await _apply(epoch, planId);
@@ -608,10 +681,57 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           preview = {};
         }
       });
+
+  Future<bool> _resumePending(int epoch) async {
+    final head = status['pending_head'], location = settings['location'];
+    if (!canUploadVault || _compatibilityBlocked || needsPassword || status['pending_upload'] != true ||
+        head is! Map || location is! String || status['location'] != location) return false;
+    Map<String, dynamic>? published;
+    try {
+      published = await _sendPublication(epoch, location, {
+        'head': head,
+        'expected_head': status['known_head'],
+        'resume': true,
+        if (status['pending_drive_upload'] is Map) 'drive_upload': status['pending_drive_upload'],
+      });
+    } on AgentException catch (error) {
+      if (error.code == 'sync_error' && const [
+        'sync.errors.localControlChanged', 'sync.errors.localChanged',
+      ].contains(error.message)) return false;
+      rethrow;
+    } on PlatformException catch (error) {
+      if (const ['sync.errors.localControlChanged', 'sync.errors.localChanged'].contains(error.code)) return false;
+      rethrow;
+    }
+    if (published == null) return false;
+    await _completeSync(epoch, location, head, published['etag']);
+    return true;
+  }
+
+  Future<Map<String, dynamic>?> _sendPublication(int epoch, String location, Map<String, dynamic> request) async {
+    final limit = await _readStorageLimit(location, epoch);
+    if (epoch != _epoch || !unlocked || settings['location'] != location) return null;
+    progress = 'sync.progress.uploading';
+    notifyListeners();
+    final published = await _native('webdavPublish', {
+      ...request, 'location': location,
+      if (limit != null) 'storage_limit_bytes': limit * _bytesPerMiB,
+    });
+    if (epoch != _epoch || !unlocked || settings['location'] != location || published['published'] != true) return null;
+    remoteBackupPath = published['remote_backup_path']?.toString() ?? '';
+    progress = 'sync.progress.acknowledging';
+    notifyListeners();
+    await _agent({'type': 'sync_acknowledge', 'location': location, 'head': request['head']});
+    if (epoch != _epoch || !unlocked || settings['location'] != location) return null;
+    storageUploadPaused = false;
+    return published;
+  }
+
   Future<void> _apply(int epoch, String planId) async {
     final remote = _remote;
     final location = settings['location'];
-    if (_compatibilityBlocked || preview['plan_id'] != planId || remote == null || remote['location'] != location) {
+    if (_compatibilityBlocked || preview['plan_id'] != planId || remote == null ||
+        location is! String || remote['location'] != location) {
       throw AgentException('sync_error', 'sync.errors.previewExpired');
     }
     progress = 'sync.progress.applying';
@@ -631,37 +751,30 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     backupPath = result['backup_path']?.toString() ?? backupPath;
     if (result['changed'] == true) AgentBridge.notifyVaultChanged();
     if (result['no_upload'] != true) {
-      progress = 'sync.progress.uploading';
-      notifyListeners();
-      remoteBackupPath =
-          expectedHead is Map ? expectedHead['snapshot']?.toString() ?? '' : '';
-      final published = await _native('webdavPublish', {
-        'location': location,
+      final published = await _sendPublication(epoch, location, {
         'etag': tag,
         'expected_head': expectedHead,
         'head': result['head'],
-        'ovb': result['ovb']
+        'ovb': result['ovb'],
       });
-      if (epoch != _epoch || !unlocked) return;
+      if (published == null) return;
       cleanupHead = result['head'];
       cleanupTag = published['etag'];
-      remoteBackupPath = published['remote_backup_path']?.toString() ?? '';
-      progress = 'sync.progress.acknowledging';
-      notifyListeners();
-      await _agent({
-        'type': 'sync_acknowledge',
-        'location': location,
-        'head': result['head']
-      });
     }
+    await _completeSync(epoch, location, cleanupHead, cleanupTag,
+      upToDate: result['no_upload'] == true && result['changed'] != true,
+      gitIdentityPending: result['git_identity_update_pending'] == true);
+  }
+
+  Future<void> _completeSync(int epoch, String location, dynamic cleanupHead, dynamic cleanupTag,
+      {bool upToDate = false, bool gitIdentityPending = false}) async {
     _remote = null;
     if (epoch == _epoch) await refresh();
-    if (epoch != _epoch || !unlocked) return;
+    if (epoch != _epoch || !unlocked || settings['location'] != location) return;
+    if (status['pending_upload'] != true) storageUploadPaused = false;
     // 仅在远端发布/确认和状态刷新完成后展示成功；清理失败另行提示。
-    lastResult = tr(writesPaused ? 'sync.status.downloadChecked' : result['no_upload'] == true && result['changed'] != true
-        ? 'sync.result.upToDate'
-        : 'sync.result.completed');
-    if (result['git_identity_update_pending'] == true) {
+    lastResult = tr(writesPaused ? 'sync.status.downloadChecked' : upToDate ? 'sync.result.upToDate' : 'sync.result.completed');
+    if (gitIdentityPending) {
       lastResult += '\n${tr('ssh.git.identity.updatePending')}';
     }
     notifyListeners();
@@ -766,6 +879,187 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           lastResult = '';
         }
       });
+}
+
+class _RemoteStorageDialog extends StatefulWidget {
+  const _RemoteStorageDialog({required this.sync, required this.location, required this.epoch, required this.formatTime});
+
+  final WebDavSync sync;
+  final String location;
+  final int epoch;
+  final String Function(dynamic) formatTime;
+
+  @override
+  State<_RemoteStorageDialog> createState() => _RemoteStorageDialogState();
+}
+
+class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
+  final _selected = <String>{};
+  List<Map<String, dynamic>> _files = [];
+  bool _busy = true, _loaded = false, _unverified = false, _verifyDelete = false;
+  String _notice = '', _error = '';
+
+  bool get _valid => widget.sync.unlocked && widget.sync._epoch == widget.epoch &&
+      widget.sync.settings['location'] == widget.location;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() { _busy = true; _error = ''; });
+    try {
+      final result = await widget.sync._remoteStorage(widget.location, widget.epoch);
+      final files = (result['files'] as List).map((row) => Map<String, dynamic>.from(row as Map)).toList();
+      files.sort((first, second) {
+        final suggested = (second['suggested'] == true ? 1 : 0).compareTo(first['suggested'] == true ? 1 : 0);
+        if (suggested != 0) return suggested;
+        final time = ((second['time_ms'] as num?) ?? 0).compareTo((first['time_ms'] as num?) ?? 0);
+        return time == 0 ? (first['name'] as String).compareTo(second['name'] as String) : time;
+      });
+      if (!mounted || !_valid) return;
+      setState(() {
+        _files = files;
+        _loaded = true;
+        _unverified = result['unverified'] == true;
+        _verifyDelete = result['verify_delete'] == true;
+        _selected.clear();
+      });
+    } catch (e) {
+      if (mounted && _valid) setState(() {
+        _files = [];
+        _loaded = false;
+        _selected.clear();
+        _error = widget.sync._operationError(e);
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _delete() async {
+    final items = <String, String>{
+      for (final row in _files)
+        if (row['deletable'] == true && _selected.contains(row['id']))
+          row['id'] as String: row['token'] as String,
+    };
+    if (items.isEmpty) return;
+    setState(() { _busy = true; _notice = ''; _error = ''; });
+    try {
+      ModalRoute<bool>? confirmationRoute;
+      final confirmed = await showDialog<bool>(context: context, builder: (dialog) {
+        confirmationRoute ??= ModalRoute.of<bool>(dialog);
+        return AlertDialog(
+          title: const LText('sync.storage.deleteTitle'),
+          content: LText(widget.sync.usesGoogleDrive ? 'sync.storage.confirmDrive' : 'sync.storage.confirmDav',
+              args: {'count': items.length}),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialog, false), child: const LText('common.cancel')),
+            FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const LText('common.delete')),
+          ],
+        );
+      });
+      await confirmationRoute?.completed;
+      if (confirmed != true || !mounted || !_valid ||
+          !await requireTouchId(context, reason: 'sync.storage.deleteTitle', confirmed: true)) return;
+      if (!mounted || !_valid) return;
+      try {
+        final result = await widget.sync._remoteStorage(widget.location, widget.epoch, items);
+        if (mounted && _valid) {
+          _notice = [
+            if ((result['deleted'] as num? ?? 0) > 0) tr('sync.storage.deleted', args: {'count': result['deleted']}),
+            if ((result['retiring'] as num? ?? 0) > 0) tr('sync.storage.retiring', args: {'count': result['retiring']}),
+          ].join('\n');
+        }
+      } catch (e) {
+        if (mounted && _valid) _notice = tr('sync.storage.deleteFailed', args: {'reason': widget.sync._operationError(e)});
+      }
+      if (mounted && _valid) await _load();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  String _formatBytes(num? bytes) {
+    if (bytes == null) return tr('sync.storage.sizeUnknown');
+    if (bytes < 1024) return '${bytes.toInt()} B';
+    if (bytes < WebDavSync._bytesPerMiB) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
+    return '${(bytes / WebDavSync._bytesPerMiB).toStringAsFixed(1)} MiB';
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.sync,
+    builder: (context, _) {
+      final valid = _valid;
+      final total = _files.fold<num>(0, (sum, row) => sum + (row['bytes'] as num? ?? 0));
+      final suggested = _files.where((row) => row['suggested'] == true).map((row) => row['id'] as String).toSet();
+      if (suggested.isEmpty) {
+        final oldest = _files.lastIndexWhere((row) =>
+            row['deletable'] == true && row['role'] == 'history' && row['time_ms'] is num);
+        if (oldest >= 0) suggested.add(_files[oldest]['id'] as String);
+      }
+      return PopScope(
+        canPop: !_busy || !valid,
+        child: AlertDialog(
+          title: const LText('sync.storage.manage'),
+          content: SizedBox(
+            width: 610,
+            height: MediaQuery.sizeOf(context).height * .55,
+            child: !valid ? const LText('sync.cleanup.changed') : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_busy) const LinearProgressIndicator(),
+                if (_loaded) Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: LText(_files.any((row) => row['bytes'] == null) ? 'sync.storage.partialTotal' : 'sync.storage.total',
+                      args: {'size': _formatBytes(total)}),
+                ),
+                if (_notice.isNotEmpty) AppNotice(_notice),
+                if (_error.isNotEmpty) AppNotice(_error),
+                if (_unverified) AppNotice(tr('sync.storage.unverified')),
+                if (_verifyDelete) Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: const LText('sync.storage.verifyDelete'),
+                ),
+                if (_loaded && _files.isEmpty) const LText('sync.storage.empty'),
+                Expanded(child: ListView.builder(
+                  itemCount: _files.length,
+                  itemBuilder: (context, index) {
+                    final row = _files[index], removable = _files[index]['deletable'] == true;
+                    final role = tr('sync.storage.role.${row['role']}');
+                    final status = tr(suggested.contains(row['id']) ? 'sync.storage.suggested'
+                        : removable ? 'sync.storage.deletable' : 'sync.storage.kept');
+                    return CheckboxListTile(
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: _selected.contains(row['id']),
+                      onChanged: removable && !_busy ? (checked) => setState(() {
+                        final id = row['id'] as String;
+                        if (checked == true) { _selected.add(id); } else { _selected.remove(id); }
+                      }) : null,
+                      title: Text(role, style: Theme.of(context).textTheme.titleSmall),
+                      subtitle: Text('${row['name']}\n${widget.formatTime(row['time_ms'])}  ·  ${_formatBytes(row['bytes'] as num?)}  ·  $status'),
+                      isThreeLine: true,
+                    );
+                  },
+                )),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: _busy && valid ? null : () => Navigator.pop(context), child: const LText('common.close')),
+            TextButton(onPressed: _busy || !valid ? null : _load, child: const LText('common.refresh')),
+            TextButton(onPressed: _busy || !valid || suggested.isEmpty ? null : () {
+              setState(() => _selected.addAll(suggested));
+            }, child: const LText('sync.storage.selectSuggested')),
+            FilledButton(onPressed: _busy || !valid || _selected.isEmpty ? null : _delete, child: const LText('common.delete')),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 class WebDavSyncPage extends StatelessWidget {
@@ -1591,6 +1885,70 @@ class WebDavSyncPage extends StatelessWidget {
     }
   }
 
+  Future<void> _editStorageLimit(BuildContext context) async {
+    final location = sync.settings['location'], epoch = sync._epoch;
+    if (location is! String) return;
+    int? current;
+    var loadError = '';
+    try {
+      current = await sync._readStorageLimit(location, epoch);
+    } catch (e) {
+      loadError = sync._operationError(e);
+    }
+    if (!context.mounted || !sync.unlocked || epoch != sync._epoch) return;
+    final form = GlobalKey<FormState>();
+    var draft = current?.toString() ?? '';
+    final value = await showDialog<int>(context: context, builder: (dialog) => AlertDialog(
+      title: const LText('sync.storage.limit'),
+      content: SizedBox(width: 420, child: Form(key: form, child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (loadError.isNotEmpty) AppNotice(loadError),
+          const LText('sync.storage.limitHelp'),
+          const SizedBox(height: 12),
+          TextFormField(
+            initialValue: draft,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(suffixText: 'MiB'),
+            onChanged: (value) => draft = value,
+            validator: (value) {
+              final text = value?.trim() ?? '';
+              final parsed = int.tryParse(text);
+              if (text.isEmpty || (RegExp(r'^\d+$').hasMatch(text) && parsed != null &&
+                  parsed <= WebDavSync._maxStorageMiB)) return null;
+              return tr('sync.storage.limitInvalid');
+            },
+          ),
+        ],
+      ))),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dialog), child: const LText('common.cancel')),
+        FilledButton(onPressed: () {
+          if (form.currentState?.validate() == true) Navigator.pop(dialog, int.tryParse(draft.trim()) ?? 0);
+        }, child: const LText('common.save')),
+      ],
+    ));
+    if (value == null || !context.mounted || !sync.unlocked || epoch != sync._epoch) return;
+    try {
+      await sync._saveStorageLimit(location, epoch, value);
+    } catch (e) {
+      if (context.mounted && sync.unlocked && epoch == sync._epoch) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(sync._operationError(e))));
+      }
+    }
+  }
+
+  Future<void> _manageRemoteStorage(BuildContext context) async {
+    final location = sync.settings['location'];
+    if (location is! String) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _RemoteStorageDialog(sync: sync, location: location, epoch: sync._epoch, formatTime: _time),
+    );
+  }
+
   String _time(dynamic value) {
     if (value is! num || value <= 0) return tr('sync.time.unknown');
     final date = DateTime.fromMillisecondsSinceEpoch(value.toInt()).toLocal();
@@ -1866,7 +2224,7 @@ class WebDavSyncPage extends StatelessWidget {
                         label: LText(sync.vaultDownload && sync.needsPassword
                             ? 'sync.password.verify'
                             : sync.configured
-                            ? 'sync.actions.now'
+                            ? sync.storageUploadPaused && sync.connected ? 'sync.storage.retry' : 'sync.actions.now'
                             : 'sync.actions.configure')),
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1998,6 +2356,16 @@ class WebDavSyncPage extends StatelessWidget {
                                       sync.settings['automatic'] == true
                                           ? 'sync.actions.pause'
                                           : 'sync.actions.resume')),
+                            if (sync.configured)
+                              OutlinedButton(
+                                onPressed: sync.busy ? null : () => sync.interact(() => _manageRemoteStorage(context)),
+                                child: const LText('sync.storage.manage'),
+                              ),
+                            if (sync.configured)
+                              OutlinedButton(
+                                onPressed: sync.busy ? null : () => sync.interact(() => _editStorageLimit(context)),
+                                child: const LText('sync.storage.limit'),
+                              ),
                             if (sync.configured)
                               TextButton(
                                   onPressed: sync.busy || sync.scopesChanged

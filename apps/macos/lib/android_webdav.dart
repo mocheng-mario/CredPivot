@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -118,6 +119,7 @@ class AndroidWebDav {
     _cancellationKey = reason;
     _verifiedLocation = null;
     _testedDraft = null;
+    _cleanupDeleteVerified = false;
     for (final client in _clients.toList()) { client.close(force: true); }
   }
 
@@ -210,7 +212,7 @@ class AndroidWebDav {
 
   Future<_DavReply> _request(Map<String, dynamic> config, String path, int epoch,
       {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024 * 1024,
-      Map<String, dynamic>? publishing}) async {
+      Map<String, dynamic>? publishing, Uri? listingPage}) async {
     final location = config['location'] as String;
     final compatibilityLocation = config['_compatibility_only'] == true ? location : null;
     if ((_bootstrapRead || compatibilityLocation != null) && method != 'GET') _fail('sync.errors.operation');
@@ -229,12 +231,15 @@ class AndroidWebDav {
     final root = Uri.parse(config['root'] as String), uri = Uri.parse(config['root'] as String).resolve(path);
     if (path.startsWith('/') || path.contains(':') || path.contains('\\') || path.split('/').any((s) => s == '.' || s == '..') ||
         uri.origin != root.origin || !uri.path.startsWith(root.path) || uri.hasQuery || uri.hasFragment) { _fail('sync.errors.requestPath'); }
+    if (listingPage != null && (method != 'PROPFIND' || headers['Depth'] != '1' ||
+        listingPage.origin != uri.origin || listingPage.path != uri.path || listingPage.userInfo.isNotEmpty ||
+        listingPage.hasFragment || listingPage.toString().length > 8192)) _fail('sync.cleanup.incomplete');
     final password = await _password(config);
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
     _clients.add(client);
     try {
       final reply = await (() async {
-        final request = await client.openUrl(method, uri);
+        final request = await client.openUrl(method, listingPage ?? uri);
         request.followRedirects = false;
         request.headers.set('Authorization', 'Basic ${base64Encode(utf8.encode('${config['username']}:$password'))}');
         request.headers.set('User-Agent', 'CredPivot/1');
@@ -258,7 +263,10 @@ class AndroidWebDav {
         _retryAfter[location] = DateTime.now().add(Duration(seconds: delay));
         throw PlatformException(code: 'sync.errors.rateLimited', message: tr('sync.errors.rateLimited'), details: {'retry_after': delay, 'http_status': reply.status});
       }
-      if (reply.status >= 500) _fail('sync.errors.server', details: {'http_status': reply.status});
+      if (writing && reply.status == 507) _fail('sync.storage.providerFull', details: {'http_status': reply.status});
+      if (reply.status >= 500 && !(method == 'PROPFIND' && headers['Depth'] == '0' && reply.status == 501)) {
+        _fail('sync.errors.server', details: {'http_status': reply.status});
+      }
       if (reply.status >= 300 && reply.status < 400 && reply.status != 304) _fail('sync.errors.redirect', details: {'http_status': reply.status});
       return reply;
     } on PlatformException { rethrow; }
@@ -568,49 +576,107 @@ class AndroidWebDav {
     final head = Map<String, dynamic>.from(args['head'] as Map);
     final publishing = {'location': config['location'], 'head': head};
     await _check(epoch, publishing: publishing);
-    final text = args['ovb'] as String;
-    if (text.length > 90 * 1024 * 1024) _fail('sync.errors.format');
-    final archive = base64Decode(text);
-    if (await _hash(archive) != head['sha256']) _fail('sync.errors.integrity');
-    if (_verifiedLocation != config['location']) await _probe(config, epoch, []);
-    await _directory(config, 'snapshots/', epoch, directory: 'snapshots');
-    await _directory(config, 'backups/', epoch, directory: 'backups');
-    await _unique(config, _snapshot(head), archive, epoch, publishing: publishing);
+    final resume = args['resume'] == true;
+    final path = _snapshot(head);
+    final revision = head['revision'] as String;
     final prior = await _request(config, 'head.json', epoch, publishing: publishing, limit: 64 * 1024);
+    if (![200, 404].contains(prior.status)) _fail('sync.errors.upload');
+    final old = prior.status == 200 ? _json(prior) : null;
+    bool sameHead(Map? left, Map? right) => jsonEncode(_sorted(left)) == jsonEncode(_sorted(right));
+    if (resume && old != null && sameHead(old, head)) {
+      final snapshot = await _request(config, path, epoch, publishing: publishing);
+      if (snapshot.status != 200 || await _hash(snapshot.body) != head['sha256']) _fail('sync.errors.integrity');
+      return {'published': true, 'etag': _tag(prior)};
+    }
+    final tag = old == null ? null : _tag(prior);
+    if ((!resume && tag != args['etag']) || !sameHead(old, args['expected_head'] as Map?) || old?['revision'] != head['parent']) {
+      if (resume) return {'published': false};
+      _fail('sync.errors.remoteChanged');
+    }
+    Uint8List? archive;
+    if (resume) {
+      final staged = await _request(config, path, epoch, publishing: publishing);
+      if (staged.status == 404) return {'published': false};
+      if (staged.status != 200 || await _hash(staged.body) != head['sha256']) _fail('sync.errors.integrity');
+      // 没有入口引用的快照超过七天后可被常规清理。只接续离回收窗口仍有余量的文件。
+      DateTime modified, serverTime;
+      try {
+        modified = HttpDate.parse(staged.headers.value('last-modified') ?? '');
+        serverTime = HttpDate.parse(staged.headers.value('date') ?? '');
+      } catch (_) { return {'published': false}; }
+      final now = serverTime.isBefore(DateTime.now()) ? serverTime : DateTime.now();
+      if (modified.isBefore(now.subtract(const Duration(days: 6)))) return {'published': false};
+    } else {
+      final text = args['ovb'] as String;
+      if (text.length > 90 * 1024 * 1024) _fail('sync.errors.format');
+      archive = base64Decode(text);
+      if (await _hash(archive) != head['sha256']) _fail('sync.errors.integrity');
+    }
     final bytes = utf8.encode(jsonEncode(head));
-    var backup = '';
-    if (args['etag'] is String) {
-      if (prior.status != 200 || _tag(prior) != args['etag']) _fail('sync.errors.remoteChanged');
-      final old = _json(prior);
-      if (old['revision'] != head['parent'] || jsonEncode(_sorted(old)) != jsonEncode(_sorted(args['expected_head']))) _fail('sync.errors.remoteChanged');
-      backup = _snapshot(old);
+    final stagedHead = '.credpivot-probe-$revision';
+    List<int>? historyBody;
+    String? historyPath;
+    var remaining = (archive?.length ?? 0) + bytes.length;
+    if (old != null) {
       final authorization = await _agent({'type': 'sync_publish_authorize', ...publishing});
+      final important = authorization['preserve_previous'] == true;
       final history = {'format': 'credpivot-history', 'version': 1, 'head': old,
-        'important': authorization['preserve_previous'] == true, 'retired': false};
+        'important': important, 'retired': false};
       try {
         final modified = prior.headers.value('last-modified');
         if (modified != null) history['published_at_ms'] = HttpDate.parse(modified).millisecondsSinceEpoch;
       } catch (_) {}
-      await _unique(config, 'backups/head_${DateTime.now().millisecondsSinceEpoch}_${_nonce()}.json', utf8.encode(jsonEncode(history)), epoch, publishing: publishing);
+      final stamp = path.split('_')[1];
+      historyPath = 'backups/head_${stamp}_$revision.json';
+      final existing = await _request(config, historyPath, epoch, publishing: publishing, limit: 64 * 1024);
+      if (existing.status == 200) {
+        final saved = _json(existing);
+        if (saved['format'] != 'credpivot-history' || saved['version'] != 1 ||
+            saved['retired'] is! bool || saved['important'] != important ||
+            !sameHead(saved['head'] as Map?, old)) _fail('sync.errors.integrity');
+        // 常规清理可能已淘汰本次未提交留下的历史入口。已淘汰入口继续遵守读取窗口。
+        if (saved['retired'] == true) {
+          historyPath = 'backups/head_${stamp}_${_nonce()}.json';
+          historyBody = utf8.encode(jsonEncode(history));
+        }
+      } else if (existing.status == 404) {
+        historyBody = utf8.encode(jsonEncode(history));
+      } else {
+        _fail('sync.errors.upload');
+      }
+      remaining += historyBody?.length ?? 0;
+    } else {
+      final existing = await _request(config, stagedHead, epoch, publishing: publishing, limit: 64 * 1024);
+      if (existing.status == 404) {
+        remaining += bytes.length;
+      } else if (existing.status != 200 || !_same(existing.body, bytes)) {
+        _fail('sync.errors.integrity');
+      }
+    }
+    await _checkStorage(config, epoch, args['storage_limit_bytes'], remaining);
+    if (_verifiedLocation != config['location']) await _probe(config, epoch, []);
+    await _directory(config, 'snapshots/', epoch, directory: 'snapshots');
+    await _directory(config, 'backups/', epoch, directory: 'backups');
+    if (archive != null) await _unique(config, path, archive, epoch, publishing: publishing);
+    if (tag != null && old != null) {
+      if (historyBody != null) await _unique(config, historyPath!, historyBody, epoch, publishing: publishing);
       final committed = await _request(config, 'head.json', epoch, method: 'PUT', body: bytes,
-        headers: {'If-Match': args['etag'] as String, 'Content-Type': 'application/json'}, publishing: publishing, limit: 1024);
+        headers: {'If-Match': tag, 'Content-Type': 'application/json'}, publishing: publishing, limit: 1024);
       if (committed.status == 412) _fail('sync.errors.remoteChanged');
       if (![200, 201, 204].contains(committed.status)) _fail('sync.errors.upload');
     } else {
-      if (prior.status != 404) _fail('sync.errors.remoteChanged');
-      final staged = '.credpivot-probe-${_nonce()}';
       try {
-        await _unique(config, staged, bytes, epoch, publishing: publishing);
-        final moved = await _move(config, staged, 'head.json', epoch, publishing: publishing);
+        await _unique(config, stagedHead, bytes, epoch, publishing: publishing);
+        final moved = await _move(config, stagedHead, 'head.json', epoch, publishing: publishing);
         if (_rejects(config, moved.status)) _fail('sync.errors.remoteChanged');
         if (moved.status != 201) _fail('sync.errors.upload');
       } finally {
-        try { await _request(config, staged, epoch, method: 'DELETE', limit: 1024, publishing: publishing); } catch (_) {}
+        try { await _request(config, stagedHead, epoch, method: 'DELETE', limit: 1024, publishing: publishing); } catch (_) {}
       }
     }
     final visible = await _request(config, 'head.json', epoch, publishing: publishing, limit: 64 * 1024);
-    if (visible.status != 200 || jsonEncode(_sorted(_json(visible))) != jsonEncode(_sorted(head))) _fail('sync.errors.remoteChanged');
-    return {'published': true, 'etag': _tag(visible), 'remote_backup_path': backup};
+    if (visible.status != 200 || !sameHead(_json(visible), head)) _fail('sync.errors.remoteChanged');
+    return {'published': true, 'etag': _tag(visible), if (old != null) 'remote_backup_path': _snapshot(old)};
   }
 
   dynamic _sorted(dynamic value) {
@@ -619,10 +685,160 @@ class AndroidWebDav {
     return value;
   }
 
-  /// 与桌面端相同的两阶段淘汰：先标记，经过读取窗口后才删除快照。
-  Future<Map<String, dynamic>> _cleanup(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
+  Future<Map<String, Map>> _storageDirectory(Map<String, dynamic> config, String directory, int epoch,
+      {bool allowMissing = false, bool includeSize = false, void Function()? charge}) async {
+    final root = Uri.parse(config['root'] as String).resolve(directory);
+    final entries = <String, Map>{}, visited = <Uri>{};
+    var foundDirectory = false;
+    Uri? page;
+    do {
+      if (!visited.add(page ?? root) || visited.length > 64) _fail('sync.cleanup.incomplete');
+      charge?.call();
+      final reply = await _request(config, directory, epoch, method: 'PROPFIND', listingPage: page,
+        headers: {'Depth': '1', 'Content-Type': 'application/xml'}, limit: 8 * 1024 * 1024,
+        body: utf8.encode('<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>'
+            '<d:resourcetype/><d:getetag/><d:getlastmodified/>'
+            '${includeSize ? '<d:getcontentlength/>' : ''}</d:prop></d:propfind>'));
+      if (reply.status == 404 && allowMissing && page == null) return {};
+      if (reply.status != 207) _fail('sync.cleanup.incomplete');
+      final rows = await _channel.invokeListMethod<dynamic>('androidDavParse', reply.body) ?? [];
+      if (rows.isEmpty || rows.length > 10000) _fail('sync.cleanup.incomplete');
+      for (final row in rows.cast<Map>()) {
+        final url = root.resolve(row['href'].toString());
+        if (url.origin != root.origin || url.hasQuery || url.hasFragment || url.userInfo.isNotEmpty) _fail('sync.cleanup.incomplete');
+        if (url.path.replaceFirst(RegExp(r'/$'), '') == root.path.replaceFirst(RegExp(r'/$'), '')) {
+          if (row['collection'] != true) _fail('sync.cleanup.incomplete');
+          foundDirectory = true;
+          continue;
+        }
+        if (!url.path.startsWith(root.path)) _fail('sync.cleanup.incomplete');
+        var name = Uri.decodeComponent(url.path.substring(root.path.length));
+        if (row['collection'] == true) name = name.replaceFirst(RegExp(r'/$'), '');
+        if (name.isEmpty || name.contains('/') || name.contains('\\') || entries.containsKey(name)) _fail('sync.cleanup.incomplete');
+        entries[name] = row;
+      }
+      if (entries.length > 10000) _fail('sync.cleanup.incomplete');
+      final link = reply.headers.value('link') ?? '';
+      final next = RegExp(r'<([^>]+)>\s*;\s*rel="next"', caseSensitive: false).allMatches(link).toList();
+      if (next.length > 1 || (next.isEmpty && link.toLowerCase().contains('next')) ||
+          (next.isEmpty && config['provider'] == 'nutstore' && rows.length >= 750)) _fail('sync.cleanup.incomplete');
+      page = next.isEmpty ? null : (page ?? root).resolve(next.single.group(1)!);
+    } while (page != null);
+    if (!foundDirectory) _fail('sync.cleanup.incomplete');
+    return entries;
+  }
+
+  String? _storageRole(String path) {
+    if (path == 'head.json') return 'head';
+    if (path.startsWith('.credpivot-probe-')) return 'probe';
+    if (path == '.credpivot-initializing') return 'gate';
+    if (path.startsWith('snapshots/')) return 'pending';
+    if (path.startsWith('backups/')) return 'historyRecord';
+    if (path.startsWith('settings/')) return 'settings';
+    return null;
+  }
+
+  Future<List<Map<String, dynamic>>> _storageFiles(Map<String, dynamic> config, int epoch) async {
+    final files = <Map<String, dynamic>>[];
+    final directories = [''];
+    const managed = {'snapshots/', 'backups/', 'settings/', 'settings/templates/'};
+    for (var index = 0; index < directories.length; index++) {
+      final directory = directories[index];
+      final entries = await _storageDirectory(config, directory, epoch, allowMissing: true, includeSize: true);
+      for (final entry in entries.entries) {
+        final path = '$directory${entry.key}', row = entry.value;
+        if (row['collection'] == true && managed.contains('$path/')) directories.add('$path/');
+        final role = _storageRole(path);
+        if (role == null || (row['collection'] == true && role != 'gate')) continue;
+        final size = int.tryParse(row['getcontentlength'].toString());
+        DateTime? modified;
+        try { modified = HttpDate.parse(row['getlastmodified'].toString()); } catch (_) {}
+        files.add({'id': path, 'name': path, 'role': role,
+          'bytes': role == 'gate' ? 0 : size != null && size >= 0 ? size : null,
+          'time_ms': modified?.millisecondsSinceEpoch, 'deletable': false, 'suggested': false,
+          'token': row['getetag']?.toString() ?? ''});
+      }
+    }
+    return files;
+  }
+
+  Future<void> _checkStorage(Map<String, dynamic> config, int epoch, Object? limit, int bytes) async {
+    if (limit is int) {
+      if (bytes > limit) _fail('sync.storage.limitReached');
+      var remaining = limit - bytes;
+      for (final file in await _storageFiles(config, epoch)) {
+        final size = file['bytes'];
+        if (size is! int) _fail('sync.storage.usageUnknown');
+        remaining -= size;
+        if (remaining < 0) _fail('sync.storage.limitReached');
+      }
+    }
+    final _DavReply reply;
+    try {
+      reply = await _request(config, '', epoch, method: 'PROPFIND', limit: 1024 * 1024,
+        headers: {'Depth': '0', 'Content-Type': 'application/xml'},
+        body: utf8.encode('<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:quota-available-bytes/></d:prop></d:propfind>'));
+    } on PlatformException catch (e) {
+      if (e.code == 'sync.errors.forbidden') return;
+      rethrow;
+    }
+    if (reply.status != 207) return;
+    List<dynamic>? rows;
+    try { rows = await _channel.invokeListMethod<dynamic>('androidDavParse', reply.body); }
+    on PlatformException { return; }
+    if (rows == null || rows.length != 1 || rows.single is! Map) return;
+    final row = rows.single as Map, root = Uri.parse(config['root'] as String);
+    final resource = root.resolve(row['href'].toString());
+    if (resource.origin != root.origin || resource.hasQuery || resource.hasFragment ||
+        resource.userInfo.isNotEmpty || resource.path.replaceFirst(RegExp(r'/$'), '') != root.path.replaceFirst(RegExp(r'/$'), '')) return;
+    final available = int.tryParse(row['quota-available-bytes'].toString());
+    if (available != null && available >= 0 && bytes > available) _fail('sync.storage.providerFull');
+  }
+
+  Future<Map<String, dynamic>> _manageStorage(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
+    if (args['location'] != config['location']) _fail('sync.cleanup.changed');
+    final selected = Map<String, dynamic>.from(args['selected'] as Map? ?? {});
+    final readConfig = {...config, '_sync_scope': 'connection'};
+    final rows = await _storageFiles(readConfig, epoch);
     final status = await _agent({'type': 'sync_status'});
-    if (args['location'] != config['location'] || status['connected'] != true || status['location'] != config['location'] || status['pending_upload'] == true ||
+    final allowed = args['allow_delete'] == true && status['connected'] == true &&
+        status['location'] == config['location'] && await _scopeAllowed(config, writing: true) &&
+        (await _writePauseStatus(config['location'] as String?))['writes_paused'] == false;
+    if (selected.isNotEmpty && !allowed) _fail('sync.cleanup.changed');
+    try {
+      final current = await _read(readConfig, const {}, epoch);
+      if (current['head'] is! Map || current['etag'] is! String) {
+        if (selected.isNotEmpty) _fail('sync.cleanup.changed');
+        return {'files': rows, 'unverified': rows.isNotEmpty};
+      }
+      final head = Map<String, dynamic>.from(current['head'] as Map);
+      await _agent({'type': 'sync_check_compatibility', 'location': config['location'],
+        'head': head, 'remote_ovb': current['remote_ovb'], 'current': true});
+      final currentSnapshot = _snapshot(head);
+      for (final row in rows) {
+        if (row['id'] == currentSnapshot) row['role'] = 'current';
+      }
+      if (selected.isNotEmpty) await _agent({'type': 'sync_control_authorize'});
+      return await _cleanup(readConfig, {...args, 'head': head, 'etag': current['etag']}, epoch,
+          files: rows, selected: selected, allowDelete: allowed);
+    } on AgentException {
+      if (selected.isNotEmpty) rethrow;
+      return {'files': rows, 'unverified': true};
+    } on PlatformException catch (problem) {
+      if (selected.isNotEmpty || !const ['sync.cleanup.incomplete', 'sync.cleanup.changed',
+          'sync.errors.etagMissing', 'sync.errors.etagWeak', 'sync.errors.etagFormat', 'sync.errors.format',
+          'sync.errors.integrity', 'sync.errors.clientUpgrade'].contains(problem.code)) rethrow;
+      return {'files': rows, 'unverified': true};
+    }
+  }
+
+  /// 与桌面端相同的两阶段淘汰：先标记，经过读取窗口后才删除快照。
+  Future<Map<String, dynamic>> _cleanup(Map<String, dynamic> config, Map<String, dynamic> args, int epoch,
+      {List<Map<String, dynamic>>? files, Map<String, dynamic> selected = const {}, bool allowDelete = false}) async {
+    final manual = files != null;
+    final status = await _agent({'type': 'sync_status'});
+    if (args['location'] != config['location'] || (!manual && (status['connected'] != true ||
+        status['location'] != config['location'] || status['pending_upload'] == true)) ||
         args['head'] is! Map || args['etag'] is! String) _fail('sync.cleanup.changed');
     final head = Map<String, dynamic>.from(args['head'] as Map), tag = args['etag'] as String;
     final currentSnapshot = _snapshot(head);
@@ -630,9 +846,9 @@ class AndroidWebDav {
       _cleanupLocation = config['location'] as String;
       _cleanupDue = DateTime.fromMillisecondsSinceEpoch(0); _historyReferences.clear(); _cleanupDeleteVerified = false;
     }
-    if (DateTime.now().isBefore(_cleanupDue)) return {'throttled': true};
-    _cleanupDue = DateTime.now().add(const Duration(minutes: 15));
-    var remaining = 64;
+    if (!manual && DateTime.now().isBefore(_cleanupDue)) return {'throttled': true};
+    if (!manual) _cleanupDue = DateTime.now().add(const Duration(minutes: 15));
+    var remaining = manual ? 50000 : 64;
     Future<_DavReply> request(String path, {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024}) async {
       if (remaining-- <= 0) _fail('sync.cleanup.deferred');
       return _request(config, path, epoch, method: method, body: body, headers: headers, limit: limit);
@@ -643,31 +859,21 @@ class AndroidWebDav {
       return reply;
     }
     Future<List<_DavEntry>> listing(String directory) async {
-      final reply = await request(directory, method: 'PROPFIND', headers: {'Depth': '1', 'Content-Type': 'application/xml'},
-        body: utf8.encode('<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>'), limit: 8 * 1024 * 1024);
-      if (reply.status != 207 || (reply.headers.value('link') ?? '').toLowerCase().contains('next')) _fail('sync.cleanup.incomplete');
-      final rows = await _channel.invokeListMethod<dynamic>('androidDavParse', reply.body) ?? [];
-      if (rows.isEmpty || rows.length > 10000 || (config['provider'] == 'nutstore' && rows.length >= 750)) _fail('sync.cleanup.incomplete');
-      final root = Uri.parse(config['root'] as String).resolve(directory);
-      final entries = <_DavEntry>[], names = <String>{};
-      var foundDirectory = false;
-      for (final row in rows.cast<Map>()) {
-        final url = root.resolve(row['href'].toString());
-        if (url.origin != root.origin || url.hasQuery || url.hasFragment || url.userInfo.isNotEmpty) _fail('sync.cleanup.incomplete');
-        if (url.path.replaceFirst(RegExp(r'/$'), '') == root.path.replaceFirst(RegExp(r'/$'), '')) {
-          if (row['collection'] != true) _fail('sync.cleanup.incomplete');
-          foundDirectory = true; continue;
-        }
-        if (!url.path.startsWith(root.path)) _fail('sync.cleanup.incomplete');
-        var name = Uri.decodeComponent(url.path.substring(root.path.length));
-        if (row['collection'] == true) name = name.replaceFirst(RegExp(r'/$'), '');
-        if (name.isEmpty || name.contains('/') || name.contains('\\') || !names.add(name)) _fail('sync.cleanup.incomplete');
+      final listed = await _storageDirectory(config, directory, epoch, charge: () {
+        if (remaining-- <= 0) _fail('sync.cleanup.deferred');
+      });
+      final entries = <_DavEntry>[];
+      for (final entry in listed.entries) {
+        final name = entry.key, row = entry.value;
         if (row['collection'] == true) continue;
         // 不删除未知文件；缺少可靠时间或 ETag 的本应用文件也不能猜测其状态。
         final owned = directory.isEmpty ? RegExp(r'^\.credpivot-probe-[0-9a-fA-F-]{36}$').hasMatch(name)
           : RegExp(directory == 'backups/' ? r'^head_(\d+|\d{8}T\d{6}Z)_[0-9a-fA-F-]{36}\.json$'
               : r'^credpivot_(\d+|\d{8}T\d{6}Z)_[0-9a-fA-F-]{36}\.ovb$').hasMatch(name);
-        if (!owned) continue;
+        if (!owned) {
+          if (manual && directory == 'backups/') _fail('sync.cleanup.incomplete');
+          continue;
+        }
         final entryTag = row['getetag']?.toString() ?? '';
         DateTime modified;
         try { modified = HttpDate.parse(row['getlastmodified'].toString()); } catch (_) { _fail('sync.cleanup.incomplete'); }
@@ -685,7 +891,6 @@ class AndroidWebDav {
         }
         entries.add(_DavEntry('$directory$name', entryTag, modified));
       }
-      if (!foundDirectory) _fail('sync.cleanup.incomplete');
       return entries;
     }
     Future<void> remove(_DavEntry entry) async {
@@ -742,12 +947,86 @@ class AndroidWebDav {
         if ((days.containsKey(day) || days.length < 30) && count < dailyCount) { retained.add(e.path); days[day] = count + 1; }
         if (ref.important) retained.add(e.path);
       }
-      final retiring = active.where((e) => !retained.contains(e.path) && e.modified.isBefore(readCutoff)).toList();
-      final retired = backups.where((e) => refs[e.path]!.retired && e.modified.isBefore(readCutoff)).toList();
+      var retiring = active.where((e) => !retained.contains(e.path) && e.modified.isBefore(readCutoff)).toList();
+      var retired = backups.where((e) => refs[e.path]!.retired && e.modified.isBefore(readCutoff)).toList();
       final protected = {currentSnapshot, ...active.map((e) => refs[e.path]!.snapshot)};
       final managed = refs.values.map((e) => e.snapshot).toSet();
-      final unused = snapshots.where((e) => !managed.contains(e.path) && e.path != currentSnapshot && e.modified.isBefore(orphanCutoff)).toList();
-      final abandoned = probes.where((e) => e.modified.isBefore(orphanCutoff)).toList();
+      var unused = snapshots.where((e) => !managed.contains(e.path) && e.path != currentSnapshot && e.modified.isBefore(orphanCutoff)).toList();
+      var abandoned = probes.where((e) => e.modified.isBefore(orphanCutoff)).toList();
+      if (files != null) {
+        final listedHistory = files.where((row) => row['role'] == 'historyRecord').map((row) => row['id']).toSet();
+        final safeListing = listedHistory.length == backups.length && backups.every((entry) => listedHistory.contains(entry.path));
+        final knownSnapshot = (status['known_head'] as Map?)?['snapshot'];
+        final activeBySnapshot = <String, List<_DavEntry>>{}, retiredBySnapshot = <String, List<_DavEntry>>{};
+        for (final entry in backups) {
+          final ref = refs[entry.path]!;
+          (ref.retired ? retiredBySnapshot : activeBySnapshot).putIfAbsent(ref.snapshot, () => []).add(entry);
+        }
+        final automaticRetire = retiring.map((entry) => entry.path).toSet();
+        final orphanPaths = unused.map((entry) => entry.path).toSet();
+        final historyVerified = orphanPaths.isEmpty || (await _agent({
+          'type': 'sync_verify_history', 'location': config['location'],
+          'heads': refs.values.map((ref) => ref.head).toList(),
+        }))['verified'] == true;
+        final probePaths = {for (final entry in abandoned) entry.path: entry.etag};
+        final backupsByPath = {for (final entry in backups) entry.path: entry};
+        final recovery = active.where((entry) {
+          final path = refs[entry.path]!.snapshot;
+          return path != currentSnapshot && snapshotsByPath.containsKey(path);
+        }).firstOrNull;
+        final accepted = <String, String>{};
+        for (final row in files) {
+          final path = row['id'] as String, snapshot = snapshotsByPath[path];
+          final live = activeBySnapshot[path] ?? const [], removed = retiredBySnapshot[path] ?? const [];
+          final important = live.any((entry) => refs[entry.path]!.important && !date(entry).isBefore(historyCutoff));
+          var role = row['role'] as String, eligible = false, suggested = false;
+          if (path == currentSnapshot) {
+            role = 'current';
+          } else if (path == knownSnapshot) {
+            role = 'recovery';
+          } else if (snapshot != null && live.isNotEmpty) {
+            role = important ? 'protected' : recovery != null && refs[recovery.path]!.snapshot == path ? 'recovery' : 'history';
+            eligible = role == 'history' && live.every((entry) => entry.modified.isBefore(readCutoff));
+            suggested = eligible && live.every((entry) => automaticRetire.contains(entry.path));
+            row['time_ms'] = date(live.first).millisecondsSinceEpoch;
+          } else if (snapshot != null && removed.isNotEmpty) {
+            final protectedRetired = removed.any((entry) => refs[entry.path]!.important && !date(entry).isBefore(historyCutoff));
+            role = protectedRetired ? 'protected' : 'retired';
+            eligible = !protectedRetired && snapshot.modified.isBefore(readCutoff) &&
+                removed.every((entry) => entry.modified.isBefore(readCutoff));
+            suggested = eligible;
+          } else if ((historyVerified && orphanPaths.contains(path)) || probePaths.containsKey(path)) {
+            role = historyVerified && orphanPaths.contains(path) ? 'orphan' : 'probe';
+            eligible = suggested = true;
+          } else if (refs[path] != null) {
+            final ref = refs[path]!;
+            role = ref.retired ? 'retiredRecord' : ref.important ? 'protectedRecord' : 'historyRecord';
+            row['time_ms'] = date(backupsByPath[path]!).millisecondsSinceEpoch;
+          }
+          final knownTag = snapshot?.etag ?? probePaths[path];
+          final token = '${row['token']}:$role';
+          final deletable = allowDelete && safeListing && eligible && knownTag != null && knownTag == row['token'];
+          row.addAll({'role': role, 'token': token, 'deletable': deletable, 'suggested': deletable && suggested});
+          if (deletable) accepted[path] = token;
+        }
+        if (selected.isEmpty) return {'files': files, if (!safeListing || !historyVerified) 'unverified': true,
+          if (!_cleanupDeleteVerified && accepted.isNotEmpty) 'verify_delete': true};
+        if (selected.entries.any((entry) => entry.value is! String || accepted[entry.key] != entry.value)) _fail('sync.cleanup.changed');
+        for (final path in selected.keys) {
+          final reference = (activeBySnapshot[path] ?? retiredBySnapshot[path])?.first;
+          if (reference == null) continue;
+          final snapshot = snapshotsByPath[path]!;
+          final reply = await request(path, headers: {'If-Match': snapshot.etag}, limit: 64 * 1024 * 1024);
+          if (reply.status != 200 || _tag(reply) != snapshot.etag) _fail('sync.cleanup.changed');
+          await _agent({'type': 'sync_check_compatibility', 'location': config['location'],
+            'head': refs[reference.path]!.head, 'remote_ovb': base64Encode(reply.body)});
+        }
+        retiring = active.where((entry) => selected.containsKey(refs[entry.path]!.snapshot)).toList();
+        retired = retired.where((entry) => selected.containsKey(refs[entry.path]!.snapshot) &&
+            !protected.contains(refs[entry.path]!.snapshot)).toList();
+        unused = unused.where((entry) => selected.containsKey(entry.path)).toList();
+        abandoned = abandoned.where((entry) => selected.containsKey(entry.path)).toList();
+      }
       if (retiring.isEmpty && retired.isEmpty && unused.isEmpty && abandoned.isEmpty) return {'completed': true};
       if (!_cleanupDeleteVerified) {
         final path = '.credpivot-probe-${_nonce()}', bytes = utf8.encode(_nonce());
@@ -788,9 +1067,11 @@ class AndroidWebDav {
       }
       for (final e in unused) { await remove(e); deletedSnapshots++; }
       for (final e in abandoned) { await remove(e); deletedProbes++; }
-      return {'completed': true, 'retired_heads': marked, 'deleted_heads': deletedHeads, 'deleted_snapshots': deletedSnapshots, 'deleted_probes': deletedProbes};
+      return {'completed': true, 'retired_heads': marked, 'deleted_heads': deletedHeads, 'deleted_snapshots': deletedSnapshots, 'deleted_probes': deletedProbes,
+        if (manual) 'deleted': deletedSnapshots + deletedProbes,
+        if (manual) 'retiring': retiring.map((entry) => refs[entry.path]!.snapshot).toSet().length};
     } on PlatformException catch (error) {
-      if (error.code == 'sync.cleanup.deferred') _cleanupDue = DateTime.now().add(const Duration(minutes: 5));
+      if (!manual && error.code == 'sync.cleanup.deferred') _cleanupDue = DateTime.now().add(const Duration(minutes: 5));
       rethrow;
     }
   }
@@ -936,6 +1217,7 @@ class AndroidWebDav {
       if (method == 'webdavRead') return await _read(config, args, epoch);
       if (method == 'webdavPublish') return await _publish(config, args, epoch);
       if (method == 'webdavCleanup') return await _cleanup(config, args, epoch);
+      if (method == 'webdavStorage') return await _manageStorage(config, args, epoch);
       if (method == 'webdavPublishTemplate') return await _publishTemplate(config, epoch);
       _fail('sync.errors.operation');
     } on PlatformException catch (error) {

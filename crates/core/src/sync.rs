@@ -296,6 +296,16 @@ struct Pending {
     host_name: String,
     #[serde(default)]
     preserve_previous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_upload: Option<DriveUpload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriveUpload {
+    pub slot: String,
+    pub snapshot_id: String,
+    pub next_id: String,
 }
 
 pub struct Plan {
@@ -548,6 +558,9 @@ pub fn status(conn: &Connection) -> Result<Value> {
     Ok(
         json!({"connected":state.is_some() && read_state::<bool>(conn,"bootstrap_pending")? != Some(true),"location":state.as_ref().map(|s|&s.location),
         "last_synced_ms":state.as_ref().map(|s|s.last_synced_ms),"pending_upload":pending.is_some(),
+        "pending_head":pending.as_ref().map(|p| &p.head),
+        "known_head":state.as_ref().and_then(|s| s.head.as_ref()),
+        "pending_drive_upload":pending.as_ref().and_then(|p| p.drive_upload.as_ref()),
         "local_changes_retained":read_state::<bool>(conn,"download_local_changes")?.unwrap_or(false),
         "generation":state.as_ref().and_then(|s|s.head.as_ref()).map(|h|&h.generation),
         "remote_host_name":state.as_ref().map(|s|&s.host_name)}),
@@ -1078,6 +1091,18 @@ fn verify_head(head: &Head, vmk: &[u8; 32]) -> Result<()> {
     mac.verify_slice(&expected).map_err(|_| CoreError::Auth)
 }
 
+pub fn verify_history_heads(conn: &Connection, vmk: &[u8; 32], location: &str, heads: &[Head]) -> Result<bool> {
+    let state = binding(conn)?.filter(|state| state.location == location).ok_or_else(invalid)?;
+    let previous = state.previous_remote_vmk.as_deref()
+        .and_then(|value| STANDARD.decode(value).ok())
+        .map(Zeroizing::new);
+    Ok(heads.iter().all(|head| {
+        validate_head(head).is_ok() && (verify_head(head, vmk).is_ok()
+            || previous.as_ref().and_then(|key| <&[u8; 32]>::try_from(key.as_slice()).ok())
+                .is_some_and(|key| verify_head(head, key).is_ok()))
+    }))
+}
+
 pub fn validate_head(head: &Head) -> Result<()> {
     if !(1..=PRF_VERSION).contains(&head.version) {
         return Err(CoreError::format("sync.errors.clientUpgrade"));
@@ -1224,6 +1249,7 @@ pub fn check_compatibility(
     head: &Head,
     bytes: &[u8],
     vmk: &[u8; 32],
+    current: bool,
 ) -> Result<(i32, Option<bool>)> {
     let state = binding(conn)?.filter(|state| state.location == location)
         .ok_or_else(|| CoreError::format("sync.errors.initialRequired"))?;
@@ -1237,11 +1263,33 @@ pub fn check_compatibility(
         [],
         |row| row.get(0),
     ).optional()?;
-    let pending_matches_remote = pending_head
-        .map(|value| serde_json::from_str::<Head>(&value).map(|pending| pending == *head))
+    let pending = pending_head
+        .map(|value| serde_json::from_str::<Head>(&value))
         .transpose()
         .map_err(|_| invalid())?;
-    Ok((schema_version, pending_matches_remote))
+    if current {
+        check_remote_head_progress(conn, state.head.as_ref(), head, pending.as_ref())?;
+        if state.head.as_ref().is_some_and(|known| known.revision == head.revision && known != head) {
+            return Err(CoreError::format("sync.errors.integrity"));
+        }
+    }
+    Ok((schema_version, pending.map(|pending| pending == *head)))
+}
+
+fn check_remote_head_progress(conn: &Connection, previous: Option<&Head>, remote: &Head, pending: Option<&Head>) -> Result<()> {
+    if previous.is_none_or(|known| known.revision != remote.revision)
+        && read_state::<bool>(conn, &format!("seen:{}", remote.revision))? == Some(true) {
+        return Err(CoreError::format("sync.errors.knownOldVersion"));
+    }
+    if let Some(previous) = previous {
+        if remote.revision != previous.revision && previous.parent.as_ref() == Some(&remote.revision) {
+            return Err(CoreError::format("sync.errors.knownOldVersion"));
+        }
+        if remote.generation != previous.generation && !pending.is_some_and(|head| head.generation == remote.generation) {
+            return Err(CoreError::format("sync.errors.generationChanged"));
+        }
+    }
+    Ok(())
 }
 
 pub fn prepare(
@@ -1329,29 +1377,7 @@ pub fn prepare(
             return Err(CoreError::format("sync.errors.remoteMissing"));
         }
         if let Some(remote_head) = &head {
-            if state
-                .head
-                .as_ref()
-                .is_none_or(|previous| previous.revision != remote_head.revision)
-                && read_state::<bool>(conn, &format!("seen:{}", remote_head.revision))?
-                    == Some(true)
-            {
-                return Err(CoreError::format("sync.errors.knownOldVersion"));
-            }
-        }
-        if let (Some(previous_head), Some(remote_head)) = (&state.head, &head) {
-            if remote_head.revision != previous_head.revision
-                && previous_head.parent.as_ref() == Some(&remote_head.revision)
-            {
-                return Err(CoreError::format("sync.errors.knownOldVersion"));
-            }
-            if remote_head.generation != previous_head.generation
-                && !pending
-                    .as_ref()
-                    .is_some_and(|p| p.head.generation == remote_head.generation)
-            {
-                return Err(CoreError::format("sync.errors.generationChanged"));
-            }
+            check_remote_head_progress(conn, state.head.as_ref(), remote_head, pending.as_ref().map(|p| &p.head))?;
         }
         if let Some((_, remote_config, key)) = &remote {
             let observed = control_hash(remote_config)?;
@@ -2116,6 +2142,7 @@ pub fn store_applied(conn: &Connection, plan: &Plan, published_head: &Head) -> R
             document: plan.result.clone(),
             host_name: plan.host_name.clone(),
             preserve_previous: plan.preserve_previous,
+            drive_upload: None,
         },
     )
 }
@@ -2154,6 +2181,24 @@ pub fn authorize_publish(conn: &Connection, config: &CpvcConfig, location: &str,
         return Err(CoreError::Conflict);
     }
     Ok(preserve_previous)
+}
+
+pub fn remember_drive_upload(conn: &Connection, upload: &DriveUpload) -> Result<()> {
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    if !valid_id(&upload.slot) || !valid_id(&upload.snapshot_id) || !valid_id(&upload.next_id)
+        || upload.slot == upload.snapshot_id || upload.slot == upload.next_id || upload.snapshot_id == upload.next_id {
+        return Err(invalid());
+    }
+    // 发布授权与这个写入由 Agent 在同一个保险库锁内处理。一个 head 始终对应同一次上传。
+    let updated = conn.execute(
+        "UPDATE sync_state SET value=json_set(value,'$.drive_upload',json(?1))
+         WHERE key='pending' AND (json_extract(value,'$.drive_upload') IS NULL
+           OR json_extract(value,'$.drive_upload')=json(?1))",
+        [serde_json::to_string(upload).map_err(|_| invalid())?],
+    )?;
+    if updated != 1 { return Err(CoreError::Conflict); }
+    Ok(())
 }
 pub fn acknowledge(conn: &Connection, config: &CpvcConfig, location: &str, head: &Head) -> Result<()> {
     let tx = conn.unchecked_transaction()?;

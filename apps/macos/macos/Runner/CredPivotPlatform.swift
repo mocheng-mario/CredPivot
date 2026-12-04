@@ -178,7 +178,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     }
     if name == "propstat" { inProperties = true; pending = [:]; pendingCollection = false; status = "" }
     if name == "collection", inProperties { pendingCollection = true }
-    if ["href", "status", "getetag", "getlastmodified", "resourcetype"].contains(name) {
+    if ["href", "status", "getetag", "getlastmodified", "getcontentlength", "quota-available-bytes", "resourcetype"].contains(name) {
       field = name; text = ""
     }
     if name == "error" || name == "number-of-matches-within-limits" { valid = false }
@@ -546,6 +546,9 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       let until = max(rateLimits[location] ?? .distantPast, Date().addingTimeInterval(TimeInterval(delay)))
       rateLimits[location] = until
       throw WebDAVFailure("sync.errors.rateLimited", retryAfter:max(1,Int(ceil(until.timeIntervalSinceNow))), status:429)
+    case 507 where !["GET", "HEAD", "PROPFIND"].contains(method):
+      throw WebDAVFailure("sync.storage.providerFull", status:507)
+    case 501 where method == "PROPFIND" && headers["Depth"] == "0": return reply
     case 500...599: throw WebDAVFailure("sync.errors.server", status:reply.response.statusCode)
     case 300...303, 305...399: throw WebDAVFailure("sync.errors.redirect", status:reply.response.statusCode)
     default: return reply
@@ -1004,13 +1007,12 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     let verified = try await request(config,path,limit:limit)
     guard verified.response.statusCode == 200, verified.data == data else { throw WebDAVFailure("sync.errors.integrity") }
   }
-  private func publishHead(_ config: [String: Any], head: [String: Any], condition: [String: String]) async throws -> String {
+  private func publishHead(_ config: [String: Any], head: [String: Any], condition: [String: String], staged: String) async throws -> String {
     let gate = ".credpivot-initializing/"
     let data = try JSONSerialization.data(withJSONObject:head, options:[.sortedKeys])
     if condition.isEmpty, writeCapabilities?.initialCreation == "move" {
       // 以随机文件准备入口，再原子移动到不存在的 head.json。迟到请求也不能覆盖别端已发布的入口。
       // 沿用探针命名，使失败遗留的入口临时文件也能按既有的 7 天规则清理。
-      let staged = ".credpivot-probe-" + UUID().uuidString.lowercased()
       do {
         try await uploadUnique(config,path:staged,data:data,limit:64 * 1024,createOnly:false)
         let moved = try await moveWithoutOverwrite(config,source:staged,destination:"head.json")
@@ -1059,19 +1061,100 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     } catch {
       // 写入一旦发出，超时不代表服务端已停止。保留初始化目录，避免另一端接管后被迟到写入覆盖。
       // 已有 head.json 的正常同步不受此目录影响；无入口时需人工确认没有初始化任务后移除此空目录。
-      if ownsGate && !writeStarted { _ = try? await request(config,gate,method:"DELETE",limit:1024) }
+      if ownsGate && (!writeStarted || (error as? WebDAVFailure)?.status == 507) {
+        _ = try? await request(config,gate,method:"DELETE",limit:1024)
+      }
       throw error
     }
   }
   private func publish(_ config: [String: Any], args: [String: Any]) async throws -> [String: Any] {
-    guard let head = args["head"] as? [String: Any], let text = args["ovb"] as? String,
-          text.utf8.count <= (maxSnapshot * 4 / 3 + 8), let archive = Data(base64Encoded:text),
-          let expected = head["sha256"] as? String, hash(archive) == expected,
+    guard let head = args["head"] as? [String: Any], let expected = head["sha256"] as? String,
+          let revision = head["revision"] as? String, UUID(uuidString:revision) != nil,
           args["location"] as? String == config["location"] as? String else { throw WebDAVFailure("sync.errors.integrity") }
     let path = try validSnapshot(head)
+    let resume = args["resume"] as? Bool == true
     var publishing = config
     publishing["_publish_head"] = head
     let preservePrevious = try authorizePublish(publishing)
+    let prior = try await request(publishing,"head.json",limit:64 * 1024)
+    let old: [String: Any]?
+    if prior.response.statusCode == 200 {
+      guard let observed = try JSONSerialization.jsonObject(with:prior.data) as? [String: Any] else {
+        throw WebDAVFailure("sync.errors.format")
+      }
+      old = observed
+    } else if prior.response.statusCode == 404 { old = nil }
+    else { throw WebDAVFailure("sync.errors.upload", status:prior.response.statusCode) }
+    if resume, let old = old, NSDictionary(dictionary:old).isEqual(to:head) {
+      let snapshot = try await request(publishing,path,limit:maxSnapshot)
+      guard snapshot.response.statusCode == 200, hash(snapshot.data) == expected else { throw WebDAVFailure("sync.errors.integrity") }
+      return ["published":true,"etag":try etag(prior)]
+    }
+    let tag = try old.map { _ in try etag(prior) }
+    let expectedHead = args["expected_head"] as? [String: Any]
+    let matchesBase: Bool
+    if let old = old, let expectedHead = expectedHead {
+      matchesBase = NSDictionary(dictionary:old).isEqual(to:expectedHead) && old["revision"] as? String == head["parent"] as? String
+    } else {
+      matchesBase = old == nil && expectedHead == nil && head["parent"] as? String == nil
+    }
+    guard matchesBase, resume || tag == args["etag"] as? String else {
+      if resume { return ["published":false] }
+      throw WebDAVFailure("sync.errors.remoteChanged")
+    }
+    let archive: Data?
+    if resume {
+      let staged = try await request(publishing,path,limit:maxSnapshot)
+      if staged.response.statusCode == 404 { return ["published":false] }
+      guard staged.response.statusCode == 200, hash(staged.data) == expected else { throw WebDAVFailure("sync.errors.integrity") }
+      // 对无入口引用的快照，接续必须留在现有孤立文件的回收窗口以内。
+      guard let modified = httpDate(staged.response.value(forHTTPHeaderField:"Last-Modified")),
+            let serverTime = httpDate(staged.response.value(forHTTPHeaderField:"Date")),
+            modified >= min(serverTime,Date()).addingTimeInterval(-6 * 86400) else { return ["published":false] }
+      archive = nil
+    } else {
+      guard let text = args["ovb"] as? String, text.utf8.count <= (maxSnapshot * 4 / 3 + 8),
+            let data = Data(base64Encoded:text), hash(data) == expected else { throw WebDAVFailure("sync.errors.integrity") }
+      archive = data
+    }
+
+    let headData = try JSONSerialization.data(withJSONObject:head,options:[.sortedKeys])
+    let stagedHead = ".credpivot-probe-" + revision
+    var historyData: Data?, historyPath: String?
+    var required = (archive?.count ?? 0) + headData.count
+    if let old = old {
+      var history: [String: Any] = ["format":"credpivot-history","version":1,"head":old,
+                                    "important":preservePrevious,"retired":false]
+      if let published = httpDate(prior.response.value(forHTTPHeaderField:"Last-Modified")) {
+        history["published_at_ms"] = published.timeIntervalSince1970 * 1000
+      }
+      let stamp = path.split(separator:"_")[1]
+      let stablePath = "backups/head_\(stamp)_\(revision).json"
+      let existing = try await request(publishing,stablePath,limit:64 * 1024)
+      if existing.response.statusCode == 200 {
+        guard let saved = try JSONSerialization.jsonObject(with:existing.data) as? [String: Any],
+              saved["format"] as? String == "credpivot-history", saved["version"] as? Int == 1,
+              let retired = saved["retired"] as? Bool, saved["important"] as? Bool == preservePrevious,
+              let archived = saved["head"] as? [String: Any], NSDictionary(dictionary:archived).isEqual(to:old) else {
+          throw WebDAVFailure("sync.errors.integrity")
+        }
+        if retired {
+          historyPath = "backups/head_\(stamp)_\(UUID().uuidString).json"
+        }
+      } else if existing.response.statusCode == 404 {
+        historyPath = stablePath
+      } else { throw WebDAVFailure("sync.errors.upload", status:existing.response.statusCode) }
+      if historyPath != nil {
+        historyData = try JSONSerialization.data(withJSONObject:history,options:[.sortedKeys])
+        required += historyData?.count ?? 0
+      }
+    } else {
+      let existing = try await request(publishing,stagedHead,limit:64 * 1024)
+      if existing.response.statusCode == 404 { required += headData.count }
+      else if existing.response.statusCode != 200 || existing.data != headData { throw WebDAVFailure("sync.errors.integrity") }
+    }
+    try await checkStorage(publishing,limit:args["storage_limit_bytes"] as? Int64,required:Int64(required))
+
     let policy = WebDAVProviderPolicy(config)
     if writeCapabilities?.location != config["location"] as? String || writeCapabilities?.policy != policy { writeCapabilities = try await probe(config) }
     guard let capabilities = writeCapabilities, capabilities.location == config["location"] as? String, capabilities.policy == policy else {
@@ -1079,35 +1162,18 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     }
     try await directory(publishing,"snapshots/")
     try await directory(publishing,"backups/")
-    try await uploadUnique(publishing,path:path,data:archive,limit:maxSnapshot,createOnly:capabilities.createOnly)
-    let prior = try await request(publishing,"head.json",limit:64 * 1024)
-    var condition: [String: String]
-    var backup: String?
-    if let tag = args["etag"] as? String {
-      guard prior.response.statusCode == 200, try etag(prior) == tag else { throw WebDAVFailure("sync.errors.remoteChanged") }
-      // 旧快照本身保持原名；保存入口副本便于找回任意一次发布前的版本。
-      let old = try JSONSerialization.jsonObject(with:prior.data) as? [String: Any] ?? [:]
-      guard let expectedHead = args["expected_head"] as? [String:Any],
-            NSDictionary(dictionary:old).isEqual(to:expectedHead),
-            old["revision"] as? String == head["parent"] as? String else { throw WebDAVFailure("sync.errors.remoteChanged") }
-      backup = try validSnapshot(old)
-      let backupPath = "backups/head_\(Int64(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString).json"
-      var history: [String: Any] = ["format":"credpivot-history","version":1,"head":old,
-                                    "important":preservePrevious,"retired":false]
-      // 日期属于被归档的版本，不是本次创建历史入口的时间；各设备统一按 UTC 分桶。
-      if let published = httpDate(prior.response.value(forHTTPHeaderField:"Last-Modified")) {
-        history["published_at_ms"] = published.timeIntervalSince1970 * 1000
-      }
-      let historyData = try JSONSerialization.data(withJSONObject:history,options:[.sortedKeys])
-      try await uploadUnique(publishing,path:backupPath,data:historyData,limit:64 * 1024,createOnly:capabilities.createOnly)
-      condition = ["If-Match":tag]
-    } else {
-      guard prior.response.statusCode == 404 else { throw WebDAVFailure("sync.errors.remoteChanged") }
-      condition = capabilities.createOnly ? ["If-None-Match":"*"] : [:]
+    if let archive = archive {
+      try await uploadUnique(publishing,path:path,data:archive,limit:maxSnapshot,createOnly:capabilities.createOnly)
     }
-    let tag = try await publishHead(publishing,head:head,condition:condition)
-    return ["published":true,"etag":tag,"remote_backup_path":backup ?? ""]
+    if let historyPath = historyPath, let historyData = historyData {
+      try await uploadUnique(publishing,path:historyPath,data:historyData,limit:64 * 1024,createOnly:capabilities.createOnly)
+    }
+    let condition = tag.map { ["If-Match":$0] } ?? (capabilities.createOnly ? ["If-None-Match":"*"] : [:])
+    let publishedTag = try await publishHead(publishing,head:head,condition:condition,staged:stagedHead)
+    let backup = try old.map { try validSnapshot($0) } ?? ""
+    return ["published":true,"etag":publishedTag,"remote_backup_path":backup]
   }
+
   private struct CleanupEntry {
     let path: String
     let etag: String
@@ -1157,13 +1223,15 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     cleanupRequests -= 1
     return try await request(config,path,method:method,data:data,headers:headers,limit:limit,listingPage:page)
   }
-  private func cleanupListing(_ config: [String: Any], _ path: String) async throws -> [WebDAVListing.Entry] {
-    let body = Data("<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>".utf8)
+  private func cleanupListing(_ config: [String: Any], _ path: String, allowMissing: Bool = false) async throws -> [WebDAVListing.Entry] {
+    let sizeProperty = allowMissing ? "<d:getcontentlength/>" : ""
+    let body = Data("<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/>\(sizeProperty)</d:prop></d:propfind>".utf8)
     var page: URL? = nil, visited = Set<String>(), entries: [String: WebDAVListing.Entry] = [:]
     var foundDirectory = false
     while true {
       let reply = try await cleanupRequest(config,path,method:"PROPFIND",data:body,
         headers:["Depth":"1","Content-Type":"application/xml"],limit:8 * 1024 * 1024,page:page)
+      if reply.response.statusCode == 404, allowMissing, page == nil { return [] }
       guard reply.response.statusCode == 207, let url = reply.response.url,
             visited.insert(url.absoluteString).inserted, visited.count <= 64 else { throw WebDAVFailure("sync.cleanup.incomplete") }
       let parser = XMLParser(data:reply.data), listing = WebDAVListing()
@@ -1276,26 +1344,135 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     }
   }
   private func removeCleanupEntry(_ config: [String: Any], entry: CleanupEntry,
-                                  head: [String: Any], tag: String) async throws {
+                                  head: [String: Any], tag: String, confirm: Bool = false) async throws {
     guard cleanupRequests >= 2 else { throw WebDAVFailure("sync.cleanup.deferred") }
     _ = try await cleanupCurrent(config,head:head,tag:tag)
     let removed = try await cleanupRequest(config,entry.path,method:"DELETE",headers:["If-Match":entry.etag])
     guard [200,204,404].contains(removed.response.statusCode) else { throw WebDAVFailure("sync.cleanup.changed") }
+    if confirm {
+      let visible = try await cleanupRequest(config,entry.path,limit:1024)
+      guard visible.response.statusCode == 404 else { throw WebDAVFailure("sync.cleanup.changed") }
+    }
   }
-  private func cleanup(_ config: [String: Any], args: [String: Any]) async throws -> [String: Any] {
+  private func storageRole(_ path: String) -> String? {
+    if path == "head.json" { return "head" }
+    if path.hasPrefix(".credpivot-probe-") { return "probe" }
+    if path == ".credpivot-initializing" { return "gate" }
+    if path.hasPrefix("snapshots/") { return "pending" }
+    if path.hasPrefix("backups/") { return "historyRecord" }
+    if path.hasPrefix("settings/") { return "settings" }
+    return nil
+  }
+  private func storageFiles(_ config: [String: Any]) async throws -> [[String: Any]] {
+    cleanupRequests = 512
+    var files: [[String: Any]] = []
+    let managed: Set<String> = ["snapshots/", "backups/", "settings/", "settings/templates/"]
+    var directories = [""], index = 0
+    while index < directories.count {
+      let directory = directories[index]
+      index += 1
+      for entry in try await cleanupListing(config,directory,allowMissing:true) {
+        let path = directory + entry.href
+        if entry.collection, managed.contains(path + "/") { directories.append(path + "/") }
+        guard let role = storageRole(path), !entry.collection || role == "gate" else { continue }
+        var row: [String: Any] = ["id":path,"name":path,"role":role,"deletable":false,"suggested":false,
+                                  "token":entry.properties["getetag"] ?? ""]
+        if role == "gate" { row["bytes"] = Int64(0) }
+        else if let bytes = Int64(entry.properties["getcontentlength"] ?? ""), bytes >= 0 { row["bytes"] = bytes }
+        if let date = httpDate(entry.properties["getlastmodified"]) { row["time_ms"] = date.timeIntervalSince1970 * 1000 }
+        files.append(row)
+      }
+    }
+    return files
+  }
+  private func checkStorage(_ config: [String: Any], limit: Int64?, required: Int64) async throws {
+    if let limit = limit {
+      guard required <= limit else { throw WebDAVFailure("sync.storage.limitReached") }
+      var remaining = limit - required
+      for file in try await storageFiles(config) {
+        guard let bytes = file["bytes"] as? Int64 else { throw WebDAVFailure("sync.storage.usageUnknown") }
+        remaining -= bytes
+        guard remaining >= 0 else { throw WebDAVFailure("sync.storage.limitReached") }
+      }
+    }
+    let body = Data("<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:quota-available-bytes/></d:prop></d:propfind>".utf8)
+    let reply: WebDAVTransfer.Reply
+    do {
+      reply = try await request(config,"",method:"PROPFIND",data:body,headers:["Depth":"0","Content-Type":"application/xml"],limit:1024 * 1024)
+    } catch let failure as WebDAVFailure where failure.status == 403 { return }
+    guard reply.response.statusCode == 207, let url = reply.response.url else { return }
+    let parser = XMLParser(data:reply.data), listing = WebDAVListing()
+    parser.shouldProcessNamespaces = true; parser.shouldResolveExternalEntities = false; parser.delegate = listing
+    guard parser.parse(), listing.valid, listing.entries.count == 1, let entry = listing.entries.first,
+          let resource = URL(string:entry.href,relativeTo:url)?.absoluteURL,
+          resource.host == url.host, resource.scheme == url.scheme, resource.port == url.port,
+          resource.query == nil, resource.fragment == nil, resource.user == nil, resource.password == nil,
+          resource.path.trimmingCharacters(in:CharacterSet(charactersIn:"/")) == url.path.trimmingCharacters(in:CharacterSet(charactersIn:"/")),
+          let available = Int64(entry.properties["quota-available-bytes"] ?? ""), available >= 0 else { return }
+    guard required <= available else { throw WebDAVFailure("sync.storage.providerFull") }
+  }
+  private func manageStorage(_ config: [String: Any], args: [String: Any]) async throws -> [String: Any] {
+    guard let location = config["location"] as? String, args["location"] as? String == location else {
+      throw WebDAVFailure("sync.cleanup.changed")
+    }
+    let selected = args["selected"] as? [String: String] ?? [:]
+    var readConfig = config
+    readConfig["_sync_scope"] = "connection"
+    var rows = try await storageFiles(readConfig)
+    let status = LocalVaultUnlock.request(["type":"sync_status"])
+    let scopeAllowsDelete = try scopeAllowed(config,writing:true)
+    let allowed = args["allow_delete"] as? Bool == true && status?["connected"] as? Bool == true &&
+      status?["location"] as? String == location && !blockedWrites.contains(location) && scopeAllowsDelete
+    if !selected.isEmpty, !allowed { throw WebDAVFailure("sync.cleanup.changed") }
+    do {
+      let current = try await read(readConfig,knownETag:nil)
+      guard let head = current["head"] as? [String: Any], let tag = current["etag"] as? String,
+            let archive = current["remote_ovb"] as? String else {
+        if !selected.isEmpty { throw WebDAVFailure("sync.cleanup.changed") }
+        return ["files":rows,"unverified":!rows.isEmpty]
+      }
+      guard LocalVaultUnlock.request(["type":"sync_check_compatibility","location":location,
+                                       "head":head,"remote_ovb":archive,"current":true]) != nil else {
+        throw WebDAVFailure("sync.cleanup.incomplete")
+      }
+      if let currentSnapshot = try? validSnapshot(head),
+         let index = rows.firstIndex(where:{ $0["id"] as? String == currentSnapshot }) {
+        rows[index]["role"] = "current"
+      }
+      if !selected.isEmpty, LocalVaultUnlock.request(["type":"sync_control_authorize"]) == nil {
+        throw WebDAVFailure("sync.errors.authentication")
+      }
+      var options = args
+      options["head"] = head; options["etag"] = tag
+      options["known_snapshot"] = (status?["known_head"] as? [String: Any])?["snapshot"]
+      return try await cleanup(readConfig,args:options,files:rows,selected:selected,allowDelete:allowed)
+    } catch let failure as WebDAVFailure where selected.isEmpty &&
+        ["sync.cleanup.incomplete","sync.cleanup.changed","sync.errors.etagMissing","sync.errors.etagWeak",
+         "sync.errors.etagFormat","sync.errors.format","sync.errors.integrity","sync.errors.clientUpgrade"].contains(failure.key) {
+      return ["files":rows,"unverified":true]
+    }
+  }
+  private func cleanup(_ config: [String: Any], args: [String: Any], files: [[String: Any]]? = nil,
+                       selected: [String: String] = [:], allowDelete: Bool = false) async throws -> [String: Any] {
+    let manual = files != nil
     guard let location = config["location"] as? String, args["location"] as? String == location,
-          let head = args["head"] as? [String: Any], let tag = args["etag"] as? String,
-          let status = LocalVaultUnlock.request(["type":"sync_status"]),
-          status["connected"] as? Bool == true, status["location"] as? String == location,
-          status["pending_upload"] as? Bool == false else { throw WebDAVFailure("sync.cleanup.changed") }
+          let head = args["head"] as? [String: Any], let tag = args["etag"] as? String else {
+      throw WebDAVFailure("sync.cleanup.changed")
+    }
+    if !manual {
+      let status = LocalVaultUnlock.request(["type":"sync_status"])
+      guard status?["connected"] as? Bool == true, status?["location"] as? String == location,
+            status?["pending_upload"] as? Bool == false else { throw WebDAVFailure("sync.cleanup.changed") }
+    }
     if cleanupLocation != location {
       cleanupLocation = location; cleanupDue = .distantPast; cleanupReferences.removeAll(); cleanupDeleteVerified = false
     }
-    if Date() < cleanupDue { return ["throttled":true] }
+    if !manual, Date() < cleanupDue { return ["throttled":true] }
     let dailyHistoryCount = config["daily_history_count"] as? Int ?? 5
     guard (3...99).contains(dailyHistoryCount) else { throw WebDAVFailure("sync.errors.dailyHistoryCount") }
     // 限制额外请求量，引用缓存由每轮完整列表中的 ETag 校验，不缓存密文或凭据。
-    cleanupRequests = 64; cleanupDue = Date().addingTimeInterval(15 * 60)
+    cleanupRequests = manual ? 50000 : 64
+    if !manual { cleanupDue = Date().addingTimeInterval(15 * 60) }
     do {
       let currentSnapshot = try validSnapshot(head)
       let current = try await cleanupCurrent(config,head:head,tag:tag)
@@ -1372,8 +1549,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
            reference.important, canonical[reference.snapshot]?.path == entry.path,
            versionDate(entry) >= historyCutoff { retained.insert(entry.path) }
       }
-      let retiring = active.filter { !retained.contains($0.path) && $0.modified < readCutoff }
-      let retired = backups.filter { references[$0.path]?.retired == true && $0.modified < readCutoff }
+      var retiring = active.filter { !retained.contains($0.path) && $0.modified < readCutoff }
+      var retired = backups.filter { references[$0.path]?.retired == true && $0.modified < readCutoff }
       // 原历史入口是持久清理凭据：淘汰后仍保留一个短暂读取窗口，重启或网络失败均可续做。
       var protected: Set<String> = [currentSnapshot]
       for entry in active {
@@ -1381,10 +1558,91 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       }
       let managed = Set(references.values.map { $0.snapshot })
       // 只有从未归档的失败上传才走 7 天规则；正常淘汰的历史由 retired 标记单独处理。
-      let unused = snapshots.filter { $0.modified < orphanCutoff && $0.path != currentSnapshot && !managed.contains($0.path) }
+      var unused = snapshots.filter { $0.modified < orphanCutoff && $0.path != currentSnapshot && !managed.contains($0.path) }
         .sorted { $0.modified < $1.modified }
-      let abandonedProbes = rootListing.compactMap { cleanupEntry($0,directory:"") }
-        .filter { $0.modified < orphanCutoff }.sorted { $0.modified < $1.modified }
+      let probes = rootListing.compactMap { cleanupEntry($0,directory:"") }
+      var abandonedProbes = probes.filter { $0.modified < orphanCutoff }.sorted { $0.modified < $1.modified }
+      if var rows = files {
+        let listedHistory = Set(rows.compactMap { $0["role"] as? String == "historyRecord" ? $0["id"] as? String : nil })
+        let safeListing = listedHistory.count == backups.count && backups.allSatisfy { listedHistory.contains($0.path) }
+        let live = Dictionary(grouping:ranked) { references[$0.path]!.snapshot }
+        let retiredBySnapshot = Dictionary(grouping:backups.filter { references[$0.path]?.retired == true }) {
+          references[$0.path]!.snapshot
+        }
+        let automaticRetire = Set(retiring.map { $0.path })
+        let orphans = Set(unused.map { $0.path }), probePaths = Set(abandonedProbes.map { $0.path })
+        let historyVerified = orphans.isEmpty || LocalVaultUnlock.request([
+          "type":"sync_verify_history","location":location,"heads":references.values.map { $0.head }
+        ])?["verified"] as? Bool == true
+        let probesByPath = Dictionary(uniqueKeysWithValues:probes.map { ($0.path,$0) })
+        let backupsByPath = Dictionary(uniqueKeysWithValues:backups.map { ($0.path,$0) })
+        let recovery = ranked.lazy.compactMap { references[$0.path]?.snapshot }.first {
+          $0 != currentSnapshot && snapshotsByPath[$0] != nil
+        }
+        var accepted: [String: String] = [:]
+        for index in rows.indices {
+          guard let path = rows[index]["id"] as? String, var role = rows[index]["role"] as? String else { continue }
+          let snapshot = snapshotsByPath[path], activeRefs = live[path] ?? [], retiredRefs = retiredBySnapshot[path] ?? []
+          func important(_ entry: CleanupEntry) -> Bool {
+            references[entry.path]?.important == true && versionDate(entry) >= historyCutoff
+          }
+          var eligible = false, suggested = false
+          if path == currentSnapshot {
+            role = "current"
+          } else if path == args["known_snapshot"] as? String {
+            role = "recovery"
+          } else if snapshot != nil, let newest = activeRefs.first {
+            role = activeRefs.contains(where:important) ? "protected" : path == recovery ? "recovery" : "history"
+            eligible = role == "history" && activeRefs.allSatisfy { $0.modified < readCutoff }
+            suggested = eligible && activeRefs.allSatisfy { automaticRetire.contains($0.path) }
+            rows[index]["time_ms"] = versionDate(newest).timeIntervalSince1970 * 1000
+          } else if let snapshot = snapshot, !retiredRefs.isEmpty {
+            let protectedRetired = retiredRefs.contains(where:important)
+            role = protectedRetired ? "protected" : "retired"
+            eligible = !protectedRetired && snapshot.modified < readCutoff && retiredRefs.allSatisfy { $0.modified < readCutoff }
+            suggested = eligible
+          } else if (historyVerified && orphans.contains(path)) || probePaths.contains(path) {
+            role = historyVerified && orphans.contains(path) ? "orphan" : "probe"
+            eligible = true; suggested = true
+          } else if let ref = references[path], let entry = backupsByPath[path] {
+            role = ref.retired ? "retiredRecord" : ref.important ? "protectedRecord" : "historyRecord"
+            rows[index]["time_ms"] = versionDate(entry).timeIntervalSince1970 * 1000
+          }
+          let rawTag = rows[index]["token"] as? String ?? ""
+          let observedTag = snapshot?.etag ?? probesByPath[path]?.etag
+          let token = rawTag + ":" + role
+          let deletable = allowDelete && safeListing && eligible && observedTag == rawTag
+          rows[index]["role"] = role; rows[index]["token"] = token
+          rows[index]["deletable"] = deletable; rows[index]["suggested"] = deletable && suggested
+          if deletable { accepted[path] = token }
+        }
+        if selected.isEmpty {
+          return ["files":rows,"unverified":!safeListing || !historyVerified,"verify_delete":!cleanupDeleteVerified && !accepted.isEmpty]
+        }
+        guard selected.allSatisfy({ accepted[$0.key] == $0.value }) else { throw WebDAVFailure("sync.cleanup.changed") }
+        for path in selected.keys {
+          guard let referenceEntry = (live[path] ?? retiredBySnapshot[path])?.first else { continue }
+          guard let entry = snapshotsByPath[path], let reference = references[referenceEntry.path] else {
+            throw WebDAVFailure("sync.cleanup.changed")
+          }
+          let reply = try await cleanupRequest(config,path,headers:["If-Match":entry.etag],limit:maxSnapshot)
+          guard reply.response.statusCode == 200, try etag(reply) == entry.etag,
+                LocalVaultUnlock.request(["type":"sync_check_compatibility","location":location,
+                                          "head":reference.head,"remote_ovb":reply.data.base64EncodedString()]) != nil else {
+            throw WebDAVFailure("sync.cleanup.changed")
+          }
+        }
+        retiring = active.filter { entry in
+          guard let path = references[entry.path]?.snapshot else { return false }
+          return selected[path] != nil
+        }
+        retired = retired.filter { entry in
+          guard let path = references[entry.path]?.snapshot else { return false }
+          return selected[path] != nil && !protected.contains(path)
+        }
+        unused = unused.filter { selected[$0.path] != nil }
+        abandonedProbes = abandonedProbes.filter { selected[$0.path] != nil }
+      }
       guard !retiring.isEmpty || !retired.isEmpty || !unused.isEmpty || !abandonedProbes.isEmpty else { return ["completed":true] }
       try await verifyCleanupDelete(config)
       var removedHeads = 0, removedSnapshots = Set<String>(), removedProbes = 0, marked = 0
@@ -1408,20 +1666,25 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
            let snapshot = snapshotsByPath[reference.snapshot] {
           // 如果失败或中断，保留淘汰标记；下次继续，避免把正常历史误当成 7 天孤立文件。
           guard snapshot.modified < readCutoff else { continue }
-          try await removeCleanupEntry(config,entry:snapshot,head:head,tag:tag)
+          try await removeCleanupEntry(config,entry:snapshot,head:head,tag:tag,confirm:manual)
           removedSnapshots.insert(snapshot.path)
         }
-        try await removeCleanupEntry(config,entry:entry,head:head,tag:tag)
+        try await removeCleanupEntry(config,entry:entry,head:head,tag:tag,confirm:manual)
         cleanupReferences.removeValue(forKey:entry.path); removedHeads += 1
       }
       for entry in unused + abandonedProbes {
-        try await removeCleanupEntry(config,entry:entry,head:head,tag:tag)
+        try await removeCleanupEntry(config,entry:entry,head:head,tag:tag,confirm:manual)
         if entry.path.hasPrefix("snapshots/") { removedSnapshots.insert(entry.path) } else { removedProbes += 1 }
       }
-      return ["completed":true,"retired_heads":marked,"deleted_heads":removedHeads,
-              "deleted_snapshots":removedSnapshots.count,"deleted_probes":removedProbes]
+      var result: [String: Any] = ["completed":true,"retired_heads":marked,"deleted_heads":removedHeads,
+                                   "deleted_snapshots":removedSnapshots.count,"deleted_probes":removedProbes]
+      if manual {
+        result["deleted"] = removedSnapshots.count + removedProbes
+        result["retiring"] = Set(retiring.compactMap { references[$0.path]?.snapshot }).count
+      }
+      return result
     } catch let failure as WebDAVFailure {
-      if failure.key == "sync.cleanup.deferred" { cleanupDue = Date().addingTimeInterval(5 * 60) }
+      if !manual, failure.key == "sync.cleanup.deferred" { cleanupDue = Date().addingTimeInterval(5 * 60) }
       throw failure
     }
   }
@@ -1647,12 +1910,13 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         }
         guard var config = settings() else { throw WebDAVFailure("sync.errors.configuration") }
         config["_transfer_generation"] = generation
-        if try scopeAllowed(config,writing:true) { await retryProbeCleanup(config) }
+        if call.method != "webdavStorage", try scopeAllowed(config,writing:true) { await retryProbeCleanup(config) }
         switch call.method {
         case "webdavProbe": writeCapabilities = try await probe(config); result(["ok":true])
         case "webdavRead": result(try await read(config, knownETag: args["etag"] as? String))
         case "webdavPublish": result(try await publish(config,args:args))
         case "webdavCleanup": result(try await cleanup(config,args:args))
+        case "webdavStorage": result(try await manageStorage(config,args:args))
         case "webdavSyncSettings": result(await syncSettings(config))
         case "webdavPublishTemplate": result(try await publishTemplate(config))
         default: result(FlutterMethodNotImplemented)
@@ -2261,7 +2525,7 @@ final class CredPivotPlatform: NSObject {
         return
       }
       result(nil)
-    case "webdavBootstrapRead", "webdavBootstrapTemplate", "webdavPublishTemplate", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup", "webdavSyncSettings":
+    case "webdavBootstrapRead", "webdavBootstrapTemplate", "webdavPublishTemplate", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup", "webdavStorage", "webdavSyncSettings":
       Task { @MainActor in CredPivotWebDAV.shared.handle(call, result:result) }
     case "openHttpsUrl":
       guard let address = call.arguments as? String, let url = URL(string: address),

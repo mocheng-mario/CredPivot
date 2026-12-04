@@ -123,6 +123,16 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
         return Err(AgentError::Locked);
     }
     match request {
+        AgentRequest::SyncVerifyHistory { location, heads } => {
+            if compatibility_settings(vault)?.sync_location() != Some(location.as_str()) {
+                return Err(AgentError::Vault("sync.errors.configuration".into()));
+            }
+            compatibility_policy(&location)?;
+            let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
+            let vmk = vault.vmk.as_ref().ok_or(AgentError::Locked)?;
+            let verified = sync::verify_history_heads(db.conn(), vmk, &location, &heads).map_err(vault_error)?;
+            Ok(json!({"verified":verified}))
+        }
         AgentRequest::SyncCancel => {
             vault.sync_plan = None;
             Ok(json!({"cancelled":true}))
@@ -207,7 +217,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             };
             Ok(json!({"webdav":settings.webdav,"policy":policy,"pending_upload":pending_upload}))
         }
-        AgentRequest::SyncCheckCompatibility { location, head, remote_ovb } => {
+        AgentRequest::SyncCheckCompatibility { location, head, remote_ovb, current } => {
             if compatibility_settings(vault)?.sync_location() != Some(location.as_str()) {
                 return Err(AgentError::Vault("sync.errors.configuration".into()));
             }
@@ -218,7 +228,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 return Err(AgentError::Vault("sync.errors.responseTooLarge".into()));
             }
             let bytes = STANDARD.decode(remote_ovb).map_err(|_| AgentError::Vault("sync.errors.format".into()))?;
-            let (remote, pending_matches_remote) = sync::check_compatibility(db.conn(), &location, &head, &bytes, vmk)
+            let (remote, pending_matches_remote) = sync::check_compatibility(db.conn(), &location, &head, &bytes, vmk, current)
                 .map_err(vault_error)?;
             Ok(json!({
                 "local_schema_version":credpivot_core::SCHEMA_USER_VERSION,
@@ -467,19 +477,17 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 )
             }
         }
-        AgentRequest::SyncPublishAuthorize { location, head } => {
+        AgentRequest::SyncPublishAuthorize { location, head, drive_upload } => {
             if !credpivot_core::sync_policy::get(&location)
                 .map_err(|_| AgentError::Vault("sync.policy.invalid".into()))?.vault.upload {
                 return Err(AgentError::Vault("sync.policy.disabled".into()));
             }
             let config = credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
-            let preserve_previous = sync::authorize_publish(
-                vault.db.as_ref().ok_or(AgentError::Locked)?.conn(),
-                &config,
-                &location,
-                &head,
-            )
-            .map_err(vault_error)?;
+            let conn = vault.db.as_ref().ok_or(AgentError::Locked)?.conn();
+            let preserve_previous = sync::authorize_publish(conn, &config, &location, &head).map_err(vault_error)?;
+            if let Some(upload) = drive_upload {
+                sync::remember_drive_upload(conn, &upload).map_err(vault_error)?;
+            }
             Ok(json!({"authorized":true,"preserve_previous":preserve_previous}))
         }
         AgentRequest::SyncAcknowledge { location, head } => {

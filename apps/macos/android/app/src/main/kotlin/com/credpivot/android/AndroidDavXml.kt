@@ -51,7 +51,7 @@ internal object AndroidDavXml {
                 if (status.trim().split(Regex("\\s+")).getOrNull(1) != "200") continue
                 // 同一资源的属性可以分布在多个 propstat 中，后一个分组不能抹掉目录标记。
                 if (prop.getElementsByTagNameNS("DAV:", "collection").length > 0) values["collection"] = true
-                for (name in listOf("getetag", "getlastmodified")) {
+                for (name in listOf("getetag", "getlastmodified", "getcontentlength", "quota-available-bytes")) {
                     prop.getElementsByTagNameNS("DAV:", name).item(0)?.textContent?.let { values[name] = it.trim() }
                 }
             }

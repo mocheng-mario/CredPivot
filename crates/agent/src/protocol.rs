@@ -41,7 +41,14 @@ pub enum AgentRequest {
         #[serde(default)]
         include_pending_upload: bool,
     },
-    SyncCheckCompatibility { location: String, head: credpivot_core::sync::Head, remote_ovb: String },
+    SyncCheckCompatibility {
+        location: String,
+        head: credpivot_core::sync::Head,
+        remote_ovb: String,
+        #[serde(default)]
+        current: bool,
+    },
+    SyncVerifyHistory { location: String, heads: Vec<credpivot_core::sync::Head> },
     SyncPolicyGet { #[serde(default)] location: String },
     SyncPolicySet { #[serde(default)] location: String, policy: credpivot_core::sync_policy::SyncPolicy },
     SyncControlAuthorize,
@@ -57,7 +64,12 @@ pub enum AgentRequest {
     SyncResolve { plan_id: String, decisions: std::collections::BTreeMap<String,String> },
     SyncPreviewPage { plan_id: String, offset: usize, limit: usize },
     SyncApply { plan_id: String, #[serde(default)] host_name: String },
-    SyncPublishAuthorize { location: String, head: credpivot_core::sync::Head },
+    SyncPublishAuthorize {
+        location: String,
+        head: credpivot_core::sync::Head,
+        #[serde(default)]
+        drive_upload: Option<credpivot_core::sync::DriveUpload>,
+    },
     SyncAcknowledge { location: String, head: credpivot_core::sync::Head },
     SyncDisconnect,
     SyncGoogleDriveConfigure { settings: Option<credpivot_core::sync::GoogleDriveSettings> },
@@ -432,6 +444,7 @@ impl AgentRequest {
             Self::SyncStatus => "sync_status",
             Self::SyncCompatibilityAccess { .. } => "sync_compatibility_access",
             Self::SyncCheckCompatibility { .. } => "sync_check_compatibility",
+            Self::SyncVerifyHistory { .. } => "sync_verify_history",
             Self::SyncPolicyGet { .. } => "sync_policy_get",
             Self::SyncPolicySet { .. } => "sync_policy_set",
             Self::SyncControlAuthorize => "sync_control_authorize",

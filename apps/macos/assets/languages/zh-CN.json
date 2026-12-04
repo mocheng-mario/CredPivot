@@ -13483,6 +13483,430 @@
         "google_drive_sync.dart"
       ]
     },
+    "sync.storage.manage": {
+      "source": "管理远端备份",
+      "translation": "管理远端备份",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.limit": {
+      "source": "远端存储上限",
+      "translation": "远端存储上限",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.limitHelp": {
+      "source": "限制此设备为当前同步连接发布备份时的远端占用。留空或填 0 表示不设应用上限。",
+      "translation": "限制此设备为当前同步连接发布备份时的远端占用。留空或填 0 表示不设应用上限。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.limitInvalid": {
+      "source": "请输入 0 至 2147483647 之间的整数。",
+      "translation": "请输入 0 至 2147483647 之间的整数。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.limitRead": {
+      "source": "无法读取远端存储上限。请重新保存上限后重试。",
+      "translation": "无法读取远端存储上限。请重新保存上限后重试。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.limitWrite": {
+      "source": "无法保存远端存储上限。",
+      "translation": "无法保存远端存储上限。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.limitReached": {
+      "source": "远端存储上限不足以完成本次备份。请先管理远端备份或调整上限，再重试上传。",
+      "translation": "远端存储上限不足以完成本次备份。请先管理远端备份或调整上限，再重试上传。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "google_drive_sync.dart",
+        "android_webdav.dart",
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "sync.storage.usageUnknown": {
+      "source": "无法确认远端占用是否满足存储上限，上传已暂停。",
+      "translation": "无法确认远端占用是否满足存储上限，上传已暂停。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "google_drive_sync.dart",
+        "android_webdav.dart",
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "sync.storage.providerFull": {
+      "source": "存储服务的剩余空间不足，上传已暂停。释放空间后可以重试。",
+      "translation": "存储服务的剩余空间不足，上传已暂停。释放空间后可以重试。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart",
+        "google_drive_sync.dart",
+        "android_webdav.dart",
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "sync.storage.retry": {
+      "source": "重试上传",
+      "translation": "重试上传",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.total": {
+      "source": "当前连接已用 {size}",
+      "translation": "当前连接已用 {size}",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {
+        "size": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.partialTotal": {
+      "source": "已知占用 {size}，部分文件大小未知",
+      "translation": "已知占用 {size}，部分文件大小未知",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {
+        "size": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.sizeUnknown": {
+      "source": "大小未知",
+      "translation": "大小未知",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.empty": {
+      "source": "没有找到此连接的远端文件。",
+      "translation": "没有找到此连接的远端文件。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.unverified": {
+      "source": "部分远端文件或版本引用无法核实，相关文件暂不可删除。",
+      "translation": "部分远端文件或版本引用无法核实，相关文件暂不可删除。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.verifyDelete": {
+      "source": "删除时会验证服务端能否安全删除。空间已满且验证失败时，请先从服务端释放空间。",
+      "translation": "删除时会验证服务端能否安全删除。空间已满且验证失败时，请先从服务端释放空间。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.selectSuggested": {
+      "source": "勾选建议删除项",
+      "translation": "勾选建议删除项",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.deletable": {
+      "source": "可删除",
+      "translation": "可删除",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.kept": {
+      "source": "不可删除",
+      "translation": "不可删除",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.suggested": {
+      "source": "建议删除",
+      "translation": "建议删除",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.deleteTitle": {
+      "source": "删除远端备份",
+      "translation": "删除远端备份",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.confirmDrive": {
+      "source": "永久删除所选的 {count} 个远端文件？删除后无法通过 Google Drive 恢复。",
+      "translation": "永久删除所选的 {count} 个远端文件？删除后无法通过 Google Drive 恢复。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {
+        "count": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.confirmDav": {
+      "source": "删除所选的 {count} 个远端文件？仍可读取的历史备份会先标记停用，等待读取保护期结束后才能删除。",
+      "translation": "删除所选的 {count} 个远端文件？仍可读取的历史备份会先标记停用，等待读取保护期结束后才能删除。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {
+        "count": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.deleted": {
+      "source": "已删除 {count} 个远端文件。",
+      "translation": "已删除 {count} 个远端文件。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {
+        "count": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.retiring": {
+      "source": "已停用 {count} 份历史备份。10 分钟后刷新列表，可继续删除对应文件。",
+      "translation": "已停用 {count} 份历史备份。10 分钟后刷新列表，可继续删除对应文件。",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {
+        "count": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.deleteFailed": {
+      "source": "删除未全部完成。请核对刷新后的列表。{reason}",
+      "translation": "删除未全部完成。请核对刷新后的列表。{reason}",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {
+        "reason": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.current": {
+      "source": "当前同步快照",
+      "translation": "当前同步快照",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.recovery": {
+      "source": "最近的历史恢复点",
+      "translation": "最近的历史恢复点",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.protected": {
+      "source": "受保护的历史备份",
+      "translation": "受保护的历史备份",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.history": {
+      "source": "历史备份",
+      "translation": "历史备份",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.orphan": {
+      "source": "已确认可回收的未发布快照",
+      "translation": "已确认可回收的未发布快照",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.pending": {
+      "source": "待发布或尚未确认归属的快照",
+      "translation": "待发布或尚未确认归属的快照",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.retired": {
+      "source": "已停用的历史备份",
+      "translation": "已停用的历史备份",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.version": {
+      "source": "同步版本链记录",
+      "translation": "同步版本链记录",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.protectedFolder": {
+      "source": "受保护备份目录",
+      "translation": "受保护备份目录",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.head": {
+      "source": "当前同步入口",
+      "translation": "当前同步入口",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.historyRecord": {
+      "source": "历史备份索引",
+      "translation": "历史备份索引",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.protectedRecord": {
+      "source": "受保护备份索引",
+      "translation": "受保护备份索引",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.retiredRecord": {
+      "source": "已停用备份索引",
+      "translation": "已停用备份索引",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.probe": {
+      "source": "连接或删除验证文件",
+      "translation": "连接或删除验证文件",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.gate": {
+      "source": "初始化保护目录",
+      "translation": "初始化保护目录",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.settings": {
+      "source": "同步设置或模板",
+      "translation": "同步设置或模板",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.role.unknown": {
+      "source": "用途未确认",
+      "translation": "用途未确认",
+      "description": "同步存储与远端备份管理",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
     "sync.googleDrive.buildConfig": {
       "source": "此安装包尚未配置 Google Drive 授权。",
       "translation": "此安装包尚未配置 Google Drive 授权。",

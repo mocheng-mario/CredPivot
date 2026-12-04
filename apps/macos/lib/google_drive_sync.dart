@@ -717,109 +717,125 @@ class GoogleDriveSync {
       Map<String, dynamic> args) async {
     if (args['location'] != config['location']) throw error('sync.errors.configuration');
     final head = Map<String, dynamic>.from(args['head'] as Map);
-    final archive = base64Decode(args['ovb'] as String);
-    if (archive.length > _maxSnapshot || await _hash(archive) != head['sha256']) {
+    final resume = args['resume'] == true;
+    final archive = resume ? null : base64Decode(args['ovb'] as String);
+    if (archive != null && (archive.length > _maxSnapshot || await _hash(archive) != head['sha256'])) {
       throw error('sync.errors.integrity');
     }
-    Future<bool> authorize() async {
+    Future<bool> authorize([Map<String, String>? upload]) async {
       _check(generation);
-      final approval = await _agent({'type': 'sync_publish_authorize', 'location': config['location'], 'head': head});
+      final approval = await _agent({'type': 'sync_publish_authorize', 'location': config['location'], 'head': head,
+        if (upload != null) 'drive_upload': upload});
       _check(generation);
       return approval['preserve_previous'] == true;
     }
-    Future<_DriveVersion?> checkPublishBase() async {
+    Future<_DriveVersion?> currentVersion() async {
       await _verifyFolder(generation, session, config);
-      final tip = await _tip(generation, session, config);
-      if (tip?.id != args['etag'] || tip?.head['revision'] != head['parent'] ||
-          !_sameHead(tip?.head, args['expected_head'] as Map?)) {
-        throw error('sync.errors.remoteChanged');
-      }
-      return tip;
+      return _tip(generation, session, config);
     }
+    bool matchesBase(_DriveVersion? tip) => (resume || tip?.id == args['etag']) &&
+        tip?.head['revision'] == head['parent'] &&
+        (tip == null ? args['expected_head'] == null : _sameHead(tip.head, args['expected_head'] as Map?));
+
     await authorize();
-    final current = await checkPublishBase();
+    final current = await currentVersion();
+    if (resume && current != null && _sameHead(current.head, head)) {
+      // 提交结果曾丢失时，先确认入口指向的仍是待发布密文，再补本地确认。
+      await _verifySnapshot(generation, session, current.snapshotId, head['sha256'], {'id': current.snapshotId});
+      return {'published': true, 'etag': current.id};
+    }
+    if (!matchesBase(current)) {
+      if (resume) return {'published': false};
+      throw error('sync.errors.remoteChanged');
+    }
     final slot = current?.nextId ?? _id(config['root_id']);
     final sequence = (current?.sequence ?? 0) + 1;
-    final ids = await _ids(generation, session, 2);
-    final snapshot = ids[0], next = ids[1];
     final folder = _id(config['folder_id']);
     final name = (head['snapshot'] as String).split('/').last;
-    Future<void> authorizeDelete() async {
-      if (await _readVersion(generation, session, config, slot) != null) {
-        throw error('sync.errors.remoteChanged');
+    Future<bool> verifyStaged(String id) async {
+      final reply = await _drive(generation, session, 'GET', '/drive/v3/files/$id', query: {'fields': _snapshotFields});
+      if (reply.status == 404) return false;
+      _expect(reply, {200}, failure: 'sync.errors.integrity');
+      final file = reply.object, properties = reply.object['appProperties'];
+      if (_parent(file) != folder || file['ownedByMe'] != true || file['trashed'] != false ||
+          file['name'] != name || file['mimeType'] != 'application/octet-stream' ||
+          properties is! Map || properties['credpivot'] != 'snapshot-v1' || properties['slot'] != slot) {
+        throw error('sync.errors.integrity');
       }
-      await authorize();
+      await _verifySnapshot(generation, session, id, head['sha256'], file);
+      return true;
     }
 
-    Future<T> retryOnQuota<T>(Future<T> Function() step) async {
-      try {
-        return await step();
-      } on PlatformException catch (problem) {
-        if (problem.code != 'sync.googleDrive.quota') rethrow;
-        await authorize();
-        final tip = await checkPublishBase();
-        // 以已发布的版本计算保留范围，待发布的快照不占最近版本名额。
-        final pruned = tip != null && await _prunePublishedSnapshots(
-            generation, session, config, tip, beforeDelete: authorizeDelete);
-        final prunedLegacy = await _cleanupLegacyBackups(
-            generation, session, folder, beforeDelete: authorizeDelete);
-        await checkPublishBase();
-        if (!pruned && !prunedLegacy) rethrow;
-        await authorize();
-        return await step();
+    final String snapshot, next;
+    final saved = args['drive_upload'];
+    if (resume && saved is Map) {
+      if (saved['slot'] != slot) return {'published': false};
+      snapshot = _id(saved['snapshot_id']);
+      next = _id(saved['next_id']);
+      if (!await verifyStaged(snapshot)) return {'published': false};
+    } else if (resume) {
+      // 升级前的待发布任务没有记录 ID，按唯一快照名及提交位置查找。
+      String? verified;
+      for (final file in await _storageFiles(generation, session, folder)) {
+        final properties = file['appProperties'];
+        if (_parent(file) != folder || file['name'] != name || properties is! Map ||
+            properties['credpivot'] != 'snapshot-v1' || properties['slot'] != slot) continue;
+        final id = _id(file['id']);
+        if (await verifyStaged(id)) { verified = id; break; }
       }
+      if (verified == null) return {'published': false};
+      snapshot = verified;
+      next = (await _ids(generation, session, 1)).single;
+    } else {
+      final ids = await _ids(generation, session, 2);
+      snapshot = ids[0];
+      next = ids[1];
     }
+    final record = {
+      'format': 'credpivot-drive-v1', 'head': head, 'snapshot_id': snapshot, 'next_id': next,
+      'sequence': sequence, 'previous_id': current?.id, 'folder_id': folder, 'root_id': config['root_id'],
+    };
+    final recordBytes = Uint8List.fromList(utf8.encode(jsonEncode(record)));
+    await _checkStorage(generation, session, folder, args['storage_limit_bytes'], (archive?.length ?? 0) + recordBytes.length);
+    if (!matchesBase(await currentVersion())) throw error('sync.errors.remoteChanged');
 
-    final protectPrevious = await authorize() && current != null;
-    if (protectPrevious && current != null) {
-      await _protectPreviousSnapshot(generation, session, folder, current);
+    final preservePrevious = await authorize({
+      'slot': slot, 'snapshot_id': snapshot, 'next_id': next,
+    });
+    final protectedVersion = preservePrevious ? current : null;
+    if (protectedVersion != null) {
+      await _protectPreviousSnapshot(generation, session, folder, protectedVersion);
       await authorize();
     }
-    Future<void> uploadSnapshot() async {
+    if (archive != null) {
       final uploaded = await _create(generation, session, {
         'id': snapshot, 'name': name, 'parents': [folder],
         'appProperties': {'credpivot': 'snapshot-v1', 'slot': slot},
       }, archive, 'application/octet-stream');
       if (uploaded.status == 409) {
-        // 预分配的 ID 已存在时，核对归属和内容后接续同一个文件。
-        final reply = await _drive(generation, session, 'GET', '/drive/v3/files/$snapshot',
-            query: {'fields': _snapshotFields});
-        _expect(reply, {200}, failure: 'sync.errors.integrity');
-        final file = reply.object;
-        final properties = file['appProperties'];
-        if (_parent(file) != folder || file['ownedByMe'] != true || file['trashed'] != false ||
-            file['name'] != name || file['mimeType'] != 'application/octet-stream' ||
-            properties is! Map || properties['credpivot'] != 'snapshot-v1' || properties['slot'] != slot) {
-          throw error('sync.errors.integrity');
-        }
-        await _verifySnapshot(generation, session, snapshot, head['sha256'], file);
-        return;
+        if (!await verifyStaged(snapshot)) throw error('sync.errors.integrity');
+      } else {
+        _expect(uploaded, {200, 201}, failure: 'sync.errors.upload');
+        await _verifySnapshot(generation, session, snapshot, head['sha256'], uploaded.object);
       }
-      _expect(uploaded, {200, 201}, failure: 'sync.errors.upload');
-      await _verifySnapshot(generation, session, snapshot, head['sha256'], uploaded.object);
     }
-    await retryOnQuota(uploadSnapshot);
-    final record = {
-      'format': 'credpivot-drive-v1', 'head': head, 'snapshot_id': snapshot, 'next_id': next,
-      'sequence': sequence, 'previous_id': current?.id, 'folder_id': folder, 'root_id': config['root_id'],
-    };
     Future<_DriveReply> commitVersion() async {
-      if (await authorize() && current != null && !protectPrevious) {
+      if (await authorize() && current != null && protectedVersion == null) {
         throw error('sync.errors.remoteChanged');
       }
       // 每个已发布版本只允许创建一个使用该 ID 的后继。
       final reply = await _create(generation, session, {
         'id': slot, 'name': _versionName(sequence, head['revision']), 'parents': [folder],
         'appProperties': {'credpivot': 'version-v1'},
-      }, Uint8List.fromList(utf8.encode(jsonEncode(record))), 'application/json');
+      }, recordBytes, 'application/json');
       _expect(reply, {200, 201, 409}, failure: 'sync.errors.upload');
       return reply;
     }
 
-    Future<void> discardUnpublishedSnapshot({required bool slotOccupied}) async {
+    Future<void> discardUnpublishedSnapshot() async {
       try {
         final winner = await _readVersion(generation, session, config, slot);
-        if (winner?.snapshotId == snapshot || (slotOccupied && winner == null)) return;
+        if (winner == null || winner.snapshotId == snapshot || winner.head['snapshot'] == head['snapshot']) return;
         await authorize();
         await _drive(generation, session, 'DELETE', '/drive/v3/files/$snapshot');
       } catch (_) { /* 保留发布错误，无法确认归属时由后续清理处理。 */ }
@@ -827,20 +843,16 @@ class GoogleDriveSync {
 
     final _DriveReply committed;
     try {
-      committed = await retryOnQuota(commitVersion);
+      committed = await commitVersion();
     } on PlatformException catch (problem) {
-      // 容量拒绝可确认本次创建失败。断连或超时时保留快照供后续确认。
-      if (problem.code == 'sync.googleDrive.quota') {
-        await discardUnpublishedSnapshot(slotOccupied: false);
-      } else if (problem.code == 'sync.errors.remoteChanged') {
-        await discardUnpublishedSnapshot(slotOccupied: true);
-      }
+      // 容量不足或结果未知时保留同一密文，由下次续传提交。
+      if (problem.code == 'sync.errors.remoteChanged') await discardUnpublishedSnapshot();
       rethrow;
     }
     if (committed.status != 409 && committed.object['id'] != slot) throw error('sync.errors.integrity');
     final visible = await _readVersion(generation, session, config, slot);
     if (committed.status == 409 && visible?.snapshotId != snapshot) {
-      await discardUnpublishedSnapshot(slotOccupied: true);
+      await discardUnpublishedSnapshot();
       throw error('sync.errors.remoteChanged');
     }
     if (visible == null || !_sameHead(visible.head, head) || visible.snapshotId != snapshot ||
@@ -850,14 +862,265 @@ class GoogleDriveSync {
     _latest = visible;
     _latestLocation = config['location'] as String;
     return {'published': true, 'etag': slot,
-      if (protectPrevious && current != null)
-        'remote_backup_path': 'https://drive.google.com/file/d/${current.snapshotId}/view'};
+      if (protectedVersion != null)
+        'remote_backup_path': 'https://drive.google.com/file/d/${protectedVersion.snapshotId}/view'};
   }
 
   bool _sameHead(Map? actual, Map? expected) {
     if (actual == null || expected == null) return actual == expected;
     return actual.length == expected.length && expected.entries.every((entry) =>
         actual.containsKey(entry.key) && actual[entry.key] == entry.value);
+  }
+
+  Future<List<Map<String, dynamic>>> _storageFiles(int generation, GoogleDriveConnection session, String folder) async {
+    final folders = [folder], files = <Map<String, dynamic>>[], ids = <String>{};
+    for (var index = 0; index < folders.length; index++) {
+      final parent = folders[index], pages = <String>{};
+      String? page;
+      do {
+        final reply = await _drive(generation, session, 'GET', '/drive/v3/files', query: {
+          'q': "'$parent' in parents and trashed = false and ("
+              "appProperties has { key='credpivot' and value='snapshot-v1' } or "
+              "appProperties has { key='credpivot' and value='version-v1' } or "
+              "appProperties has { key='credpivot' and value='$_legacyBackupKind' } or "
+              "appProperties has { key='credpivot' and value='$_historyFolderKind' })",
+          'fields': 'nextPageToken,incompleteSearch,files($_snapshotFields,modifiedTime,size,quotaBytesUsed,capabilities(canDelete))',
+          'pageSize': '100',
+          if (page != null) 'pageToken': page,
+        });
+        _expect(reply, {200}, failure: 'sync.cleanup.incomplete');
+        final body = reply.object, listed = body['files'];
+        if (body['incompleteSearch'] == true || (listed != null && listed is! List)) {
+          throw error('sync.cleanup.incomplete');
+        }
+        for (final item in (listed as List? ?? const [])) {
+          if (item is! Map<String, dynamic> || _parent(item) != parent ||
+              item['trashed'] != false || !ids.add(_id(item['id']))) throw error('sync.cleanup.incomplete');
+          files.add(item);
+          if (index == 0 && _isHistoryFolder(item, folder)) folders.add(_id(item['id']));
+        }
+        page = body['nextPageToken'] as String?;
+        if (page != null && !pages.add(page)) throw error('sync.cleanup.incomplete');
+      } while (page != null);
+    }
+    return files;
+  }
+
+  int? _storageBytes(Map<String, dynamic> file) {
+    if (file['mimeType'] == _folderType) return 0;
+    final size = int.tryParse((file['quotaBytesUsed'] ?? file['size']).toString());
+    return size != null && size >= 0 ? size : null;
+  }
+
+  Future<void> _checkStorage(int generation, GoogleDriveConnection session, String folder, Object? limit, int bytes) async {
+    if (limit is int) {
+      if (bytes > limit) throw error('sync.storage.limitReached');
+      var remaining = limit - bytes;
+      for (final file in await _storageFiles(generation, session, folder)) {
+        final used = _storageBytes(file);
+        if (used == null) throw error('sync.storage.usageUnknown');
+        remaining -= used;
+        if (remaining < 0) throw error('sync.storage.limitReached');
+      }
+    }
+    final reply = await _drive(generation, session, 'GET', '/drive/v3/about', query: {'fields': 'storageQuota(limit,usage)'});
+    if ({400, 404, 405, 501}.contains(reply.status)) return;
+    if (reply.status == 403) {
+      try { _expect(reply, {200}); }
+      on PlatformException catch (e) { if (e.code == 'sync.googleDrive.access') return; rethrow; }
+    }
+    _expect(reply, {200});
+    final quota = reply.object['storageQuota'];
+    if (quota is Map) {
+      final total = int.tryParse(quota['limit'].toString()), used = int.tryParse(quota['usage'].toString());
+      if (total != null && used != null && total >= 0 && used >= 0 && bytes > total - used) {
+        throw error('sync.storage.providerFull');
+      }
+    }
+  }
+
+  Future<void> _verifyStorageVersion(int generation, GoogleDriveConnection session, Object? location,
+      _DriveVersion version, {bool current = false}) async {
+    final file = await _drive(generation, session, 'GET', '/drive/v3/files/${version.snapshotId}',
+        query: {'fields': _snapshotFields});
+    _expect(file, {200}, failure: 'sync.errors.integrity');
+    final metadata = file.object;
+    if (metadata['id'] != version.snapshotId || metadata['mimeType'] != 'application/octet-stream' ||
+        metadata['trashed'] != false || version.head['snapshot'] != 'snapshots/${metadata['name']}') {
+      throw error('sync.errors.integrity');
+    }
+    final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${version.snapshotId}',
+        query: {'alt': 'media'}, limit: _maxSnapshot);
+    _expect(snapshot, {200}, failure: 'sync.errors.integrity');
+    await _agent({'type': 'sync_check_compatibility', 'location': location,
+      'head': version.head, 'remote_ovb': base64Encode(snapshot.bytes), if (current) 'current': true});
+    _check(generation);
+  }
+
+  Future<Map<String, dynamic>> _manageStorage(int generation, GoogleDriveConnection session,
+      Map<String, dynamic> config, Map<String, dynamic> args) async {
+    final location = config['location'], folder = _id(config['folder_id']);
+    if (args['location'] != location) throw error('sync.cleanup.changed');
+    final selected = Map<String, dynamic>.from(args['selected'] as Map? ?? {});
+    final status = await _agent({'type': 'sync_status'});
+    final canDelete = status['connected'] == true && status['location'] == location && args['allow_delete'] == true;
+    if (selected.isNotEmpty) {
+      if (!canDelete) throw error('sync.cleanup.changed');
+      await _agent({'type': 'sync_control_authorize'});
+      _check(generation);
+    }
+    await _verifyFolder(generation, session, config);
+    final tip = await _tip(generation, session, config);
+    var verifiedTip = false;
+    if (tip != null && canDelete) {
+      try {
+        await _verifyStorageVersion(generation, session, location, tip, current: true);
+        verifiedTip = true;
+      } on AgentException {
+        if (selected.isNotEmpty) rethrow;
+      } on PlatformException catch (problem) {
+        if (selected.isNotEmpty || problem.code != 'sync.errors.integrity') rethrow;
+      }
+    }
+    if (selected.isNotEmpty && !verifiedTip) throw error('sync.cleanup.changed');
+    final files = await _storageFiles(generation, session, folder);
+    final byId = {for (final file in files) _id(file['id']): file};
+    final slots = <String>{};
+    for (final file in files) {
+      final properties = file['appProperties'];
+      final slot = properties is Map ? properties['slot'] : null;
+      if (slot is String && _identifier.hasMatch(slot) && slot != tip?.nextId && slot != config['root_id']) slots.add(slot);
+    }
+    final versions = <String, ({_DriveVersion version, bool important})>{};
+    String? recovery;
+    _DriveVersion? successor;
+    for (var version = tip; version != null;) {
+      final file = byId[version.snapshotId];
+      if (successor != null && recovery == null && file != null &&
+          version.head['snapshot'] == 'snapshots/${file['name']}' && file['ownedByMe'] == true &&
+          file['mimeType'] == 'application/octet-stream' &&
+          (file['sha256Checksum'] == null || file['sha256Checksum'] == version.head['sha256'])) {
+        recovery = version.snapshotId;
+      }
+      versions[version.id] = (version: version, important: successor?.preservePrevious == true);
+      slots.remove(version.id);
+      if ((slots.isEmpty && recovery != null) || version.previousId == null) break;
+      final prior = await _readVersion(generation, session, config, version.previousId!);
+      if (prior == null || !_linked(prior, version)) throw error('sync.cleanup.incomplete');
+      successor = version;
+      version = prior;
+    }
+    final date = await _drive(generation, session, 'GET', '/drive/v3/files/$folder', query: {'fields': 'id'});
+    _expect(date, {200});
+    final rows = <Map<String, dynamic>>[];
+    final knownSnapshot = (status['known_head'] as Map?)?['snapshot'];
+    final deletable = <String, ({Map<String, dynamic> row, _DriveVersion version, bool important, bool orphan})>{};
+    for (final file in files) {
+      final id = _id(file['id']), properties = file['appProperties'] as Map? ?? const {};
+      final marker = properties['credpivot'], slot = properties['slot'];
+      final match = versions[slot];
+      final version = match?.version;
+      final name = file['name'];
+      final parent = _parent(file);
+      final genuineSnapshot = marker == 'snapshot-v1' && name is String &&
+          _snapshotPath.hasMatch('snapshots/$name') && file['mimeType'] == 'application/octet-stream';
+      var role = 'unknown', eligible = false, suggested = false;
+      var orphan = false;
+      if (id == tip?.snapshotId) {
+        role = 'current';
+      } else if (genuineSnapshot && 'snapshots/$name' == knownSnapshot) {
+        role = 'recovery';
+      } else if (marker == 'version-v1') {
+        role = 'version';
+      } else if (_isHistoryFolder(file, folder)) {
+        role = 'protectedFolder';
+      } else if (_isLegacyBackup(file, folder)) {
+        // 旧格式副本没有可认证的版本记录，仅由既有轮换策略处理。
+        role = _importantHistoryExpired(file['createdTime'], date.date) ? 'history' : 'protected';
+      } else if (genuineSnapshot && version?.snapshotId == id && version?.head['snapshot'] == 'snapshots/$name') {
+        final published = version!;
+        final protected = parent == folder
+            ? match!.important && !_importantHistoryExpired(file['createdTime'], date.date)
+            : !_importantHistoryExpired(properties['protected_at'], date.date);
+        final checksum = file['sha256Checksum'];
+        final verified = checksum == null || checksum == published.head['sha256'];
+        role = !verified ? 'unknown' : protected ? 'protected' : id == recovery ? 'recovery' : 'history';
+        eligible = id != recovery && !protected && verified;
+        suggested = eligible && tip!.sequence - published.sequence >= retainedSnapshots;
+      } else if (genuineSnapshot && parent == folder && version != null && version.snapshotId != id) {
+        final winner = byId[version.snapshotId];
+        // 若文件名仍被已签名入口引用，不能仅因记录中的 Drive ID 不符就当成孤立文件。
+        orphan = version.head['snapshot'] != 'snapshots/$name' &&
+            winner != null && version.head['snapshot'] == 'snapshots/${winner['name']}' &&
+            winner['sha256Checksum'] == version.head['sha256'];
+        role = orphan ? 'orphan' : 'pending';
+        eligible = suggested = orphan;
+      } else if (genuineSnapshot) {
+        role = 'pending';
+      }
+      final removable = verifiedTip && eligible && version != null && file['ownedByMe'] == true &&
+          (file['capabilities'] as Map?)?['canDelete'] == true;
+      final dateText = file['createdTime']?.toString() ?? '';
+      final token = '${file['modifiedTime'] ?? ''}:${file['sha256Checksum'] ?? ''}:${parent ?? ''}:$role';
+      final row = <String, dynamic>{'id': id, 'name': name ?? id, 'role': role,
+        'bytes': _storageBytes(file), 'time_ms': DateTime.tryParse(dateText)?.millisecondsSinceEpoch,
+        'deletable': removable, 'suggested': removable && suggested, 'token': token};
+      rows.add(row);
+      if (removable) deletable[id] = (row: row, version: version, important: match?.important == true, orphan: orphan);
+    }
+    if (selected.isEmpty) return {'files': rows, 'unverified': canDelete && !verifiedTip && rows.isNotEmpty};
+    if (selected.entries.any((item) => item.value is! String || deletable[item.key]?.row['token'] != item.value)) {
+      throw error('sync.cleanup.changed');
+    }
+    Future<void> checkTip() async {
+      _check(generation);
+      final current = await _tip(generation, session, config);
+      if (tip == null || current == null || current.id != tip.id || current.snapshotId != tip.snapshotId ||
+          current.nextId != tip.nextId || !_sameHead(current.head, tip.head)) throw error('sync.cleanup.changed');
+    }
+    bool sameVersion(_DriveVersion? fresh, _DriveVersion version) => fresh != null &&
+        fresh.snapshotId == version.snapshotId && fresh.nextId == version.nextId &&
+        fresh.previousId == version.previousId && fresh.sequence == version.sequence &&
+        fresh.preservePrevious == version.preservePrevious && _sameHead(fresh.head, version.head);
+    final verifiedVersions = <String>{if (tip != null) tip.id};
+    for (final id in selected.keys) {
+      final version = deletable[id]!.version;
+      final fresh = await _readVersion(generation, session, config, version.id);
+      if (!sameVersion(fresh, version)) throw error('sync.cleanup.changed');
+      if (verifiedVersions.add(version.id)) await _verifyStorageVersion(generation, session, location, version);
+    }
+    var deleted = 0;
+    // 同批选择孤立文件和占据其提交位置的历史快照时，先回收孤立文件。
+    final deletionOrder = [...selected.keys.where((id) => deletable[id]!.orphan),
+      ...selected.keys.where((id) => !deletable[id]!.orphan)];
+    for (final id in deletionOrder) {
+      final item = deletable[id]!;
+      if (!item.orphan) {
+        final result = await _deleteOldSnapshot(generation, session, folder, item.version,
+            important: item.important, beforeDelete: checkTip);
+        if (result != _SnapshotPrune.deleted) throw error('sync.cleanup.changed');
+      } else {
+        await checkTip();
+        if (!sameVersion(await _readVersion(generation, session, config, item.version.id), item.version)) {
+          throw error('sync.cleanup.changed');
+        }
+        final path = '/drive/v3/files/$id';
+        final reply = await _drive(generation, session, 'GET', path, query: {'fields': '$_snapshotFields,modifiedTime'});
+        _expect(reply, {200}, failure: 'sync.cleanup.changed');
+        final original = byId[id]!, observed = reply.object;
+        if (observed['id'] != id || observed['ownedByMe'] != true || observed['trashed'] != false ||
+            observed['name'] != original['name'] || observed['mimeType'] != original['mimeType'] ||
+            _parent(observed) != folder || observed['modifiedTime'] != original['modifiedTime'] ||
+            observed['sha256Checksum'] != original['sha256Checksum'] ||
+            !_sameHead(observed['appProperties'] as Map?, original['appProperties'] as Map?)) {
+          throw error('sync.cleanup.changed');
+        }
+        final removed = await _drive(generation, session, 'DELETE', path);
+        _expect(removed, {200, 204}, failure: 'sync.cleanup.changed');
+      }
+      deleted++;
+    }
+    return {'deleted': deleted};
   }
 
   Future<Map<String, dynamic>> _cleanup(int generation, GoogleDriveConnection session,
@@ -876,8 +1139,8 @@ class GoogleDriveSync {
     return {'completed': true};
   }
 
-  Future<bool> _prunePublishedSnapshots(int generation, GoogleDriveConnection session,
-      Map<String, dynamic> config, _DriveVersion tip, {Future<void> Function()? beforeDelete}) async {
+  Future<void> _prunePublishedSnapshots(int generation, GoogleDriveConnection session,
+      Map<String, dynamic> config, _DriveVersion tip) async {
     final location = config['location'] as String;
     final limit = tip.sequence - retainedSnapshots;
     final previousCleanup = _prunedThrough;
@@ -886,7 +1149,6 @@ class GoogleDriveSync {
     final deferred = <String, _DriveVersion>{...?cached?.deferred};
     final retained = <String>{};
     final folder = _id(config['folder_id']);
-    var deleted = false;
     if (limit > prunedThrough) {
       _DriveVersion version = tip;
       var important = false;
@@ -894,13 +1156,11 @@ class GoogleDriveSync {
         if (version.sequence > limit) {
           retained.add(version.snapshotId);
         } else if (!retained.contains(version.snapshotId)) {
-          final result = await _deleteOldSnapshot(generation, session, folder, version,
-              important: important, beforeDelete: beforeDelete);
+          final result = await _deleteOldSnapshot(generation, session, folder, version, important: important);
           if (result == _SnapshotPrune.retained) {
             retained.add(version.snapshotId);
             deferred[version.snapshotId] = version;
           }
-          if (result == _SnapshotPrune.deleted) deleted = true;
         }
         final previousId = version.previousId;
         if (previousId == null) break;
@@ -913,13 +1173,10 @@ class GoogleDriveSync {
     // 重查被保护的快照，到期后清理，无须重新遍历已处理的版本。
     for (final version in deferred.values.toList()) {
       if (version.sequence > limit || retained.contains(version.snapshotId)) continue;
-      final result = await _deleteOldSnapshot(generation, session, folder, version,
-          important: true, beforeDelete: beforeDelete);
+      final result = await _deleteOldSnapshot(generation, session, folder, version, important: true);
       if (result != _SnapshotPrune.retained) deferred.remove(version.snapshotId);
-      if (result == _SnapshotPrune.deleted) deleted = true;
     }
     _prunedThrough = (location: location, sequence: max(prunedThrough, limit), deferred: deferred);
-    return deleted;
   }
 
   DateTime? _serverTime(String? responseDate) {
@@ -937,8 +1194,7 @@ class GoogleDriveSync {
     return from != null && now != null && from.isBefore(now.subtract(_importantHistoryAge));
   }
 
-  Future<bool> _cleanupLegacyBackups(int generation, GoogleDriveConnection session, String folder,
-      {Future<void> Function()? beforeDelete}) async {
+  Future<void> _cleanupLegacyBackups(int generation, GoogleDriveConnection session, String folder) async {
     final expired = <String>{};
     String? page;
     do {
@@ -959,7 +1215,6 @@ class GoogleDriveSync {
       page = result['nextPageToken'] as String?;
     } while (page != null);
     // 分页完成后再清理，删除前重查归属、目录、标记和服务器时间。
-    var removedBackup = false;
     for (final id in expired) {
       final path = '/drive/v3/files/$id';
       final reply = await _drive(generation, session, 'GET', path, query: {'fields': _snapshotFields});
@@ -968,12 +1223,9 @@ class GoogleDriveSync {
       final file = reply.object;
       if (file['id'] != id || file['ownedByMe'] != true || !_isLegacyBackup(file, folder) ||
           !_importantHistoryExpired(file['createdTime'], reply.date)) continue;
-      await beforeDelete?.call();
       final removed = await _drive(generation, session, 'DELETE', path);
       _expect(removed, {200, 204, 404}, failure: 'sync.cleanup.incomplete');
-      removedBackup = true;
     }
-    return removedBackup;
   }
 
   Future<void> _cleanupUnpublishedSnapshots(int generation, GoogleDriveConnection session,
@@ -1090,6 +1342,8 @@ class GoogleDriveSync {
         return _publish(generation, session, config, args);
       case 'webdavCleanup':
         return _cleanup(generation, session, config, args);
+      case 'webdavStorage':
+        return _manageStorage(generation, session, config, args);
       default:
         throw error('sync.errors.operation');
     }

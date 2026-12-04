@@ -559,6 +559,7 @@ async fn handle_request_inner(
         | AgentRequest::AppAutofillLogin { .. }
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SyncStatus | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
+        | AgentRequest::SyncVerifyHistory { .. }
         | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
         | AgentRequest::SyncPreviewPage { .. }
         | AgentRequest::SyncGoogleDriveConfigure { .. }
@@ -716,6 +717,7 @@ async fn handle_request_inner(
             AgentResponse::err("bad_args", "nested partition scope is not supported"),
         request @ (AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
             | AgentRequest::SyncStatus | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
+            | AgentRequest::SyncVerifyHistory { .. }
             | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
             | AgentRequest::SyncPreviewPage { .. }
             | AgentRequest::SyncGoogleDriveConfigure { .. }
