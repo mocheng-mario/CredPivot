@@ -1,6 +1,6 @@
 use crate::{
     error::{AgentError, Result},
-    protocol::AgentRequest,
+    protocol::{AgentRequest, SyncConflictSide},
     vault_session::VaultSession,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -239,6 +239,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
         AgentRequest::SyncPrepare {
             location,
             download_only,
+            legacy_head,
             head,
             remote_ovb,
             strategy,
@@ -284,6 +285,14 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             )
             .map_err(vault_error)?;
             plan.download_only = download_only;
+            if legacy_head && plan.remote_head.is_none() {
+                let settings = credpivot_core::read_app_settings()
+                    .map_err(|_| AgentError::Vault("sync.errors.settingsRead".into()))?;
+                if !settings.google_drive.as_ref().is_some_and(|drive| drive.location == location) {
+                    return Err(AgentError::Vault("sync.errors.configuration".into()));
+                }
+                plan.legacy_empty_head = true;
+            }
             let preview = plan.preview();
             if plan.password_updated { vault.grant_sensitive_auth(); }
             vault.sync_plan = Some(plan);
@@ -303,6 +312,44 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             plan.resolve(decisions).map_err(vault_error)?;
             Ok(plan.preview())
         }
+        AgentRequest::SyncConflictPassword { plan_id, key, side, password } => {
+            let password = Zeroizing::new(password);
+            if vault.idle_expired() {
+                vault.lock();
+                return Err(AgentError::Locked);
+            }
+            let plan = vault.sync_plan.as_ref().filter(|plan| plan.id == plan_id)
+                .ok_or_else(|| AgentError::Vault("sync.errors.previewExpired".into()))?;
+            if !plan.conflicts.contains(&key) {
+                return Err(AgentError::Vault("sync.conflict.itemUnavailable".into()));
+            }
+            let settings = compatibility_settings(vault)?;
+            if settings.sync_location() != Some(plan.location.as_str()) {
+                return Err(AgentError::Vault("sync.errors.previewExpired".into()));
+            }
+            compatibility_policy(&plan.location)?;
+            let config = credpivot_core::read_vault_json(&vault.vault_dir)
+                .map_err(|_| AgentError::Vault("sync.conflict.controlRead".into()))?;
+            let vmk = vault.vmk.as_deref().ok_or(AgentError::Locked)?;
+            if sync::control_hash(&config).map_err(vault_error)? != plan.local_control_hash {
+                return Err(AgentError::Vault("sync.conflict.localControlChanged".into()));
+            }
+            config.verify_mac(vmk).map_err(|_| AgentError::Vault("sync.conflict.controlInvalid".into()))?;
+            let verified = config.unlock_master(&password).map_err(|error| match error {
+                credpivot_core::CoreError::Auth => AgentError::Vault("sync.conflict.wrongMasterPassword".into()),
+                _ => AgentError::Vault("sync.conflict.masterVerificationUnavailable".into()),
+            })?;
+            if &*verified != vmk {
+                return Err(AgentError::Vault("sync.conflict.controlInvalid".into()));
+            }
+            if vault.idle_expired() {
+                vault.lock();
+                return Err(AgentError::Locked);
+            }
+            let secret = plan.conflict_password(&key, matches!(side, SyncConflictSide::Remote))
+                .ok_or_else(|| AgentError::Vault("sync.conflict.passwordUnavailable".into()))?;
+            Ok(json!({"password":secret}))
+        }
         AgentRequest::SyncApply { plan_id, host_name } => {
             if !sync::valid_host_name(&host_name) {
                 return Err(AgentError::Vault("vault.syncHost.invalid".into()));
@@ -313,7 +360,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 .filter(|p| p.id == plan_id)
                 .ok_or_else(|| AgentError::Vault("sync.errors.previewExpired".into()))?;
             let manual = plan.initial || plan.password_updated || plan.independent_password_confirmed
-                || !plan.conflicts.is_empty();
+                || plan.lineage_confirmation_required || !plan.conflicts.is_empty();
             if manual && !vault.authorize_sensitive_operation() {
                 return Err(AgentError::Protocol("auth_required".into()));
             }
@@ -358,7 +405,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             #[cfg(not(target_os = "android"))]
             let git_ssh_rules_changed = changes && !switches && plan.changes_git_ssh_rules()
                 .map_err(|error| apply_error(error, "sync.errors.previewValidation"))?;
-            let backup = if plan.initial || changes || switches {
+            let backup = if plan.initial || plan.lineage_confirmation_required || changes || switches {
                 Some(
                     sync::backup(
                         &vault.vault_dir,

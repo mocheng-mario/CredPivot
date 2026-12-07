@@ -84,8 +84,8 @@ void main() {
         }
         const snapshot = '/dav/snapshots/credpivot_test.ovb';
         final archive = utf8.encode('synthetic encrypted snapshot');
-        final head = {'format': 'credpivot-sync', 'version': 1, 'snapshot': snapshot.substring('/dav/'.length),
-          'sha256': digest(archive), 'revision': 'r1'};
+        final head = {'format': 'credpivot-sync', 'version': 1, 'snapshot': 'snapshots/credpivot_test.ovb',
+          'sha256': digest(archive), 'revision': 'r1', 'lineage': {'sequence': 1, 'recent': []}};
         final publish = {'location': saved['location'], 'head': head, 'ovb': base64Encode(archive)};
         if (initialRace == Race.bothAccepted || initialRace == Race.wrongReadback) {
           expect((await transport.invoke('webdavSettings'))['writes_paused'], true);
@@ -95,7 +95,7 @@ void main() {
           transport = AndroidWebDav(); // Reload the persisted guard with no cached verification.
           expect((await transport.invoke('webdavSettings'))['writes_paused'], true);
           await expectLater(transport.invoke('webdavPublish', publish), blocked);
-          expect(dav.headWrites, 0);
+          expect(dav.commitWrites, 0);
           dav.files['/dav/head.json'] = utf8.encode(jsonEncode(head));
           dav.files[snapshot] = archive;
           expect((await transport.invoke('webdavRead'))['head'], head);
@@ -119,7 +119,7 @@ void main() {
         } else {
           expect((await transport.invoke('webdavSettings'))['writes_paused'], false);
         }
-        expect(dav.headWrites, 0);
+        expect(dav.commitWrites, 0);
       }, createHttpClient: (_) => _RealHttp().createHttpClient(SecurityContext())
         ..findProxy = ((_) => 'DIRECT')
         ..badCertificateCallback = (cert, host, port) =>
@@ -171,7 +171,7 @@ class _Dav {
   final dirs = <String>{'/dav/'};
   final versions = <String, int>{};
   final attempts = <String, int>{};
-  int headWrites = 0;
+  int commitWrites = 0;
   String tag(String path) => '"${versions[path] ?? 0}"';
 
   Future<void> handle(HttpRequest request) async {
@@ -198,7 +198,7 @@ class _Dav {
           responseBody = race == Race.wrongReadback && attempts[path] == 5 ? [0] : files[path]!;
         }
       case 'PUT':
-        if (path == '/dav/head.json') headWrites++;
+        if (path == '/dav/head.json') commitWrites++;
         final match = request.headers.value('if-match');
         final attempt = match == null ? 0 : attempts.update(path, (n) => n + 1, ifAbsent: () => 1);
         if (attempt >= 4 && path.endsWith('/probe') && race == Race.limited) {
@@ -213,6 +213,7 @@ class _Dav {
         }
       case 'MOVE':
         final destination = Uri.parse(request.headers.value('destination')!).path;
+        if (destination == '/dav/head.json') commitWrites++;
         if (files.containsKey(destination)) { status = 412; }
         else { files[destination] = files.remove(path)!; status = 201; }
       case 'DELETE': status = files.remove(path) != null || dirs.remove(path) ? 204 : 404;

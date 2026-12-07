@@ -1,8 +1,10 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'app_ui.dart';
 import 'google_drive_sync.dart';
+import 'sync_scopes.dart' show defaultSyncDirectory;
 import 'touch_id_gate.dart';
 
 Future<Map<String, dynamic>?> googleDriveConfiguration(
@@ -28,35 +30,51 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
   String? selected;
   String error = '';
   bool busy = false;
+  int? _authAttempt;
+  GoogleDriveProbeResult? probeResult;
 
   bool get editing => !widget.bootstrap && widget.stored['provider'] == googleDriveProvider;
 
   Future<void> authorize() async {
+    final attempt = drive.nextAuthAttempt();
+    _authAttempt = attempt;
     setState(() {
       busy = true;
       error = '';
       connection = null;
       folders = [];
       selected = null;
+      probeResult = null;
     });
     try {
-      final session = await drive.authorize(email: widget.stored['account_email'] as String?);
+      final session = await drive.authorize(attempt: attempt, email: widget.stored['account_email'] as String?);
       if (editing && session.accountId != widget.stored['account_id']) {
         throw GoogleDriveSync.error('sync.googleDrive.accountMismatch');
       }
       final choices = await drive.folders(session);
-      if (editing && !choices.any((value) => value['location'] == widget.stored['location'])) {
+      final matching = choices.where((value) => value['location'] == widget.stored['location']).firstOrNull;
+      if (editing && matching == null) {
         throw GoogleDriveSync.error('sync.googleDrive.folderMissing');
       }
-      if (!mounted) return;
+      if (!mounted) {
+        drive.recordAuthEvent(attempt, 'setup', 'cancelled', reason: 'dialog_closed');
+        return;
+      }
       setState(() {
         connection = session;
         folders = choices;
-        selected = editing
-            ? widget.stored['folder_id'] as String
-            : choices.length == 1 ? choices.single['folder_id'] as String : null;
+        if (editing) {
+          selected = matching?['folder_id'] as String?;
+        } else {
+          final defaults = kDebugMode
+              ? folders.where((folder) => folder['label'] == defaultSyncDirectory).toList()
+              : folders;
+          selected = defaults.length == 1 ? defaults.single['folder_id'] as String : null;
+        }
       });
+      drive.recordAuthEvent(attempt, 'setup', 'ok');
     } catch (problem) {
+      drive.recordAuthFailure(attempt, 'setup', problem);
       if (mounted) setState(() => error = _message(problem));
     } finally {
       if (mounted) setState(() => busy = false);
@@ -67,16 +85,46 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
       ? problem.message ?? tr(problem.code)
       : tr('sync.errors.operation');
 
+  String _folderLabel(Map<String, dynamic> folder) {
+    final id = folder['folder_id'] as String;
+    final suffix = id.length > 8 ? id.substring(id.length - 8) : id;
+    return "${folder['label']} · $suffix";
+  }
+
+  Future<void> testPublication() async {
+    final session = connection;
+    if (session == null || busy) return;
+    setState(() { busy = true; error = ''; probeResult = null; });
+    try {
+      final result = await drive.checkPublication(session);
+      if (mounted) setState(() => probeResult = result);
+    } catch (problem) {
+      if (mounted) setState(() => error = _message(problem));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> finish({required bool create}) async {
     final session = connection;
     if (session == null || (!create && selected == null)) return;
     setState(() { busy = true; error = ''; });
     try {
+      // 探测走网络，放在敏感操作确认之前，避免耗尽保存连接的一次性授权。
+      if (!widget.bootstrap && !drive.hasPublicationCheck(session)) {
+        setState(() => probeResult = null);
+        final result = await drive.checkPublication(session);
+        if (mounted) setState(() => probeResult = result);
+      }
+      if (!mounted) return;
       final folder = create
-          ? await drive.createFolder(session, 'CredPivot')
+          ? await drive.createFolder(session, defaultSyncDirectory)
           : folders.firstWhere((value) => value['folder_id'] == selected);
       if (!mounted) return;
-      if (!widget.bootstrap && !await requireTouchId(context, reason: 'sync.auth.configure')) return;
+      if (!widget.bootstrap && !await requireTouchId(context, reason: 'sync.auth.configure')) {
+        drive.recordAuthEvent(session.authAttempt, 'setup', 'cancelled', reason: 'user_cancelled');
+        return;
+      }
       if (mounted) Navigator.pop(context, {
         ...folder,
         if (editing) 'automatic': widget.stored['automatic'],
@@ -84,6 +132,7 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
         'drive_connection': session,
       });
     } catch (problem) {
+      drive.recordAuthFailure(session.authAttempt, 'setup', problem);
       if (mounted) setState(() => error = _message(problem));
     } finally {
       if (mounted) setState(() => busy = false);
@@ -106,6 +155,14 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
               if (!GoogleDriveSync.available) AppNotice(tr('sync.googleDrive.buildConfig')),
               if (busy) ...[const SizedBox(height: 12), const LinearProgressIndicator()],
               if (error.isNotEmpty) ...[const SizedBox(height: 12), AppNotice(error)],
+              if (probeResult case final GoogleDriveProbeResult result) ...[
+                const SizedBox(height: 12),
+                AppNotice(tr(switch (result) {
+                  GoogleDriveProbeResult.reuseRejected => 'sync.googleDrive.probeReuseRejected',
+                  GoogleDriveProbeResult.reuseAllowed => 'sync.googleDrive.probeReuseAllowed',
+                  GoogleDriveProbeResult.inconclusive => 'sync.googleDrive.probeInconclusive',
+                })),
+              ],
               if (connection != null) ...[
                 const SizedBox(height: 12),
                 Text(connection!.email),
@@ -119,12 +176,9 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
                     initialValue: selected,
                     isExpanded: true,
                     decoration: InputDecoration(labelText: tr('sync.googleDrive.folder')),
-                    items: folders.map((folder) {
-                      final id = folder['folder_id'] as String;
-                      final suffix = id.length > 8 ? id.substring(id.length - 8) : id;
-                      return DropdownMenuItem(value: id,
-                        child: Text("${folder['label']} · $suffix", overflow: TextOverflow.ellipsis));
-                    }).toList(),
+                    items: folders.map((folder) =>
+                      DropdownMenuItem(value: folder['folder_id'] as String,
+                        child: Text(_folderLabel(folder), overflow: TextOverflow.ellipsis))).toList(),
                     onChanged: busy ? null : (value) => setState(() => selected = value),
                   ),
                 ],
@@ -136,7 +190,11 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
       actions: [
         TextButton(
           onPressed: () {
-            if (busy) drive.cancel();
+            if (busy) {
+              final attempt = _authAttempt;
+              if (attempt != null) drive.recordAuthEvent(attempt, 'setup', 'cancelled', reason: 'user_cancelled');
+              drive.cancel();
+            }
             Navigator.pop(context);
           },
           child: const LText('common.cancel'),
@@ -145,6 +203,11 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
           OutlinedButton(
             onPressed: busy || !GoogleDriveSync.available ? null : authorize,
             child: const LText('sync.googleDrive.authorize'),
+          ),
+        if (!widget.bootstrap && connection != null)
+          OutlinedButton(
+            onPressed: busy ? null : testPublication,
+            child: const LText('sync.googleDrive.probeAction'),
           ),
         if (!widget.bootstrap && !editing && connection != null)
           OutlinedButton(

@@ -12003,9 +12003,9 @@
       ]
     },
     "sync.strategy.merge": {
-      "source": "两端合并",
-      "translation": "两端合并",
-      "description": "WebDAV 同步：两端合并",
+      "source": "合并，以本地为主",
+      "translation": "合并，以本地为主",
+      "description": "合并后使用本地保险库的解锁方式。",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
@@ -12014,15 +12014,36 @@
       ]
     },
     "sync.strategy.mergeHelp": {
-      "source": "独立记录合并，同一记录有分歧则逐条选择；合并结果沿用本地主密码与恢复密钥，其他设备需要重新接入。",
-      "translation": "独立记录合并，同一记录有分歧则逐条选择；合并结果沿用本地主密码与恢复密钥，其他设备需要重新接入。",
-      "description": "WebDAV 同步：独立记录合并，同一记录有分歧则逐条选择；合并结果沿用本地主密码与恢复密钥，其他设备需要重新接入。",
+      "source": "合并两边的数据。结果沿用本地保险库的主密码和恢复密钥。",
+      "translation": "合并两边的数据。结果沿用本地保险库的主密码和恢复密钥。",
+      "description": "首次接入合并说明。",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
         "CredPivotPlatform.swift",
         "sync.rs"
       ]
+    },
+    "sync.strategy.merge_remote": {
+      "source": "合并，以远端为主",
+      "translation": "合并，以远端为主",
+      "description": "合并后使用远端保险库的解锁方式。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart", "sync.rs"]
+    },
+    "sync.strategy.merge_remoteHelp": {
+      "source": "合并两边的数据。结果沿用远端保险库的主密码和恢复密钥。",
+      "translation": "合并两边的数据。结果沿用远端保险库的主密码和恢复密钥。",
+      "description": "首次接入合并说明。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.strategy.remoteCredentialsChanged": {
+      "source": "应用后，远端保险库将使用本地的主密码和恢复密钥。已连接的其他设备需要重新接入。",
+      "translation": "应用后，远端保险库将使用本地的主密码和恢复密钥。已连接的其他设备需要重新接入。",
+      "description": "首次接入时变更远端解锁方式的确认提示。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
     },
     "sync.initial.remotePassword": {
       "source": "远端保险库主密码（需要时填写）",
@@ -12115,8 +12136,8 @@
       ]
     },
     "sync.status.writesPaused": {
-      "source": "写入已暂停。已启用的下载仍可使用；重新测试通过并保存后可恢复写入。",
-      "translation": "写入已暂停。已启用的下载仍可使用；重新测试通过并保存后可恢复写入。",
+      "source": "远端写入已暂停，已启用的下载仍可使用。重新测试通过并保存后可恢复写入。",
+      "translation": "远端写入已暂停，已启用的下载仍可使用。重新测试通过并保存后可恢复写入。",
       "description": "WebDAV 并发写入或回读检查异常后的连接状态。",
       "placeholders": {},
       "locations": ["webdav_sync.dart"]
@@ -12603,8 +12624,8 @@
       ]
     },
     "sync.errors.responseTooLarge": {
-      "source": "同步数据超出大小或数量限制（单个快照上限 64 MiB），本地数据仍然保留。",
-      "translation": "同步数据超出大小或数量限制（单个快照上限 64 MiB），本地数据仍然保留。",
+      "source": "同步数据超过本次操作允许的大小或数量。请检查远端同步文件。",
+      "translation": "同步数据超过本次操作允许的大小或数量。请检查远端同步文件。",
       "description": "WebDAV 同步状态或错误提示",
       "placeholders": {},
       "locations": [
@@ -12614,8 +12635,8 @@
       ]
     },
     "sync.errors.network": {
-      "source": "网络请求未完成，请检查连接后重试。若发布已成功，下次检查会自动确认状态。",
-      "translation": "网络请求未完成，请检查连接后重试。若发布已成功，下次检查会自动确认状态。",
+      "source": "与同步服务器的网络通信失败。请检查网络连接后重试。",
+      "translation": "与同步服务器的网络通信失败。请检查网络连接后重试。",
       "description": "WebDAV 同步：网络请求未完成，请检查连接后重试。若发布已成功，下次检查会自动确认状态。",
       "placeholders": {},
       "locations": [
@@ -12625,8 +12646,8 @@
       ]
     },
     "sync.errors.configuration": {
-      "source": "同步配置缺失或格式无效，请重新配置 WebDAV。",
-      "translation": "同步配置缺失或格式无效，请重新配置 WebDAV。",
+      "source": "当前同步连接的配置缺失或无效。请打开同步设置，检查并重新保存连接配置。",
+      "translation": "当前同步连接的配置缺失或无效。请打开同步设置，检查并重新保存连接配置。",
       "description": "WebDAV 同步配置或状态提示",
       "placeholders": {},
       "locations": [
@@ -12669,9 +12690,9 @@
       ]
     },
     "sync.errors.locked": {
-      "source": "保险库已锁定，同步已停止。",
-      "translation": "保险库已锁定，同步已停止。",
-      "description": "WebDAV 同步：保险库已锁定，同步已停止。",
+      "source": "保险库已锁定。请解锁后重新发起操作。",
+      "translation": "保险库已锁定。请解锁后重新发起操作。",
+      "description": "需要解锁的同步操作被拒绝。",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
@@ -12680,9 +12701,9 @@
       ]
     },
     "sync.errors.unauthorized": {
-      "source": "坚果云认证失败，请检查账号及应用密码。",
-      "translation": "坚果云认证失败，请检查账号及应用密码。",
-      "description": "WebDAV 同步：坚果云认证失败，请检查账号及应用密码。",
+      "source": "WebDAV 服务器拒绝登录。请检查 WebDAV 账号和应用密码。",
+      "translation": "WebDAV 服务器拒绝登录。请检查 WebDAV 账号和应用密码。",
+      "description": "WebDAV 的 HTTP 401 认证错误。",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
@@ -12691,9 +12712,9 @@
       ]
     },
     "sync.errors.forbidden": {
-      "source": "坚果云拒绝访问，请检查目录权限。",
-      "translation": "坚果云拒绝访问，请检查目录权限。",
-      "description": "WebDAV 同步：坚果云拒绝访问，请检查目录权限。",
+      "source": "WebDAV 服务器拒绝此操作。请检查当前账号对同步目录的操作权限。",
+      "translation": "WebDAV 服务器拒绝此操作。请检查当前账号对同步目录的操作权限。",
+      "description": "WebDAV 的 HTTP 403 权限错误。",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
@@ -12702,9 +12723,9 @@
       ]
     },
     "sync.errors.rateLimited": {
-      "source": "坚果云请求受到限流，自动同步将退避重试。",
-      "translation": "坚果云请求受到限流，自动同步将退避重试。",
-      "description": "WebDAV 同步：坚果云请求受到限流，自动同步将退避重试。",
+      "source": "同步服务器限制了请求频率。请稍后重试。",
+      "translation": "同步服务器限制了请求频率。请稍后重试。",
+      "description": "服务端限流响应，共用于 WebDAV 和 Google Drive。",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
@@ -12713,9 +12734,9 @@
       ]
     },
     "sync.errors.server": {
-      "source": "坚果云服务暂时不可用，稍后重试。",
-      "translation": "坚果云服务暂时不可用，稍后重试。",
-      "description": "WebDAV 同步：坚果云服务暂时不可用，稍后重试。",
+      "source": "同步服务器处理请求时返回了服务端错误。请稍后重试。",
+      "translation": "同步服务器处理请求时返回了服务端错误。请稍后重试。",
+      "description": "WebDAV 或 Google Drive 的 HTTP 5xx 响应。",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
@@ -12756,9 +12777,16 @@
         "sync.rs"
       ]
     },
+    "sync.errors.vaultDirectoryNotEmpty": {
+      "source": "该目录已有其他内容。请选择空目录，或接入使用当前格式的保险库目录。",
+      "translation": "该目录已有其他内容。请选择空目录，或接入使用当前格式的保险库目录。",
+      "description": "初始化 WebDAV 保险库时检测到目录非空。",
+      "placeholders": {},
+      "locations": ["android_webdav.dart", "CredPivotPlatform.swift"]
+    },
     "sync.errors.format": {
-      "source": "远端文件损坏、格式无效或版本不兼容，未采用其中的数据。",
-      "translation": "远端文件损坏、格式无效或版本不兼容，未采用其中的数据。",
+      "source": "同步数据格式无效，无法读取远端同步内容。",
+      "translation": "同步数据格式无效，无法读取远端同步内容。",
       "description": "WebDAV 同步：远端文件损坏、格式无效或版本不兼容，未采用其中的数据。",
       "placeholders": {},
       "locations": [
@@ -12834,8 +12862,8 @@
       ]
     },
     "sync.errors.remotePassword": {
-      "source": "请填写或核对远端保险库的主密码后重新检查。",
-      "translation": "请填写或核对远端保险库的主密码后重新检查。",
+      "source": "需要远端保险库的主密码。请输入该保险库的主密码后重试。",
+      "translation": "需要远端保险库的主密码。请输入该保险库的主密码后重试。",
       "description": "WebDAV 同步：请填写或核对远端保险库的主密码后重新检查。",
       "placeholders": {},
       "locations": [
@@ -12955,8 +12983,8 @@
       ]
     },
     "sync.errors.previewExpired": {
-      "source": "同步预览已过期，请重新检查。",
-      "translation": "同步预览已过期，请重新检查。",
+      "source": "这次同步预览已失效。请重新检查同步，生成新的预览。",
+      "translation": "这次同步预览已失效。请重新检查同步，生成新的预览。",
       "description": "WebDAV 同步：同步预览已过期，请重新检查。",
       "placeholders": {},
       "locations": [
@@ -13010,6 +13038,20 @@
       "locations": [
         "webdav_sync.dart"
       ]
+    },
+    "sync.preview.lineageConfirmation": {
+      "source": "无法确认远端包含本机已同步的版本（本机 {local}，远端 {remote}）。请核对差异并确认后再同步。",
+      "translation": "无法确认远端包含本机已同步的版本（本机 {local}，远端 {remote}）。请核对差异并确认后再同步。",
+      "description": "同步版本分叉或超出版本窗口时的预览提示。",
+      "placeholders": { "local": "本机版本号", "remote": "远端版本号" },
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.errors.remoteLayout": {
+      "source": "Google Drive 的提交记录缺少匹配的版本链序号，无法确认远端版本。",
+      "translation": "Google Drive 的提交记录缺少匹配的版本链序号，无法确认远端版本。",
+      "description": "提交记录的序号与已签名入口的版本链不一致。",
+      "placeholders": {},
+      "locations": ["sync.rs", "google_drive_sync.dart", "android_webdav.dart", "CredPivotPlatform.swift"]
     },
     "sync.configure.seconds": {
       "source": "{seconds} 秒",
@@ -13483,6 +13525,23 @@
         "google_drive_sync.dart"
       ]
     },
+    "sync.storage.copyFileName": {
+      "source": "复制文件名",
+      "translation": "复制文件名",
+      "description": "将快照的文件名复制到剪贴板。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.storage.moveUnconfirmed": {
+      "source": "有 {count} 个文件未能确认已移动到 pending-delete/，已保留原来的待移动记录。请核对远端文件或引用是否变化。",
+      "translation": "有 {count} 个文件未能确认已移动到 pending-delete/，已保留原来的待移动记录。请核对远端文件或引用是否变化。",
+      "placeholders": {"count": {"description": "未能确认移动结果的文件数。"}}
+    },
+    "sync.storage.moveMissing": {
+      "source": "有 {count} 个文件在原位置和 pending-delete/ 都未找到。已保留待移动记录，未标记为完成。",
+      "translation": "有 {count} 个文件在原位置和 pending-delete/ 都未找到。已保留待移动记录，未标记为完成。",
+      "placeholders": {"count": {"description": "在源和目标均未找到的文件数。"}}
+    },
     "sync.storage.manage": {
       "source": "管理远端备份",
       "translation": "管理远端备份",
@@ -13626,6 +13685,27 @@
         "webdav_sync.dart"
       ]
     },
+    "sync.storage.snapshotVersion": {
+      "source": "第 {version} 版 · {role}",
+      "translation": "第 {version} 版 · {role}",
+      "description": "远端快照列表的版本号和角色",
+      "placeholders": { "version": "发布序号", "role": "快照角色" },
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.storage.missingVersion": {
+      "source": "第 {version} 版 · 未保留快照",
+      "translation": "第 {version} 版 · 未保留快照",
+      "description": "已知的历史发布当前无可列出的快照",
+      "placeholders": { "version": "发布序号" },
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.storage.missingVersionRange": {
+      "source": "第 {first}–{last} 版 · 未保留快照",
+      "translation": "第 {first}–{last} 版 · 未保留快照",
+      "description": "连续多个已知的历史发布当前无可列出的快照",
+      "placeholders": { "first": "最早发布序号", "last": "最晚发布序号" },
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.storage.unverified": {
       "source": "部分远端文件或版本引用无法核实，相关文件暂不可删除。",
       "translation": "部分远端文件或版本引用无法核实，相关文件暂不可删除。",
@@ -13689,9 +13769,114 @@
         "webdav_sync.dart"
       ]
     },
+    "sync.storage.moveToPendingDelete": {
+      "source": "移至待删除目录",
+      "translation": "移至待删除目录",
+      "description": "坚果云远端备份的移动操作",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.confirmMoveToPendingDelete": {
+      "source": "将所选的 {count} 份备份移至 {directory}？历史记录停用满 10 分钟后会自动移动。请在坚果云中删除已移动的文件以释放空间。",
+      "translation": "将所选的 {count} 份备份移至 {directory}？历史记录停用满 10 分钟后会自动移动。请在坚果云中删除已移动的文件以释放空间。",
+      "description": "确认移动坚果云远端历史备份",
+      "placeholders": {
+        "count": {
+          "description": "保留此占位符。"
+        },
+        "directory": {
+          "description": "同步目录中的待删除子目录。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.retiringForMove": {
+      "source": "已停用 {count} 份历史备份。停用满 10 分钟后，App 会在资料库解锁且联网时自动移动。",
+      "translation": "已停用 {count} 份历史备份。停用满 10 分钟后，App 会在资料库解锁且联网时自动移动。",
+      "description": "坚果云历史备份的读取保护期提示",
+      "placeholders": {
+        "count": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.movedToPendingDelete": {
+      "source": "已移出 {count} 份历史备份。",
+      "translation": "已移出 {count} 份历史备份。",
+      "description": "坚果云历史备份移动结果",
+      "placeholders": {
+        "count": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.waitingToMove": {
+      "source": "等待自动移动",
+      "translation": "等待自动移动",
+      "description": "坚果云历史备份已停用并等待续作",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.pendingMoveRetry": {
+      "source": "自动移动暂未完成，稍后会重试。{reason}",
+      "translation": "自动移动暂未完成，稍后会重试。{reason}",
+      "description": "坚果云自动移动重试提示",
+      "placeholders": {
+        "reason": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.pendingDeleteNotice": {
+      "source": "{directory} 中有 {count} 份待删除文件，仍计入远端用量。请在坚果云中删除以释放空间。",
+      "translation": "{directory} 中有 {count} 份待删除文件，仍计入远端用量。请在坚果云中删除以释放空间。",
+      "description": "坚果云待删除目录的空间提示",
+      "placeholders": {
+        "directory": {
+          "description": "同步目录中的待删除子目录。"
+        },
+        "count": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.storage.moveToPendingDeleteFailed": {
+      "source": "移动未全部确认。请核对刷新后的列表和 {directory} 目录。{reason}",
+      "translation": "移动未全部确认。请核对刷新后的列表和 {directory} 目录。{reason}",
+      "description": "坚果云备份移动未全部成功的提示",
+      "placeholders": {
+        "directory": {
+          "description": "同步目录中的待删除子目录。"
+        },
+        "reason": {
+          "description": "保留此占位符。"
+        }
+      },
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
     "sync.storage.confirmDrive": {
-      "source": "永久删除所选的 {count} 个远端文件？删除后无法通过 Google Drive 恢复。",
-      "translation": "永久删除所选的 {count} 个远端文件？删除后无法通过 Google Drive 恢复。",
+      "source": "永久删除所选的 {count} 份备份及其关联文件？删除后无法通过 Google Drive 恢复。",
+      "translation": "永久删除所选的 {count} 份备份及其关联文件？删除后无法通过 Google Drive 恢复。",
       "description": "同步存储与远端备份管理",
       "placeholders": {
         "count": {
@@ -13703,8 +13888,8 @@
       ]
     },
     "sync.storage.confirmDav": {
-      "source": "删除所选的 {count} 个远端文件？仍可读取的历史备份会先标记停用，等待读取保护期结束后才能删除。",
-      "translation": "删除所选的 {count} 个远端文件？仍可读取的历史备份会先标记停用，等待读取保护期结束后才能删除。",
+      "source": "删除所选的 {count} 份备份及其关联文件？历史备份会先停用，读取保护期结束后才能继续删除。",
+      "translation": "删除所选的 {count} 份备份及其关联文件？历史备份会先停用，读取保护期结束后才能继续删除。",
       "description": "同步存储与远端备份管理",
       "placeholders": {
         "count": {
@@ -13716,8 +13901,8 @@
       ]
     },
     "sync.storage.deleted": {
-      "source": "已删除 {count} 个远端文件。",
-      "translation": "已删除 {count} 个远端文件。",
+      "source": "已删除 {count} 份远端备份。",
+      "translation": "已删除 {count} 份远端备份。",
       "description": "同步存储与远端备份管理",
       "placeholders": {
         "count": {
@@ -13937,6 +14122,48 @@
         "google_drive_sync.dart"
       ]
     },
+    "sync.googleDrive.probeAction": {
+      "source": "检测同步保护",
+      "translation": "检测同步保护",
+      "description": "在 Drive 连接配置中手动运行并发保护探测。",
+      "placeholders": {},
+      "locations": ["google_drive_setup.dart"]
+    },
+    "sync.googleDrive.probeReuseRejected": {
+      "source": "并发创建检测通过。临时文件删除后，Drive 拒绝了使用同一 ID 的再次创建。",
+      "translation": "并发创建检测通过。临时文件删除后，Drive 拒绝了使用同一 ID 的再次创建。",
+      "description": "Drive 同时拒绝了重复占位和删除后的再次创建。",
+      "placeholders": {},
+      "locations": ["google_drive_setup.dart"]
+    },
+    "sync.googleDrive.probeReuseAllowed": {
+      "source": "并发创建检测通过。临时文件删除后，Drive 仍允许使用同一 ID 再次创建。",
+      "translation": "并发创建检测通过。临时文件删除后，Drive 仍允许使用同一 ID 再次创建。",
+      "description": "Drive 并发占位通过，删除后的 ID 可以重用。",
+      "placeholders": {},
+      "locations": ["google_drive_setup.dart"]
+    },
+    "sync.googleDrive.probeInconclusive": {
+      "source": "并发创建检测通过。删除后能否再次使用同一 ID 暂未确认，详情见 App 诊断日志。",
+      "translation": "并发创建检测通过。删除后能否再次使用同一 ID 暂未确认，详情见 App 诊断日志。",
+      "description": "Drive 返回的状态不足以判断删除后能否再次使用同一 ID。",
+      "placeholders": {},
+      "locations": ["google_drive_setup.dart"]
+    },
+    "sync.googleDrive.probeConcurrent": {
+      "source": "Google Drive 并发创建探测失败，无法确认同一个提交位置只能由一台设备写入。",
+      "translation": "Google Drive 并发创建探测失败，无法确认同一个提交位置只能由一台设备写入。",
+      "description": "Google Drive 启用前的并发保护探测。",
+      "placeholders": {},
+      "locations": ["google_drive_sync.dart"]
+    },
+    "sync.googleDrive.probeCleanup": {
+      "source": "无法确认 Google Drive 临时探测文件已清理，请重试。",
+      "translation": "无法确认 Google Drive 临时探测文件已清理，请重试。",
+      "description": "Google Drive 临时探测文件清理失败或身份校验失败。",
+      "placeholders": {},
+      "locations": ["google_drive_sync.dart"]
+    },
     "sync.googleDrive.settingsWrite": {
       "source": "Google Drive 连接配置保存失败，请重试。",
       "translation": "Google Drive 连接配置保存失败，请重试。",
@@ -14024,18 +14251,28 @@
       ]
     },
     "sync.cleanup.deleteUnsupported": {
-      "source": "同步已完成。服务器未通过条件更新或条件删除检查，暂不自动精简历史文件；请检查 WebDAV 的写入、删除权限与条件请求支持。",
-      "translation": "同步已完成。服务器未通过条件更新或条件删除检查，暂不自动精简历史文件；请检查 WebDAV 的写入、删除权限与条件请求支持。",
+      "source": "历史文件未删除。WebDAV 未通过条件删除检查，无法确认它会拒绝删除已被修改的文件。",
+      "translation": "历史文件未删除。WebDAV 未通过条件删除检查，无法确认它会拒绝删除已被修改的文件。",
       "description": "WebDAV 历史保留和安全清理提示",
       "placeholders": {},
       "locations": [
         "webdav_sync.dart",
+        "CredPivotPlatform.swift"
+      ]
+    },
+    "sync.cleanup.retireUnsupported": {
+      "source": "历史备份未停用。WebDAV 未通过条件更新检查，无法确认它会拒绝覆盖已被修改的备份记录。",
+      "translation": "历史备份未停用。WebDAV 未通过条件更新检查，无法确认它会拒绝覆盖已被修改的备份记录。",
+      "description": "历史备份停用前的 WebDAV 条件更新检查。",
+      "placeholders": {},
+      "locations": [
+        "android_webdav.dart",
         "CredPivotPlatform.swift"
       ]
     },
     "sync.cleanup.failed": {
-      "source": "同步已完成，但远端历史清理未完成，将在后续成功同步时重试。请检查网络连接及远端删除权限。",
-      "translation": "同步已完成，但远端历史清理未完成，将在后续成功同步时重试。请检查网络连接及远端删除权限。",
+      "source": "同步已完成。历史清理遇到未识别的错误，将在后续成功同步时重新检查。",
+      "translation": "同步已完成。历史清理遇到未识别的错误，将在后续成功同步时重新检查。",
       "description": "WebDAV 历史保留和安全清理提示",
       "placeholders": {},
       "locations": [
@@ -14043,9 +14280,28 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "sync.cleanup.probeCreateFailed": {
+      "source": "WebDAV 未能创建清理探测文件。历史清理已停止，请检查同步目录的写入权限。",
+      "translation": "WebDAV 未能创建清理探测文件。历史清理已停止，请检查同步目录的写入权限。"
+    },
+    "sync.cleanup.probeReadbackFailed": {
+      "source": "从 WebDAV 读回的探测文件未通过校验。历史清理已停止。",
+      "translation": "从 WebDAV 读回的探测文件未通过校验。历史清理已停止。"
+    },
+    "sync.cleanup.probeRemovalFailed": {
+      "source": "无法确认 WebDAV 已移除清理探测文件。历史清理已停止。",
+      "translation": "无法确认 WebDAV 已移除清理探测文件。历史清理已停止。"
+    },
+    "sync.cleanup.failedWithReason": {
+      "source": "历史清理未完成。{reason}",
+      "translation": "历史清理未完成。{reason}",
+      "description": "已成功同步后，单独显示清理失败原因。",
+      "placeholders": {"reason": {"description": "已本地化的具体失败原因。"}},
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.errors.etagMissing": {
-      "source": "服务器未返回 ETag 版本号，无法安全更新同步入口。",
-      "translation": "服务器未返回 ETag 版本号，无法安全更新同步入口。",
+      "source": "WebDAV 未返回文件版本标识（ETag），无法确认文件是否已发生变化。",
+      "translation": "WebDAV 未返回文件版本标识（ETag），无法确认文件是否已发生变化。",
       "description": "WebDAV compatibility and safe-write diagnostics.",
       "placeholders": {},
       "locations": [
@@ -14053,8 +14309,8 @@
       ]
     },
     "sync.errors.etagWeak": {
-      "source": "服务器仅返回弱 ETag，无法安全更新同步入口。",
-      "translation": "服务器仅返回弱 ETag，无法安全更新同步入口。",
+      "source": "WebDAV 只返回了弱 ETag，无法用它确认文件内容是否完全一致。",
+      "translation": "WebDAV 只返回了弱 ETag，无法用它确认文件内容是否完全一致。",
       "description": "WebDAV compatibility and safe-write diagnostics.",
       "placeholders": {},
       "locations": [
@@ -14062,8 +14318,8 @@
       ]
     },
     "sync.errors.etagFormat": {
-      "source": "服务器返回的 ETag 格式无效，无法安全更新同步入口。",
-      "translation": "服务器返回的 ETag 格式无效，无法安全更新同步入口。",
+      "source": "WebDAV 返回的文件版本标识（ETag）格式无效，无法用它校验文件版本。",
+      "translation": "WebDAV 返回的文件版本标识（ETag）格式无效，无法用它校验文件版本。",
       "description": "WebDAV compatibility and safe-write diagnostics.",
       "placeholders": {},
       "locations": [
@@ -14125,8 +14381,8 @@
       ]
     },
     "sync.errors.probeMatchConcurrent": {
-      "source": "服务器未通过同版本并发写入检查，已停止接入，避免并发覆盖。",
-      "translation": "服务器未通过同版本并发写入检查，已停止接入，避免并发覆盖。",
+      "source": "服务器未通过同版本并发写入检查，已暂停远端写入，避免并发覆盖。",
+      "translation": "服务器未通过同版本并发写入检查，已暂停远端写入，避免并发覆盖。",
       "description": "WebDAV compatibility and safe-write diagnostics.",
       "placeholders": {},
       "locations": [
@@ -14526,6 +14782,13 @@
       "locations": [
         "webdav_sync.dart"
       ]
+    },
+    "sync.status.remoteChangedWhileLocked": {
+      "source": "锁定期间发现远端版本发生变化，解锁后会按同步设置检查差异。",
+      "translation": "锁定期间发现远端版本发生变化，解锁后会按同步设置检查差异。",
+      "description": "只读轮询发现 WebDAV 版本变化后的同步页状态。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
     },
     "diagnostics.log.newestFirst": {
       "source": "最新日志在上",
@@ -15052,6 +15315,106 @@
       "locations": [
         "webdav_sync.dart"
       ]
+    },
+    "sync.diff.actionRequired": {
+      "source": "有 {count} 条冲突需要选择。全部选完后可以确认应用。",
+      "translation": "有 {count} 条冲突需要选择。全部选完后可以确认应用。",
+      "description": "同步页顶部的冲突选择提示。",
+      "placeholders": {
+        "count": {"description": "待选择的冲突总数。"}
+      },
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.diff.allConflicts": {
+      "source": "查看全部冲突",
+      "translation": "查看全部冲突",
+      "description": "从同步页打开当前预览的完整冲突列表。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.conflict.viewPassword.local": {
+      "source": "查看本地密码",
+      "translation": "查看本地密码"
+    },
+    "sync.conflict.viewPassword.remote": {
+      "source": "查看远端密码",
+      "translation": "查看远端密码"
+    },
+    "sync.conflict.verifyMasterPassword": {
+      "source": "验证当前保险库的主密码后，所选密码将显示 5 秒。",
+      "translation": "验证当前保险库的主密码后，所选密码将显示 5 秒。"
+    },
+    "sync.conflict.masterPasswordLabel": {
+      "source": "当前保险库主密码",
+      "translation": "当前保险库主密码"
+    },
+    "sync.conflict.verifyAndShow": {
+      "source": "验证并查看",
+      "translation": "验证并查看"
+    },
+    "sync.conflict.passwordVisible": {
+      "source": "密码将在 5 秒后隐藏。",
+      "translation": "密码将在 5 秒后隐藏。"
+    },
+    "sync.conflict.wrongMasterPassword": {
+      "source": "当前保险库的主密码不正确。请重新输入。",
+      "translation": "当前保险库的主密码不正确。请重新输入。"
+    },
+    "sync.conflict.passwordUnavailable": {
+      "source": "所选冲突版本没有可查看的密码。请返回冲突列表。",
+      "translation": "所选冲突版本没有可查看的密码。请返回冲突列表。"
+    },
+    "sync.conflict.itemUnavailable": {
+      "source": "这条记录已不在当前冲突列表中。请返回同步页查看仍需处理的冲突。",
+      "translation": "这条记录已不在当前冲突列表中。请返回同步页查看仍需处理的冲突。"
+    },
+    "sync.conflict.windowInactive": {
+      "source": "密码查看已结束。请从冲突项重新打开。",
+      "translation": "密码查看已结束。请从冲突项重新打开。"
+    },
+    "sync.conflict.localControlChanged": {
+      "source": "本地主密码或安全配置在预览后发生变化。请重新生成同步预览。",
+      "translation": "本地主密码或安全配置在预览后发生变化。请重新生成同步预览。"
+    },
+    "sync.conflict.controlRead": {
+      "source": "无法读取本地保险库配置，主密码验证无法开始。请检查本地保险库能否正常打开。",
+      "translation": "无法读取本地保险库配置，主密码验证无法开始。请检查本地保险库能否正常打开。"
+    },
+    "sync.conflict.controlInvalid": {
+      "source": "本地保险库配置与当前解锁会话不一致。请锁定保险库后重新解锁。",
+      "translation": "本地保险库配置与当前解锁会话不一致。请锁定保险库后重新解锁。"
+    },
+    "sync.conflict.masterVerificationUnavailable": {
+      "source": "本地保险库的主密码验证配置无效。请检查保险库能否用主密码正常解锁。",
+      "translation": "本地保险库的主密码验证配置无效。请检查保险库能否用主密码正常解锁。"
+    },
+    "sync.conflict.invalidPasswordReply": {
+      "source": "本机保险库服务返回的密码查看结果无效。请关闭窗口后重试。",
+      "translation": "本机保险库服务返回的密码查看结果无效。请关闭窗口后重试。"
+    },
+    "sync.conflict.agentVerificationFailed": {
+      "source": "本机保险库服务拒绝了密码查看请求。请重启 App 后重试。",
+      "translation": "本机保险库服务拒绝了密码查看请求。请重启 App 后重试。"
+    },
+    "sync.conflict.agentUnavailable": {
+      "source": "密码查看窗口无法与本机保险库服务通信。请重启 App 后重试。",
+      "translation": "密码查看窗口无法与本机保险库服务通信。请重启 App 后重试。"
+    },
+    "sync.errors.timeout": {
+      "source": "同步服务器未在规定时间内返回完整响应。请稍后重试。",
+      "translation": "同步服务器未在规定时间内返回完整响应。请稍后重试。"
+    },
+    "sync.errors.tls": {
+      "source": "无法与同步服务器建立 HTTPS 安全连接。请检查服务器证书和设备日期。",
+      "translation": "无法与同步服务器建立 HTTPS 安全连接。请检查服务器证书和设备日期。"
+    },
+    "sync.errors.readRemoteHead": {
+      "source": "读取远端版本文件 head.json 时，WebDAV 服务器返回了非预期状态。请核对配置的同步目录。",
+      "translation": "读取远端版本文件 head.json 时，WebDAV 服务器返回了非预期状态。请核对配置的同步目录。"
+    },
+    "sync.errors.remotePasswordRejected": {
+      "source": "输入的主密码无法解锁远端保险库。请核对远端保险库的主密码。",
+      "translation": "输入的主密码无法解锁远端保险库。请核对远端保险库的主密码。"
     },
     "sync.fields.notes": {
       "source": "备注正文（内容隐藏）",

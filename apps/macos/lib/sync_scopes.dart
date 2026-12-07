@@ -1,7 +1,10 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'agent_bridge.dart';
 import 'app_ui.dart';
+
+const defaultSyncDirectory = kDebugMode ? 'CredPivot_Debug' : 'CredPivot';
 
 const syncScopeNames = {
   'vault': 'sync.scope.vault', 'browser': 'settings.sync.browser',

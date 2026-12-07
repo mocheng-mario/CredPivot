@@ -562,7 +562,9 @@ async fn handle_request_inner(
         | AgentRequest::SyncVerifyHistory { .. }
         | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
         | AgentRequest::SyncPreviewPage { .. }
+        | AgentRequest::SyncConflictPassword { .. }
         | AgentRequest::SyncGoogleDriveConfigure { .. }
+        | AgentRequest::DiagnosticGoogleDriveAuth { .. }
         | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect
         | AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
         | AgentRequest::VaultManage { .. } | AgentRequest::AppCredentialPasswordUpdate { .. } | AgentRequest::AppPasskey { .. }
@@ -581,6 +583,7 @@ async fn handle_request_inner(
     }
     // 连接、取消及周期状态查询必须保持轻量；恢复点已有独立定时任务，不能挡住验证弹窗。
     if !req.is_read_only_vault_check() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
+        | AgentRequest::DiagnosticGoogleDriveAuth { .. }
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
         | AgentRequest::BrowserExtensionId { .. } | AgentRequest::BrowserIntegration { .. }
@@ -589,6 +592,7 @@ async fn handle_request_inner(
         | AgentRequest::LocalUnlockPolicySet { .. } | AgentRequest::LocalUnlockMaterial
         | AgentRequest::UnlockLocal { .. } | AgentRequest::UnlockPassword { .. }
         | AgentRequest::VerifyMasterPassword { .. }
+        | AgentRequest::SyncConflictPassword { .. }
         | AgentRequest::SshAuthorizationsPending | AgentRequest::PasskeyRequestsPending { .. }
         | AgentRequest::PasskeyPoll { .. } | AgentRequest::PasskeyCancel { .. }
         | AgentRequest::TerminalConnectPending | AgentRequest::TerminalConnectResolve { .. }
@@ -719,9 +723,11 @@ async fn handle_request_inner(
             | AgentRequest::SyncVerifyHistory { .. }
             | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
             | AgentRequest::SyncPreviewPage { .. }
+            | AgentRequest::SyncConflictPassword { .. }
             | AgentRequest::SyncGoogleDriveConfigure { .. }
             | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect) => {
             let applies=matches!(&request,AgentRequest::SyncApply { .. });
+            let reveals=matches!(&request,AgentRequest::SyncConflictPassword { .. });
             let mut vault=st.vault.lock().await;
             let result=crate::sync::handle(&mut vault,request);
             let locked = !vault.unlocked;
@@ -731,7 +737,7 @@ async fn handle_request_inner(
                 st.pending_ssh_sessions.clear();
             }
             // 切换后的会话刷新失败会锁定；错误响应也必须清除切换前的浏览器/SSH 授权。
-            if applies && (locked || result.as_ref().is_ok_and(|p|p["changed"]==true)) {
+            if (locked && (applies || reveals)) || (applies && result.as_ref().is_ok_and(|p|p["changed"]==true)) {
                 st.pending_fills.clear(); st.pending_ssh_sessions.clear();
                 if locked || result.as_ref().is_ok_and(|p|p["vault_switched"]==true) { revoke_extension_gate(st); }
             }
@@ -2692,6 +2698,10 @@ async fn handle_request_inner(
                 }
                 Err(_) => AgentResponse::err("log_config", "日志级别保存失败"),
             }
+        }
+        AgentRequest::DiagnosticGoogleDriveAuth { attempt, stage, outcome, http_status, reason } => {
+            crate::diagnostics::google_drive_auth_event(attempt, &stage, &outcome, http_status, reason.as_deref());
+            AgentResponse::ok(json!({}))
         }
     };
     if bump_gate_activity && matches!(&resp, AgentResponse::Ok { .. }) {

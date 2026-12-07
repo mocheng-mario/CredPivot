@@ -25,6 +25,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get vaultUpload => scopeEnabled(policy, 'vault', 'upload');
   bool get writesPaused => settings['writes_paused'] == true;
   bool get usesGoogleDrive => settings['provider'] == googleDriveProvider;
+  bool get _usesNutstoreWebDav => !usesGoogleDrive && (settings['provider'] == 'nutstore' ||
+      Uri.tryParse(settings['root']?.toString() ?? '')?.host.toLowerCase() == 'dav.jianguoyun.com');
   bool get canUploadVault => vaultUpload && !writesPaused;
   bool get anyDownload => syncScopeNames.keys.any((kind) => scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   bool get settingsDownload => !usesGoogleDrive && syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
@@ -38,6 +40,13 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       _retryAfter = DateTime.fromMillisecondsSinceEpoch(0),
       _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _timer;
+  DateTime _pendingMoveDue = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lockedVersionDue = DateTime.fromMillisecondsSinceEpoch(0);
+  ({String location, String revision, Duration interval})? _lockedVersionCheck;
+  bool _checkingLockedVersion = false;
+  String? _remoteChangedWhileLocked;
+  bool _storageBusy = false;
+  int _storageRevision = 0;
   String error = '', backupPath = '', remoteBackupPath = '';
   String cleanupNotice = '';
   String settingsNotice = '';
@@ -86,6 +95,14 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           .toList();
   Map<String, String> get decisions =>
       Map<String, String>.from(preview['decisions'] as Map? ?? {});
+  List<Map<String, dynamic>> get unresolvedConflicts {
+    final choices = decisions;
+    return conflicts.where((conflict) {
+      final side = choices[conflict['key']];
+      return side != 'local' && side != 'remote';
+    }).toList();
+  }
+  bool get canApplyPreview => unlocked && hasPreview && !busy && !scopesChanged && unresolvedConflicts.isEmpty;
 
   void start() {
     if (_started) return;
@@ -102,6 +119,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _started = false;
     setUnlocked(false);
+    _lockedVersionCheck = null;
   }
 
   void _changed() {
@@ -118,6 +136,17 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     unlocked = value;
     _epoch++;
     if (!value) {
+      final location = settings['location'];
+      final revision = (status['known_head'] as Map?)?['revision'];
+      _lockedVersionCheck = null;
+      _remoteChangedWhileLocked = null;
+      if (connected && !usesGoogleDrive && vaultDownload && settings['automatic'] == true &&
+          location is String && revision is String) {
+        final seconds = ((settings['interval_seconds'] as num?)?.toInt() ?? 300).clamp(60, 86400).toInt();
+        final interval = Duration(seconds: seconds);
+        _lockedVersionCheck = (location: location, revision: revision, interval: interval);
+        _lockedVersionDue = DateTime.now().add(interval);
+      }
       preview = {};
       status = {};
       settings = {};
@@ -139,6 +168,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       storageUploadPaused = false;
       _invoke('webdavCancel').catchError((Object _) => <String, dynamic>{});
     } else {
+      _lockedVersionCheck = null;
       _due = DateTime.now();
       refresh().catchError((Object _) {});
     }
@@ -175,7 +205,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final nextStatus = await _agent({'type': 'sync_status'});
     final hostInfo = await AgentBridge.syncHostInfo();
     if (epoch != _epoch || !unlocked) return;
+    if (_remoteChangedWhileLocked != nextSettings['location']) _remoteChangedWhileLocked = null;
     if (settings['location'] != nextSettings['location']) {
+      _pendingMoveDue = DateTime.fromMillisecondsSinceEpoch(0);
       _resetCompatibility();
       templateError = '';
       templateUploadedAt = null;
@@ -206,20 +238,77 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _automatic() {
-    if (!unlocked ||
-        busy ||
-        _showingFailure ||
-        !configured ||
+    final now = DateTime.now();
+    if (!unlocked) {
+      unawaited(_checkLockedRemoteVersion(now));
+      return;
+    }
+    if (busy || _checkingLockedVersion || _storageBusy || _showingFailure || _interacting || now.isBefore(_retryAfter)) return;
+    if (_usesNutstoreWebDav && connected && vaultUpload &&
+        settings['has_pending_moves'] == true && !now.isBefore(_pendingMoveDue)) {
+      _run(_resumePendingMoves, vaultOperation: false, scheduleNext: false);
+      return;
+    }
+    if (!configured ||
         !anyDownload ||
         settings['automatic'] != true ||
-        _interacting ||
-        DateTime.now().isBefore(_due) ||
-        DateTime.now().isBefore(_retryAfter)) {
+        now.isBefore(_due)) {
       return;
     }
     if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview) {
       if (settingsDownload) _run(_syncSettings, vaultOperation: false);
     } else { check(); }
+  }
+
+  Future<void> _checkLockedRemoteVersion(DateTime now) async {
+    final check = _lockedVersionCheck;
+    if (check == null || busy || _checkingLockedVersion || _remoteChangedWhileLocked != null ||
+        now.isBefore(_lockedVersionDue) || now.isBefore(_serverRetryAfter)) return;
+    _checkingLockedVersion = true;
+    _lockedVersionDue = now.add(check.interval);
+    final epoch = _epoch;
+    try {
+      final result = await _channel.invokeMapMethod<String, dynamic>('webdavReadRemoteVersion', {'location': check.location});
+      final revision = result?['revision'];
+      if (epoch == _epoch && !unlocked && result?['location'] == check.location && revision is String &&
+          revision.toLowerCase() != check.revision.toLowerCase()) {
+        _remoteChangedWhileLocked = check.location;
+      }
+    } catch (e) {
+      if (epoch == _epoch && !unlocked) _recordRateLimit(e);
+    } finally {
+      _checkingLockedVersion = false;
+    }
+  }
+
+  Future<void> _resumePendingMoves(int epoch) async {
+    final location = settings['location'];
+    _pendingMoveDue = DateTime.now().add(const Duration(minutes: 1));
+    try {
+      progress = 'sync.progress.cleanup';
+      notifyListeners();
+      final result = await _native('webdavResumeMoves', {'location': location, 'allow_delete': true});
+      if (epoch != _epoch || settings['location'] != location) return;
+      settings['has_pending_moves'] = result['has_pending_moves'] == true;
+      final moved = (result['moved'] as num? ?? 0).toInt();
+      final unconfirmed = (result['move_unconfirmed'] as num? ?? 0).toInt();
+      final missing = (result['move_missing'] as num? ?? 0).toInt();
+      final previousNotice = cleanupNotice;
+      if (moved > 0 || unconfirmed > 0 || missing > 0) {
+        cleanupNotice = [
+          if (moved > 0) tr('sync.storage.movedToPendingDelete', args: {'count': moved}),
+          if (unconfirmed > 0) tr('sync.storage.moveUnconfirmed', args: {'count': unconfirmed}),
+          if (missing > 0) tr('sync.storage.moveMissing', args: {'count': missing}),
+        ].join('\n');
+      } else if (settings['has_pending_moves'] == false) {
+        cleanupNotice = '';
+      }
+      if (moved > 0 || cleanupNotice != previousNotice || settings['has_pending_moves'] == false) _storageRevision++;
+    } catch (e) {
+      if (epoch != _epoch || settings['location'] != location) return;
+      _recordRateLimit(e);
+      cleanupNotice = tr('sync.storage.pendingMoveRetry', args: {'reason': _operationError(e)});
+    }
   }
 
   Future<void> _run(Future<void> Function(int epoch) action,
@@ -295,7 +384,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final localChanged = problem is AgentException && problem.code == 'sync_error' &&
         ['sync.errors.localChanged', 'sync.errors.previewExpired'].contains(problem.message);
     final retryable = localChanged || (problem is PlatformException && const [
-      'sync_network', 'sync.errors.network', 'sync.errors.rateLimited', 'sync.errors.server',
+      'sync_network', 'sync.errors.network', 'sync.errors.timeout', 'sync.errors.rateLimited', 'sync.errors.server',
       'sync.errors.remoteChanged', 'sync.errors.localChanged',
     ].contains(problem.code));
     if (localChanged) preview = {};
@@ -334,11 +423,17 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   String _operationError(Object error) {
-    if (error is AgentException) return AgentBridge.friendlyMessage(error);
+    if (error is AgentException) {
+      if (error.code == 'locked') return tr('sync.errors.locked');
+      return AgentBridge.friendlyMessage(error);
+    }
     if (error is PlatformException) {
       final message = error.message;
+      if (error.code == 'locked') return tr('sync.errors.locked');
       if (error.code == 'sync_error' && message != null) return tr(message);
-      return message ?? tr('sync.errors.network');
+      if (message != null && message.isNotEmpty) return message;
+      if (error.code == 'sync_network') return tr('sync.errors.network');
+      if (error.code.startsWith('sync.')) return tr(error.code);
     }
     return tr('sync.errors.operation');
   }
@@ -406,19 +501,30 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<Map<String, dynamic>> _remoteStorage(String location, int epoch, [Map<String, String>? selected]) async {
-    if (!unlocked || busy || epoch != _epoch || settings['location'] != location) {
+    if (!unlocked || busy || _storageBusy || epoch != _epoch || settings['location'] != location) {
       throw _storageError('sync.cleanup.changed');
     }
+    _storageBusy = true;
     try {
       final result = await _native('webdavStorage', {
-        'location': location, 'allow_delete': connected && canUploadVault,
+        'location': location, 'allow_delete': connected && (canUploadVault || (_usesNutstoreWebDav && vaultUpload)),
         if (selected != null) 'selected': selected,
       });
       if (!unlocked || epoch != _epoch || settings['location'] != location) throw _storageError('sync.cleanup.changed');
+      if (result['has_pending_moves'] is bool) {
+        final hasPending = result['has_pending_moves'] == true;
+        if (hasPending && settings['has_pending_moves'] != true) _pendingMoveDue = DateTime.fromMillisecondsSinceEpoch(0);
+        settings['has_pending_moves'] = hasPending;
+      }
       return result;
     } catch (e) {
       _recordRateLimit(e);
+      if (selected != null && unlocked && epoch == _epoch && settings['location'] == location) {
+        try { await refresh(); } catch (_) {}
+      }
       rethrow;
+    } finally {
+      _storageBusy = false;
     }
   }
 
@@ -479,6 +585,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         'location': location,
         'head': source['head'],
         'remote_ovb': source['remote_ovb'],
+        if (source['legacy_head'] == true) 'legacy_head': true,
         if (writesPaused) 'download_only': true,
         if (strategy != null) 'strategy': strategy,
         'remote_password': remotePassword,
@@ -515,7 +622,10 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
             if (await _resumePending(epoch) || epoch != _epoch || !unlocked) return;
             await _prepare(epoch);
             final planId = preview['plan_id'];
-            if (epoch == _epoch && planId is String && conflicts.isEmpty) await _apply(epoch, planId);
+            if (epoch == _epoch && planId is String && conflicts.isEmpty &&
+                preview['lineage_confirmation_required'] != true) {
+              await _apply(epoch, planId);
+            }
           }
         } finally { await _syncSettings(epoch); }
       });
@@ -626,16 +736,17 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> choose(String key, String side) async {
-    if (busy || !hasPreview) return;
+    final planId = preview['plan_id'];
+    if (!unlocked || busy || planId is! String) return;
     final updated = {...decisions, key: side};
     final offset = (preview['changes_offset'] as num?)?.toInt() ?? 0;
     await _run((epoch) async {
       final result = await _agent({
         'type': 'sync_resolve',
-        'plan_id': preview['plan_id'],
+        'plan_id': planId,
         'decisions': updated
       });
-      if (epoch == _epoch) {
+      if (epoch == _epoch && preview['plan_id'] == planId && result['plan_id'] == planId) {
         preview = result;
         if (offset > 0) {
           final page = await _agent({'type': 'sync_preview_page',
@@ -771,6 +882,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     _remote = null;
     if (epoch == _epoch) await refresh();
     if (epoch != _epoch || !unlocked || settings['location'] != location) return;
+    if (_remoteChangedWhileLocked == location) _remoteChangedWhileLocked = null;
     if (status['pending_upload'] != true) storageUploadPaused = false;
     // 仅在远端发布/确认和状态刷新完成后展示成功；清理失败另行提示。
     lastResult = tr(writesPaused ? 'sync.status.downloadChecked' : upToDate ? 'sync.result.upToDate' : 'sync.result.completed');
@@ -779,10 +891,12 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
     notifyListeners();
     // 只有已验证并完成确认的远端版本才能作为清理依据；失败上传留到后续成功同步再处理。
+    // 坚果云由待移动队列处理已确认的历史备份。
     if (epoch == _epoch &&
         unlocked &&
         connected &&
         canUploadVault &&
+        !_usesNutstoreWebDav &&
         status['pending_upload'] == false &&
         cleanupHead is Map &&
         cleanupTag is String) {
@@ -799,15 +913,24 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           'sync.cleanup.deferred',
           'sync.cleanup.incomplete',
           'sync.cleanup.changed',
-          'sync.cleanup.deleteUnsupported'
+          'sync.cleanup.retireUnsupported',
+          'sync.cleanup.deleteUnsupported',
+          'sync.cleanup.probeCreateFailed',
+          'sync.cleanup.probeReadbackFailed',
+          'sync.cleanup.probeRemovalFailed',
         };
         // 清理异常独立展示，不把已成功的同步改成失败或暂停自动同步。
-        cleanupNotice =
-            e is PlatformException && e.code == 'sync.errors.rateLimited'
-                ? e.message ?? tr('sync.errors.rateLimited')
-                : tr(e is PlatformException && reasons.contains(e.code)
-                    ? e.code
-                    : 'sync.cleanup.failed');
+        if (e is PlatformException && reasons.contains(e.code)) {
+          cleanupNotice = _operationError(e);
+        } else if (e is PlatformException && const {
+          'sync.errors.unauthorized', 'sync.errors.forbidden', 'sync.errors.rateLimited',
+          'sync.errors.network', 'sync.errors.timeout', 'sync.errors.tls', 'sync.errors.server',
+          'sync.errors.etagMissing', 'sync.errors.etagWeak', 'sync.errors.etagFormat',
+        }.contains(e.code)) {
+          cleanupNotice = tr('sync.cleanup.failedWithReason', args: {'reason': _operationError(e)});
+        } else {
+          cleanupNotice = tr('sync.cleanup.failed');
+        }
       }
     }
   }
@@ -894,10 +1017,14 @@ class _RemoteStorageDialog extends StatefulWidget {
 }
 
 class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
+  List<Map<String, dynamic>> _storageRows = [];
   final _selected = <String>{};
   List<Map<String, dynamic>> _files = [];
+  List<int> _missingVersions = [];
   bool _busy = true, _loaded = false, _unverified = false, _verifyDelete = false;
+  String? _pendingDeleteDirectory;
   String _notice = '', _error = '';
+  late int _storageRevision;
 
   bool get _valid => widget.sync.unlocked && widget.sync._epoch == widget.epoch &&
       widget.sync.settings['location'] == widget.location;
@@ -905,32 +1032,55 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
   @override
   void initState() {
     super.initState();
+    _storageRevision = widget.sync._storageRevision;
+    widget.sync.addListener(_refreshAfterMove);
     _load();
+  }
+
+  @override
+  void dispose() {
+    widget.sync.removeListener(_refreshAfterMove);
+    super.dispose();
+  }
+
+  void _refreshAfterMove() {
+    final revision = widget.sync._storageRevision;
+    if (_busy || !_valid || widget.sync.busy || revision == _storageRevision) return;
+    _storageRevision = revision;
+    _notice = widget.sync.cleanupNotice;
+    unawaited(_load());
   }
 
   Future<void> _load() async {
     setState(() { _busy = true; _error = ''; });
     try {
       final result = await widget.sync._remoteStorage(widget.location, widget.epoch);
-      final files = (result['files'] as List).map((row) => Map<String, dynamic>.from(row as Map)).toList();
+      final rows = (result['files'] as List).map((row) => Map<String, dynamic>.from(row as Map)).toList();
+      final files = rows.where((row) => row['role'] != 'pendingDelete' && (row['name'] as String).endsWith('.ovb')).toList();
       files.sort((first, second) {
-        final suggested = (second['suggested'] == true ? 1 : 0).compareTo(first['suggested'] == true ? 1 : 0);
-        if (suggested != 0) return suggested;
-        final time = ((second['time_ms'] as num?) ?? 0).compareTo((first['time_ms'] as num?) ?? 0);
-        return time == 0 ? (first['name'] as String).compareTo(second['name'] as String) : time;
+        final current = (second['role'] == 'current' ? 1 : 0).compareTo(first['role'] == 'current' ? 1 : 0);
+        if (current != 0) return current;
+        final version = (second['sequence'] as int? ?? 0).compareTo(first['sequence'] as int? ?? 0);
+        return version == 0 ? _compareByTime(first, second) : version;
       });
       if (!mounted || !_valid) return;
       setState(() {
         _files = files;
+        _missingVersions = _findMissingVersions(files, result['recent_versions']);
+        _storageRows = rows;
         _loaded = true;
         _unverified = result['unverified'] == true;
         _verifyDelete = result['verify_delete'] == true;
+        _pendingDeleteDirectory = result['pending_delete_directory'] as String?;
         _selected.clear();
       });
     } catch (e) {
       if (mounted && _valid) setState(() {
         _files = [];
+        _missingVersions = [];
+        _storageRows = [];
         _loaded = false;
+        _pendingDeleteDirectory = null;
         _selected.clear();
         _error = widget.sync._operationError(e);
       });
@@ -939,42 +1089,104 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
     }
   }
 
-  Future<void> _delete() async {
+  int _compareByTime(Map<String, dynamic> first, Map<String, dynamic> second) {
+    final time = ((second['time_ms'] as num?) ?? 0).compareTo((first['time_ms'] as num?) ?? 0);
+    return time == 0 ? (first['name'] as String).compareTo(second['name'] as String) : time;
+  }
+
+  List<int> _findMissingVersions(List<Map<String, dynamic>> files, Object? recent) {
+    if (recent is! List || recent.isEmpty ||
+        !files.any((row) => row['role'] == 'current' && row['sequence'] is int)) {
+      return [];
+    }
+    final window = <int, String>{};
+    for (final entry in recent) {
+      if (entry is! Map || entry['sequence'] is! int || entry['revision'] is! String) return [];
+      window[entry['sequence'] as int] = entry['revision'] as String;
+    }
+    final listed = <int>{};
+    for (final row in files) {
+      if (row['role'] == 'orphan') continue;
+      final sequence = row['sequence'], revision = row['revision'];
+      // 仍有快照的归属无法核对，或序号相同但 UUID 不同，最多展示各文件的版本号。
+      if (sequence is! int || revision is! String ||
+          (window.containsKey(sequence) && window[sequence] != revision)) {
+        return [];
+      }
+      listed.add(sequence);
+    }
+    return window.keys.where((sequence) => !listed.contains(sequence)).toList()
+      ..sort((first, second) => second.compareTo(first));
+  }
+
+  List<Object> _timelineRows() {
+    final rows = <Object>[];
+    var missingIndex = 0;
+    void addMissingAbove(int sequence) {
+      while (missingIndex < _missingVersions.length && _missingVersions[missingIndex] > sequence) {
+        final last = _missingVersions[missingIndex++];
+        var first = last;
+        while (missingIndex < _missingVersions.length && _missingVersions[missingIndex] > sequence &&
+            _missingVersions[missingIndex] == first - 1) {
+          first = _missingVersions[missingIndex++];
+        }
+        rows.add((first: first, last: last));
+      }
+    }
+    for (final file in _files) {
+      addMissingAbove(file['sequence'] as int? ?? 0);
+      rows.add(file);
+    }
+    addMissingAbove(0);
+    return rows;
+  }
+
+  Future<void> _applySelection() async {
     final items = <String, String>{
       for (final row in _files)
         if (row['deletable'] == true && _selected.contains(row['id']))
           row['id'] as String: row['token'] as String,
     };
     if (items.isEmpty) return;
+    final pendingDirectory = _pendingDeleteDirectory;
+    final moving = pendingDirectory != null;
+    final action = moving ? 'sync.storage.moveToPendingDelete' : 'common.delete';
+    final title = moving ? action : 'sync.storage.deleteTitle';
     setState(() { _busy = true; _notice = ''; _error = ''; });
     try {
       ModalRoute<bool>? confirmationRoute;
       final confirmed = await showDialog<bool>(context: context, builder: (dialog) {
         confirmationRoute ??= ModalRoute.of<bool>(dialog);
         return AlertDialog(
-          title: const LText('sync.storage.deleteTitle'),
-          content: LText(widget.sync.usesGoogleDrive ? 'sync.storage.confirmDrive' : 'sync.storage.confirmDav',
-              args: {'count': items.length}),
+          title: LText(title),
+          content: LText(moving ? 'sync.storage.confirmMoveToPendingDelete'
+              : widget.sync.usesGoogleDrive ? 'sync.storage.confirmDrive' : 'sync.storage.confirmDav',
+              args: {'count': items.length, if (pendingDirectory != null) 'directory': pendingDirectory}),
           actions: [
             TextButton(onPressed: () => Navigator.pop(dialog, false), child: const LText('common.cancel')),
-            FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const LText('common.delete')),
+            FilledButton(onPressed: () => Navigator.pop(dialog, true), child: LText(action)),
           ],
         );
       });
       await confirmationRoute?.completed;
       if (confirmed != true || !mounted || !_valid ||
-          !await requireTouchId(context, reason: 'sync.storage.deleteTitle', confirmed: true)) return;
+          !await requireTouchId(context, reason: title, confirmed: true)) return;
       if (!mounted || !_valid) return;
       try {
         final result = await widget.sync._remoteStorage(widget.location, widget.epoch, items);
         if (mounted && _valid) {
           _notice = [
             if ((result['deleted'] as num? ?? 0) > 0) tr('sync.storage.deleted', args: {'count': result['deleted']}),
-            if ((result['retiring'] as num? ?? 0) > 0) tr('sync.storage.retiring', args: {'count': result['retiring']}),
+            if ((result['moved'] as num? ?? 0) > 0) tr('sync.storage.movedToPendingDelete', args: {'count': result['moved']}),
+            if ((result['retiring'] as num? ?? 0) > 0)
+              tr(moving ? 'sync.storage.retiringForMove' : 'sync.storage.retiring', args: {'count': result['retiring']}),
           ].join('\n');
         }
       } catch (e) {
-        if (mounted && _valid) _notice = tr('sync.storage.deleteFailed', args: {'reason': widget.sync._operationError(e)});
+        if (mounted && _valid) {
+          _notice = tr(moving ? 'sync.storage.moveToPendingDeleteFailed' : 'sync.storage.deleteFailed',
+              args: {'reason': widget.sync._operationError(e), if (pendingDirectory != null) 'directory': pendingDirectory});
+        }
       }
       if (mounted && _valid) await _load();
     } finally {
@@ -994,12 +1206,20 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
     listenable: widget.sync,
     builder: (context, _) {
       final valid = _valid;
-      final total = _files.fold<num>(0, (sum, row) => sum + (row['bytes'] as num? ?? 0));
+      final total = _storageRows.fold<num>(0, (sum, row) => sum + (row['bytes'] as num? ?? 0));
+      final pendingDirectory = _pendingDeleteDirectory;
+      final pendingCount = _storageRows.where((row) => row['role'] == 'pendingDelete').length;
+      final timeline = _timelineRows();
       final suggested = _files.where((row) => row['suggested'] == true).map((row) => row['id'] as String).toSet();
       if (suggested.isEmpty) {
-        final oldest = _files.lastIndexWhere((row) =>
-            row['deletable'] == true && row['role'] == 'history' && row['time_ms'] is num);
-        if (oldest >= 0) suggested.add(_files[oldest]['id'] as String);
+        Map<String, dynamic>? oldest;
+        for (final row in _files) {
+          if (row['deletable'] == true && row['role'] == 'history' && row['time_ms'] is num &&
+              (oldest == null || _compareByTime(row, oldest) > 0)) {
+            oldest = row;
+          }
+        }
+        if (oldest != null) suggested.add(oldest['id'] as String);
       }
       return PopScope(
         canPop: !_busy || !valid,
@@ -1014,10 +1234,12 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
                 if (_busy) const LinearProgressIndicator(),
                 if (_loaded) Padding(
                   padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: LText(_files.any((row) => row['bytes'] == null) ? 'sync.storage.partialTotal' : 'sync.storage.total',
+                  child: LText(_storageRows.any((row) => row['bytes'] == null) ? 'sync.storage.partialTotal' : 'sync.storage.total',
                       args: {'size': _formatBytes(total)}),
                 ),
                 if (_notice.isNotEmpty) AppNotice(_notice),
+                if (pendingCount > 0 && pendingDirectory != null)
+                  AppNotice(tr('sync.storage.pendingDeleteNotice', args: {'count': pendingCount, 'directory': pendingDirectory})),
                 if (_error.isNotEmpty) AppNotice(_error),
                 if (_unverified) AppNotice(tr('sync.storage.unverified')),
                 if (_verifyDelete) Padding(
@@ -1026,23 +1248,54 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
                 ),
                 if (_loaded && _files.isEmpty) const LText('sync.storage.empty'),
                 Expanded(child: ListView.builder(
-                  itemCount: _files.length,
+                  itemCount: timeline.length,
                   itemBuilder: (context, index) {
-                    final row = _files[index], removable = _files[index]['deletable'] == true;
+                    final item = timeline[index];
+                    if (item case (first: final int first, last: final int last)) {
+                      return ListTile(
+                        dense: true,
+                        contentPadding: const EdgeInsetsDirectional.only(start: 56),
+                        title: first == last
+                            ? LText('sync.storage.missingVersion', args: {'version': first})
+                            : LText('sync.storage.missingVersionRange', args: {'first': first, 'last': last}),
+                      );
+                    }
+                    final row = item as Map<String, dynamic>;
+                    final removable = row['deletable'] == true, sequence = row['sequence'];
                     final role = tr('sync.storage.role.${row['role']}');
-                    final status = tr(suggested.contains(row['id']) ? 'sync.storage.suggested'
+                    final status = tr(row['move_queued'] == true ? 'sync.storage.waitingToMove'
+                        : suggested.contains(row['id']) ? 'sync.storage.suggested'
                         : removable ? 'sync.storage.deletable' : 'sync.storage.kept');
-                    return CheckboxListTile(
-                      controlAffinity: ListTileControlAffinity.leading,
-                      value: _selected.contains(row['id']),
-                      onChanged: removable && !_busy ? (checked) => setState(() {
-                        final id = row['id'] as String;
-                        if (checked == true) { _selected.add(id); } else { _selected.remove(id); }
-                      }) : null,
-                      title: Text(role, style: Theme.of(context).textTheme.titleSmall),
-                      subtitle: Text('${row['name']}\n${widget.formatTime(row['time_ms'])}  ·  ${_formatBytes(row['bytes'] as num?)}  ·  $status'),
-                      isThreeLine: true,
-                    );
+                    final name = (row['name'] as String).split('/').last;
+                    return Row(children: [
+                      Expanded(child: CheckboxListTile(
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: _selected.contains(row['id']),
+                        onChanged: removable && !_busy ? (checked) => setState(() {
+                          final id = row['id'] as String;
+                          if (checked == true) { _selected.add(id); } else { _selected.remove(id); }
+                        }) : null,
+                        title: Text(sequence is int ? tr('sync.storage.snapshotVersion', args: {
+                          'version': sequence, 'role': role,
+                        }) : role, style: Theme.of(context).textTheme.titleSmall),
+                        subtitle: Text('$name\n${widget.formatTime(row['time_ms'])}  ·  ${_formatBytes(row['bytes'] as num?)}  ·  $status'),
+                        isThreeLine: true,
+                      )),
+                      IconButton(
+                        tooltip: tr('sync.storage.copyFileName'),
+                        icon: const Icon(Icons.copy_outlined),
+                        onPressed: _busy ? null : () async {
+                          var message = 'common.copied';
+                          try {
+                            await Clipboard.setData(ClipboardData(text: name));
+                          } on PlatformException {
+                            message = 'common.operationFailed';
+                          }
+                          if (mounted && _valid) setState(() => _notice = tr(message));
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                    ]);
                   },
                 )),
               ],
@@ -1054,12 +1307,164 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
             TextButton(onPressed: _busy || !valid || suggested.isEmpty ? null : () {
               setState(() => _selected.addAll(suggested));
             }, child: const LText('sync.storage.selectSuggested')),
-            FilledButton(onPressed: _busy || !valid || _selected.isEmpty ? null : _delete, child: const LText('common.delete')),
+            FilledButton(onPressed: _busy || !valid || _selected.isEmpty ? null : _applySelection,
+                child: LText(pendingDirectory == null ? 'common.delete' : 'sync.storage.moveToPendingDelete')),
           ],
         ),
       );
     },
   );
+}
+
+class _ConflictPasswordDialog extends StatefulWidget {
+  const _ConflictPasswordDialog({required this.sync, required this.planId,
+    required this.conflictKey, required this.side});
+
+  final WebDavSync sync;
+  final String planId, conflictKey, side;
+
+  @override
+  State<_ConflictPasswordDialog> createState() => _ConflictPasswordDialogState();
+}
+
+class _ConflictPasswordDialogState extends State<_ConflictPasswordDialog> with WidgetsBindingObserver {
+  final _masterPassword = TextEditingController();
+  Timer? _hideTimer;
+  String? _password, _failure, _invalidReason;
+  bool _checking = false;
+
+  String? get _previewError {
+    if (!widget.sync.unlocked) return 'sync.errors.locked';
+    if (widget.sync.preview['plan_id'] != widget.planId) return 'sync.errors.previewExpired';
+    return null;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _invalidReason = _previewError;
+    widget.sync.addListener(_syncChanged);
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  void _syncChanged() {
+    final error = _previewError;
+    if (error != null) _invalidate(error);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _invalidate('sync.conflict.windowInactive');
+  }
+
+  void _invalidate(String reason) {
+    if (!mounted) return;
+    _hideTimer?.cancel();
+    _masterPassword.clear();
+    setState(() {
+      _password = null;
+      _invalidReason = reason;
+    });
+  }
+
+  bool get _current => mounted && _invalidReason == null && _previewError == null &&
+      ModalRoute.of(context)?.isCurrent == true;
+
+  Future<void> _verify() async {
+    if (!_current || _checking || _masterPassword.text.isEmpty) return;
+    final request = <String, dynamic>{'type': 'sync_conflict_password',
+      'plan_id': widget.planId, 'key': widget.conflictKey, 'side': widget.side,
+      'password': _masterPassword.text};
+    _masterPassword.clear();
+    setState(() {
+      _checking = true;
+      _failure = null;
+    });
+    try {
+      final pending = widget.sync._agent(request);
+      request.remove('password');
+      final reply = await pending;
+      if (!_current) return;
+      final secret = reply['password'];
+      if (secret is! String || secret.isEmpty) {
+        setState(() => _failure = tr('sync.conflict.invalidPasswordReply'));
+        return;
+      }
+      setState(() => _password = secret);
+      _hideTimer = Timer(const Duration(seconds: 5), () {
+        if (mounted) setState(() => _password = null);
+      });
+    } on AgentException catch (error) {
+      if (_current) {
+        final message = switch (error.code) {
+          'sync_error' => AgentBridge.friendlyMessage(error),
+          'agent_not_started' => tr('sync.conflict.agentUnavailable'),
+          _ => tr('sync.conflict.agentVerificationFailed'),
+        };
+        setState(() => _failure = message);
+      }
+    } catch (_) {
+      if (_current) setState(() => _failure = tr('sync.conflict.agentUnavailable'));
+    } finally {
+      request.remove('password');
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.sync.removeListener(_syncChanged);
+    _hideTimer?.cancel();
+    _password = null;
+    _masterPassword.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final invalid = _invalidReason ?? _previewError;
+    final password = invalid == null && ModalRoute.of(context)?.isCurrent == true ? _password : null;
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _invalidate('sync.conflict.windowInactive');
+      },
+      child: AlertDialog(
+        title: LText('sync.conflict.viewPassword.${widget.side}'),
+        scrollable: true,
+        content: SizedBox(width: appEditDialogWidth(context), child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (invalid != null) AppNotice(tr(invalid))
+            else if (password != null) ...[
+              const LText('sync.conflict.passwordVisible'),
+              const SizedBox(height: 10),
+              Text(password),
+            ] else ...[
+              const LText('sync.conflict.verifyMasterPassword'),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _masterPassword, enabled: !_checking,
+                obscureText: true, autocorrect: false, enableSuggestions: false,
+                autofocus: true, onChanged: (_) => setState(() {}),
+                onSubmitted: (_) => _verify(),
+                decoration: InputDecoration(labelText: tr('sync.conflict.masterPasswordLabel')),
+              ),
+              if (_failure != null) ...[const SizedBox(height: 8), AppNotice(_failure!)],
+              if (_checking) ...[const SizedBox(height: 12), const LinearProgressIndicator()],
+            ],
+          ],
+        )),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.close')),
+          if (invalid == null && password == null)
+            FilledButton(onPressed: _checking || _masterPassword.text.isEmpty ? null : _verify,
+                child: const LText('sync.conflict.verifyAndShow')),
+        ],
+      ),
+    );
+  }
 }
 
 class WebDavSyncPage extends StatelessWidget {
@@ -1087,7 +1492,7 @@ class WebDavSyncPage extends StatelessWidget {
     final port = TextEditingController(
         text: stored['port']?.toString() ?? (existing?.hasPort == true ? existing!.port.toString() : ''));
     final directory = TextEditingController(
-        text: stored['directory']?.toString() ?? 'CredPivot');
+        text: stored['directory']?.toString() ?? defaultSyncDirectory);
     final username = TextEditingController(
         text: stored['username']?.toString() ?? '');
     final password = TextEditingController(text: bootstrap ? stored['password']?.toString() ?? '' : '');
@@ -1337,6 +1742,11 @@ class WebDavSyncPage extends StatelessWidget {
                                                   service = value;
                                                   clearTest();
                                                 });
+                                                if (selectedGoogleDrive() && switchBlocked()) {
+                                                  final drive = GoogleDriveSync.instance;
+                                                  drive.recordAuthEvent(drive.nextAuthAttempt(), 'provider_switch',
+                                                      'blocked', reason: 'webdav_bound');
+                                                }
                                               })),
                                           const SizedBox(height: 18),
                                           if (Platform.isMacOS && !driveAvailable)
@@ -1753,7 +2163,8 @@ class WebDavSyncPage extends StatelessWidget {
                                   onChanged: (value) =>
                                       setLocal(() => strategy = value),
                                   child: Column(children: [
-                                    for (final value in (sync.canUploadVault ? ['remote', 'local', 'merge'] : ['merge'])) ...[
+                                    for (final value in (sync.canUploadVault
+                                        ? ['remote', 'local', 'merge_remote', 'merge'] : ['merge'])) ...[
                                       RadioListTile<String>(
                                           value: value,
                                           contentPadding: EdgeInsets.zero,
@@ -1800,11 +2211,46 @@ class WebDavSyncPage extends StatelessWidget {
 
   Future<void> _apply(BuildContext context) async {
     final planId = sync.preview['plan_id'];
-    if (planId is! String) return;
-    if (await requireTouchId(context, reason: 'sync.auth.apply') && context.mounted) {
+    if (planId is! String || !sync.canApplyPreview) return;
+    if (await requireTouchId(context, reason: 'sync.auth.apply') && context.mounted &&
+        sync.preview['plan_id'] == planId && sync.canApplyPreview) {
       await sync.apply(planId);
       _showSyncResult(context);
     }
+  }
+
+  Future<void> _showAllConflicts(BuildContext context) async {
+    final planId = sync.preview['plan_id'];
+    if (planId is! String) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialog) => ListenableBuilder(
+        listenable: sync,
+        builder: (context, _) {
+          final active = sync.unlocked && sync.preview['plan_id'] == planId;
+          final conflicts = active ? sync.conflicts : <Map<String, dynamic>>[];
+          return AlertDialog(
+            title: const LText('sync.diff.allConflicts'),
+            content: active
+                ? SizedBox(
+                    width: 680,
+                    height: MediaQuery.sizeOf(context).height * .6,
+                    child: ListView.builder(
+                      itemCount: conflicts.length,
+                      itemBuilder: (context, index) => _conflict(conflicts[index]),
+                    ),
+                  )
+                : LText(sync.unlocked ? 'sync.errors.previewExpired' : 'sync.errors.locked'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const LText('common.close'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _confirmPasswordChange(BuildContext context) async {
@@ -1999,59 +2445,67 @@ class WebDavSyncPage extends StatelessWidget {
     return tr('sync.fields.other');
   }
 
-  Widget _side(
-      Map<String, dynamic> conflict, String side, BuildContext context) {
+  Widget _side(BuildContext context, Map<String, dynamic> conflict, String side) {
     final info = Map<String, dynamic>.from(conflict[side] as Map);
     final selected = sync.decisions[conflict['key']] == side;
-    return Expanded(
-        child: Material(
-            color: selected
-                ? AppColors.primary.withValues(alpha: .08)
-                : AppColors.background,
-            borderRadius: BorderRadius.circular(12),
-            child: InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: sync.busy
-                    ? null
-                    : () => sync.choose(conflict['key'] as String, side),
-                child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(children: [
-                            Icon(
-                                selected
-                                    ? Icons.radio_button_checked
-                                    : Icons.radio_button_off,
-                                size: 18,
-                                color: selected
-                                    ? AppColors.primary
-                                    : AppColors.muted),
-                            const SizedBox(width: 8),
-                            Expanded(child: LText('sync.side.$side'))
-                          ]),
-                          const SizedBox(height: 12),
-                          if (info['deleted'] == true)
-                            const LText('sync.conflict.deleted')
-                          else
-                            Text(
-                                info['title']?.toString() ??
-                                    tr('sync.conflict.untitled'),
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w600)),
-                          const SizedBox(height: 8),
-                          if ((info['partition_name']?.toString() ?? '').isNotEmpty)
-                            Text('${tr('partitions.label')}：${info['partition_name']}'),
-                          LText('sync.conflict.created',
-                              args: {'time': _time(info['created_at_ms'])}),
-                          const SizedBox(height: 6),
-                          LText('sync.conflict.modified',
-                              args: {'time': _time(info['updated_at_ms'])}),
-                        ])))));
+    final account = info['username']?.toString().trim() ?? '';
+    final planId = sync.preview['plan_id'];
+    return Material(
+      color: selected ? AppColors.primary.withValues(alpha: .08) : AppColors.background,
+      borderRadius: BorderRadius.circular(12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: sync.busy ? null : () => sync.choose(conflict['key'] as String, side),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Icon(selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                  size: 18, color: selected ? AppColors.primary : AppColors.muted),
+              const SizedBox(width: 8),
+              Expanded(child: LText('sync.side.$side')),
+            ]),
+            const SizedBox(height: 12),
+            if (info['deleted'] == true)
+              const LText('sync.conflict.deleted')
+            else
+              Text(info['title']?.toString() ?? tr('sync.conflict.untitled'),
+                  style: const TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 8),
+            if (account.isNotEmpty && account != info['title'])
+              Text('${tr('common.account')}：$account'),
+            if ((info['partition_name']?.toString() ?? '').isNotEmpty)
+              Text('${tr('partitions.label')}：${info['partition_name']}'),
+            LText('sync.conflict.created', args: {'time': _time(info['created_at_ms'])}),
+            const SizedBox(height: 6),
+            LText('sync.conflict.modified', args: {'time': _time(info['updated_at_ms'])}),
+          ]),
+        ),
+      ),
+      if (conflict['${side}_has_password'] == true && planId is String)
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+            child: TextButton.icon(
+              onPressed: !sync.unlocked || sync.busy ? null : () => showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (_) => _ConflictPasswordDialog(
+                  sync: sync, planId: planId, conflictKey: conflict['key'] as String, side: side,
+                ),
+              ),
+              icon: const Icon(Icons.visibility_outlined, size: 18),
+              label: LText('sync.conflict.viewPassword.$side'),
+            ),
+          ),
+        ),
+      ]),
+    );
   }
 
-  Widget _conflict(Map<String, dynamic> conflict, BuildContext context) {
+  Widget _conflict(Map<String, dynamic> conflict) {
     final local = conflict['local'] as Map, remote = conflict['remote'] as Map;
     final lt = local['updated_at_ms'], rt = remote['updated_at_ms'];
     final seconds =
@@ -2086,11 +2540,22 @@ class WebDavSyncPage extends StatelessWidget {
               'seconds': seconds % 60
             }),
           const SizedBox(height: 14),
-          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            _side(conflict, 'local', context),
-            const SizedBox(width: 12),
-            _side(conflict, 'remote', context)
-          ]),
+          LayoutBuilder(builder: (context, constraints) {
+            final localSide = _side(context, conflict, 'local');
+            final remoteSide = _side(context, conflict, 'remote');
+            if (constraints.maxWidth < 400) {
+              return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                localSide,
+                const SizedBox(height: 8),
+                remoteSide,
+              ]);
+            }
+            return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(child: localSide),
+              const SizedBox(width: 12),
+              Expanded(child: remoteSide),
+            ]);
+          }),
         ]));
   }
 
@@ -2203,7 +2668,10 @@ class WebDavSyncPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListenableBuilder(
       listenable: sync,
-      builder: (context, _) => ListView(
+      builder: (context, _) {
+        final unresolved = sync.unresolvedConflicts;
+        final nextConflict = unresolved.firstOrNull;
+        return ListView(
               padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
               children: [
                 AppPanel(
@@ -2229,6 +2697,24 @@ class WebDavSyncPage extends StatelessWidget {
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          if (sync.hasPreview) ...[
+                            AppNotice(unresolved.isEmpty ? tr('sync.result.needsReview')
+                                : tr('sync.diff.actionRequired', args: {'count': unresolved.length}), icon: Icons.compare_arrows),
+                            Wrap(spacing: 12, runSpacing: 8, children: [
+                              FilledButton(onPressed: sync.canApplyPreview ? () => sync.interact(() => _apply(context)) : null,
+                                  child: const LText('sync.actions.apply')),
+                              if (sync.conflicts.isNotEmpty)
+                                OutlinedButton(onPressed: () => _showAllConflicts(context),
+                                    child: const LText('sync.diff.allConflicts')),
+                              TextButton(onPressed: sync.busy ? null : sync.cancelPreview,
+                                  child: const LText('sync.actions.cancelPreview')),
+                            ]),
+                            if (nextConflict != null) _conflict(nextConflict),
+                            const SizedBox(height: 16),
+                          ] else if (sync._remoteChangedWhileLocked != null) ...[
+                            AppNotice(tr('sync.status.remoteChangedWhileLocked')),
+                            const SizedBox(height: 16),
+                          ],
                           if (sync.busy && !_uploadingTemplate) ...[
                             const LinearProgressIndicator(),
                             const SizedBox(height: 8),
@@ -2279,10 +2765,6 @@ class WebDavSyncPage extends StatelessWidget {
                               onPressed: !sync.unlocked || sync.busy ? null : () => sync.interact(() => _configure(context)),
                               child: const LText('sync.actions.retestWrites'),
                             )),
-                          ],
-                          if (sync.hasPreview) ...[
-                            const SizedBox(height: 10),
-                            const LText('sync.status.previewPending')
                           ],
                           if (sync.unlocked) ...[
                             const SizedBox(height: 10),
@@ -2496,6 +2978,13 @@ class WebDavSyncPage extends StatelessWidget {
                               'remote': sync.preview['remote_only'],
                               'conflicts': sync.conflicts.length
                             }),
+                            if (sync.preview['lineage_confirmation_required'] == true) ...[
+                              const SizedBox(height: 12),
+                              AppNotice(tr('sync.preview.lineageConfirmation', args: {
+                                'local': sync.preview['local_sequence'] ?? '—',
+                                'remote': sync.preview['remote_sequence'] ?? '—',
+                              })),
+                            ],
                             if ((sync.preview['possible_duplicates'] as num? ??
                                     0) >
                                 0) ...[
@@ -2507,6 +2996,10 @@ class WebDavSyncPage extends StatelessWidget {
                             if (sync.preview['initial'] == true) ...[
                               const SizedBox(height: 10),
                               LText('sync.strategy.${sync.preview['strategy']}')
+                            ],
+                            if (sync.preview['remote_credentials_changed'] == true) ...[
+                              const SizedBox(height: 12),
+                              AppNotice(tr('sync.strategy.remoteCredentialsChanged')),
                             ],
                             if (sync.preview['password_updated'] == true) ...[
                               const SizedBox(height: 12),
@@ -2521,36 +3014,11 @@ class WebDavSyncPage extends StatelessWidget {
                               const LText('sync.preview.remoteEmpty')
                             ],
                             const SizedBox(height: 18),
-                            if (sync.conflicts.length > sync.decisions.length) ...[
-                              LText('sync.diff.unresolved', args: {
-                                'count': sync.conflicts.length - sync.decisions.length,
-                              }),
-                              const SizedBox(height: 10),
-                            ],
                             _diffTable(context),
                             for (final conflict in sync.conflicts.where((conflict) =>
+                                conflict['key'] != nextConflict?['key'] &&
                                 (sync.preview['changes'] as List? ?? []).any((row) => row['key'] == conflict['key'])))
-                              _conflict(conflict, context),
-                            const SizedBox(height: 20),
-                            Wrap(
-                                alignment: WrapAlignment.end,
-                                spacing: 12,
-                                runSpacing: 10,
-                                children: [
-                                  TextButton(
-                                      onPressed:
-                                          sync.busy ? null : sync.cancelPreview,
-                                      child: const LText(
-                                          'sync.actions.cancelPreview')),
-                                  FilledButton(
-                                      onPressed: sync.busy || sync.scopesChanged ||
-                                              sync.decisions.length !=
-                                                  sync.conflicts.length
-                                          ? null
-                                          : () => sync
-                                              .interact(() => _apply(context)),
-                                      child: const LText('sync.actions.apply'))
-                                ]),
+                              _conflict(conflict),
                           ]))
                 ],
                 if (sync.backupPath.isNotEmpty ||
@@ -2575,5 +3043,6 @@ class WebDavSyncPage extends StatelessWidget {
                             ],
                           ]))
                 ],
-              ]));
+              ]);
+      });
 }

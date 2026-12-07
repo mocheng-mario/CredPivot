@@ -209,6 +209,16 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
         restoredPath = restored['target_dir'] as String;
       }
       if (!mounted || epoch != generation) return;
+      Object? driveProbeFailure;
+      if (draft['drive_connection'] case final GoogleDriveConnection session) {
+        try {
+          // 此时快照已经验证并恢复，即使连接探测失败也可以继续离线打开。
+          await GoogleDriveSync.instance.checkPublication(session, restoring: true);
+        } catch (problem) {
+          driveProbeFailure = problem;
+        }
+        if (!mounted || epoch != generation) return;
+      }
       await AgentBridge.vaultOpenDir(restoredPath!);
       if (!mounted || epoch != generation) return;
       if (!await AgentBridge.unlockWithPassword(secret)) {
@@ -221,6 +231,7 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
       if (!mounted || epoch != generation) return;
       setState(() => progress = 'sync.bootstrap.connecting');
       try {
+        if (driveProbeFailure != null) throw driveProbeFailure;
         // 验证成功的主密码授权覆盖本次初始化；传输认证始终使用独立的 WebDAV 密码。
         await native('webdavSave', {...draft, 'verify': true});
         if (!mounted || epoch != generation) return;

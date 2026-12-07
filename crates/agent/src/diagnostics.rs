@@ -80,6 +80,40 @@ pub fn browser_auth_event(event: &'static str, elapsed_ms: u64) {
     log(LogLevel::Info, "browser_auth", &format!("{event}; elapsed_ms={elapsed_ms}"));
 }
 
+pub fn google_drive_auth_event(attempt: u32, stage: &str, outcome: &str, http_status: Option<u16>, reason: Option<&str>) {
+    // 只接受预先定义的阶段和错误类别。Google 返回的描述、请求内容和账户信息不能进入日志。
+    if !matches!(stage, "authorize" | "listener" | "browser" | "callback" | "android_authorize"
+        | "token_exchange" | "token_refresh" | "account" | "folder_list" | "folder_create"
+        | "setup" | "credential_read" | "credential_write" | "connection_save" | "provider_switch"
+        | "publication_probe" | "probe_concurrent_create" | "probe_recreate" | "probe_recreate_control" | "probe_cleanup")
+        || !matches!(outcome, "start" | "ok" | "failed" | "ignored" | "cancelled" | "blocked") {
+        return;
+    }
+    let reason = match reason {
+        Some(value) if matches!(value, "invalid_client" | "invalid_grant" | "unauthorized_client"
+            | "redirect_uri_mismatch" | "access_denied" | "invalid_scope" | "invalid_request"
+            | "invalid_token" | "server_error" | "temporarily_unavailable" | "org_internal"
+            | "admin_policy_enforced" | "disallowed_useragent" | "unsupported_grant_type"
+            | "api_not_enabled" | "insufficient_permissions" | "permission_denied" | "rate_limited"
+            | "storage_quota" | "not_found" | "provider_error" | "state_mismatch" | "invalid_callback"
+            | "missing_code" | "missing_refresh_token" | "invalid_response" | "network" | "timeout"
+            | "vault_locked" | "not_configured" | "busy" | "cancelled" | "user_cancelled"
+            | "listener_closed" | "dialog_closed"
+            | "keychain" | "webdav_bound" | "account_mismatch" | "folder_missing"
+            | "configuration" | "auth_required" | "unexpected_error" | "concurrent_create"
+            | "deleted_id_reusable" | "deleted_id_rejected" | "probe_inconclusive" | "probe_cleanup"
+            | "bad_request" | "invalid_argument" | "already_exists") => value,
+        Some(_) => "other",
+        None => "-",
+    };
+    let status = http_status.filter(|status| (100..=599).contains(status))
+        .map_or_else(|| "-".into(), |status| status.to_string());
+    let level = if matches!(outcome, "failed" | "blocked") { LogLevel::Warn } else { LogLevel::Info };
+    log(level, "google_drive_auth", &format!(
+        "attempt={attempt}; stage={stage}; outcome={outcome}; http_status={status}; reason={reason}"
+    ));
+}
+
 /// 浏览器通行密钥诊断只接受请求标识和有界的 WebAuthn 元数据。
 pub fn browser_passkey_event(
     request_id: &str, kind: &str, rp_id: &str, mediation: &str, stage: &str, reason: &str,
@@ -125,7 +159,8 @@ pub fn browser_passkey_event(
 pub fn webdav_error(operation: u32, phase: u32, directory: u32, status: u32, reason: u32) {
     let operation = match operation {
         1 => "test", 2 => "save", 3 => "read", 4 => "publish", 5 => "probe",
-        6 => "cleanup", 7 => "bootstrap_read", 8 => "settings", 9 => "remove", _ => "other",
+        6 => "cleanup", 7 => "bootstrap_read", 8 => "settings", 9 => "remove", 10 => "storage",
+        _ => "other",
     };
     let phase = match phase {
         1 => "directory_propfind", 2 => "directory_mkcol", 3 => "directory_xml",

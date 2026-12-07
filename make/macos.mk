@@ -2,10 +2,13 @@
 
 export CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID
 export CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET
+MACOS_GOOGLE_DRIVE_CONFIG ?= $(HOME)/.config/credpivot/google-drive.env
 
 define build-macos-flutter
 	@set -e; cd "$(MACOS_APP_DIR)"; set -- $(1); \
-	if [ -n "$${CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID:-}" ]; then \
+	if [ -f "$(MACOS_GOOGLE_DRIVE_CONFIG)" ]; then \
+		set -- "$$@" "--dart-define-from-file=$(MACOS_GOOGLE_DRIVE_CONFIG)"; \
+	elif [ -n "$${CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID:-}" ]; then \
 		set -- "$$@" "--dart-define=CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID=$$CREDPIVOT_GOOGLE_DRIVE_CLIENT_ID"; \
 		if [ -n "$${CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET:-}" ]; then \
 			set -- "$$@" "--dart-define=CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET=$$CREDPIVOT_GOOGLE_DRIVE_CLIENT_SECRET"; \

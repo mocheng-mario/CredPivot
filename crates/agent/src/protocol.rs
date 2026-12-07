@@ -18,6 +18,13 @@ pub struct BrowserSession {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncConflictSide {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct AndroidSaveVault {
     pub id: uuid::Uuid,
     pub path: std::path::PathBuf,
@@ -56,12 +63,14 @@ pub enum AgentRequest {
     SyncPrepare {
         location: String,
         #[serde(default)] download_only: bool,
+        #[serde(default)] legacy_head: bool,
         #[serde(default)] head: Option<credpivot_core::sync::Head>,
         #[serde(default)] remote_ovb: Option<String>,
         #[serde(default)] strategy: Option<String>,
         #[serde(default)] remote_password: String,
     },
     SyncResolve { plan_id: String, decisions: std::collections::BTreeMap<String,String> },
+    SyncConflictPassword { plan_id: String, key: String, side: SyncConflictSide, password: String },
     SyncPreviewPage { plan_id: String, offset: usize, limit: usize },
     SyncApply { plan_id: String, #[serde(default)] host_name: String },
     SyncPublishAuthorize {
@@ -417,6 +426,13 @@ pub enum AgentRequest {
         file: Option<String>,
     },
     DiagnosticLogSetLevel { level: crate::diagnostics::LogLevel },
+    DiagnosticGoogleDriveAuth {
+        attempt: u32,
+        stage: String,
+        outcome: String,
+        http_status: Option<u16>,
+        reason: Option<String>,
+    },
 }
 
 impl AgentRequest {
@@ -451,6 +467,7 @@ impl AgentRequest {
             Self::SyncCancel => "sync_cancel",
             Self::SyncPrepare { .. } => "sync_prepare",
             Self::SyncResolve { .. } => "sync_resolve",
+            Self::SyncConflictPassword { .. } => "sync_conflict_password",
             Self::SyncPreviewPage { .. } => "sync_preview_page",
             Self::SyncApply { .. } => "sync_apply",
             Self::SyncPublishAuthorize { .. } => "sync_publish_authorize",
@@ -569,6 +586,7 @@ impl AgentRequest {
             Self::VaultImportJson { .. } => "vault_import_json",
             Self::DiagnosticLogTail { .. } => "diagnostic_log_tail",
             Self::DiagnosticLogSetLevel { .. } => "diagnostic_log_set_level",
+            Self::DiagnosticGoogleDriveAuth { .. } => "diagnostic_google_drive_auth",
         }
     }
 }

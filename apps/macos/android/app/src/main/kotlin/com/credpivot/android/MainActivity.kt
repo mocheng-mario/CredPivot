@@ -28,14 +28,19 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URL
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.HttpsURLConnection
 
 class MainActivity : FlutterActivity() {
     private val uiOwner = UUID.randomUUID().toString()
     private val worker = Executors.newSingleThreadExecutor()
+    private val remoteVersionWorker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val epoch = AtomicLong()
     private lateinit var channel: MethodChannel
@@ -69,10 +74,10 @@ class MainActivity : FlutterActivity() {
         channel.setMethodCallHandler(::handle)
     }
 
-    private fun work(result: MethodChannel.Result, action: () -> Any?) {
+    private fun work(result: MethodChannel.Result, executor: ExecutorService = worker, action: () -> Any?) {
         if (bridgeDestroyed) { result.error("closed", "当前窗口已关闭", null); return }
         val generation = epoch.get()
-        worker.execute {
+        executor.execute {
             try {
                 if (generation != epoch.get() || bridgeDestroyed) throw AgentFailure("locked", "保险库会话已结束")
                 NativeAgent.claimUiSession(uiOwner)
@@ -94,6 +99,70 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun status(): JSONObject = verification.describeStatus(NativeAgent.call("status"))
+
+    private fun webdavVersionConfig(location: String): JSONObject? {
+        val app = NativeAgent.call("app_settings_get")
+        if (!app.optBoolean("vault_exists") || app.optString("warning").isNotEmpty()) return null
+        val config = app.optJSONObject("settings")?.optJSONObject("webdav") ?: return null
+        if (config.optString("location") != location || !config.optBoolean("automatic")) return null
+        val policy = NativeAgent.call("sync_policy_get", "location" to location)
+        return config.takeIf { policy.optJSONObject("policy")?.optJSONObject("vault")?.optBoolean("download") == true }
+    }
+
+    private fun webdavRemoteVersion(location: String): Map<String, String>? {
+        val config = webdavVersionConfig(location) ?: return null
+        val rootValue = config.getString("root")
+        val root = URL(rootValue)
+        if (root.protocol != "https" || root.host.isEmpty() || root.userInfo != null ||
+            root.query != null || root.ref != null || !root.path.endsWith('/')) return null
+        val username = config.getString("username")
+        val password = secure.read("webdav-$location") ?: return null
+        val connection = try {
+            val auth = "$username:".toByteArray(Charsets.UTF_8) + password
+            try {
+                (URL(root, "head.json").openConnection() as HttpsURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                    setRequestProperty("Authorization", "Basic ${android.util.Base64.encodeToString(auth, android.util.Base64.NO_WRAP)}")
+                }
+            } finally { auth.fill(0) }
+        } finally { password.fill(0) }
+        try {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+            val status = connection.responseCode
+            if (status == 429) {
+                val delay = (connection.getHeaderField("Retry-After")?.toIntOrNull() ?: 120).coerceIn(60, 86400)
+                throw AgentFailure("sync.errors.rateLimited", "sync.errors.rateLimited", mapOf("retry_after" to delay))
+            }
+            if (status != 200) return null
+            val bytes = connection.inputStream.use { input ->
+                val response = ByteArrayOutputStream()
+                val buffer = ByteArray(4096)
+                while (true) {
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline || Thread.currentThread().isInterrupted) return null
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (response.size() + count > 64 * 1024) return null
+                    response.write(buffer, 0, count)
+                }
+                response.toByteArray()
+            }
+            val head = JSONObject(bytes.toString(Charsets.UTF_8))
+            if (head.optString("format") != "credpivot-sync" || head.optInt("version") !in 1..3) return null
+            if (head.has("lineage")) {
+                val sequence = head.optJSONObject("lineage")?.optLong("sequence") ?: return null
+                if (sequence !in 1L..9_007_199_254_740_991L) return null
+            }
+            val revision = head.getString("revision")
+            if (!UUID.fromString(revision).toString().equals(revision, ignoreCase = true)) return null
+            val current = webdavVersionConfig(location) ?: return null
+            if (current.optString("root") != rootValue || current.optString("username") != username) return null
+            return mapOf("location" to location, "revision" to revision)
+        } finally { connection.disconnect() }
+    }
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
         when {
@@ -211,6 +280,10 @@ class MainActivity : FlutterActivity() {
             call.method == "copyConcealed" -> copySecret(call, result)
             call.method == "isMainWindowForeground" -> result.success(hasWindowFocus())
             call.method == "residentMemoryBytes" -> result.success(android.os.Debug.getPss().toLong() * 1024)
+            call.method == "webdavReadRemoteVersion" -> work(result, remoteVersionWorker) {
+                val location = call.argument<String>("location") ?: return@work null
+                webdavRemoteVersion(location)
+            }
             call.method == "androidSecureRead" || call.method == "androidSecureReadForSyncCheck" -> work(result) {
                 val location = call.arguments as String
                 if (call.method == "androidSecureReadForSyncCheck") {
@@ -595,6 +668,7 @@ class MainActivity : FlutterActivity() {
         }
         verification.cancelAuthentication()
         if (::channel.isInitialized) channel.setMethodCallHandler(null)
+        remoteVersionWorker.shutdownNow()
         worker.shutdown()
         super.onDestroy()
     }

@@ -173,9 +173,28 @@ pub struct Head {
     pub generation: String,
     pub revision: String,
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<HeadLineage>,
     pub snapshot: String,
     pub sha256: String,
     pub mac: String,
+}
+
+const RECENT_REVISIONS: usize = 32;
+const MAX_SYNC_SEQUENCE: u64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HeadLineage {
+    pub sequence: u64,
+    recent: Vec<RecentRevision>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct RecentRevision {
+    sequence: u64,
+    revision: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -306,6 +325,8 @@ pub struct DriveUpload {
     pub slot: String,
     pub snapshot_id: String,
     pub next_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_id: Option<String>,
 }
 
 pub struct Plan {
@@ -333,6 +354,9 @@ pub struct Plan {
     pub preserve_previous: bool,
     pub password_updated: bool,
     pub independent_password_confirmed: bool,
+    pub lineage_confirmation_required: bool,
+    pub legacy_empty_head: bool,
+    local_sequence: Option<u64>,
     generation: String,
 }
 
@@ -1131,6 +1155,24 @@ pub fn validate_head(head: &Head) -> Result<()> {
     {
         return Err(invalid());
     }
+    if let Some(lineage) = &head.lineage {
+        let sequence = lineage.sequence;
+        if sequence == 0 || sequence > MAX_SYNC_SEQUENCE
+            || lineage.recent.len() as u64 != (sequence - 1).min(RECENT_REVISIONS as u64)
+            || lineage.recent.last().map(|entry| &entry.revision) != head.parent.as_ref()
+        {
+            return Err(invalid());
+        }
+        let first = sequence - lineage.recent.len() as u64;
+        let mut revisions = BTreeSet::from([head.revision.as_str()]);
+        for (index, entry) in lineage.recent.iter().enumerate() {
+            if entry.sequence != first + index as u64 || Uuid::parse_str(&entry.revision).is_err()
+                || !revisions.insert(entry.revision.as_str())
+            {
+                return Err(invalid());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1161,8 +1203,14 @@ fn decode_remote(
             &header.vault_id.to_string(),
             crate::FORMAT_MAJOR,
             password.as_bytes(),
-        )?;
-        decrypt(&vmk)?
+        ).map_err(|error| match error {
+            CoreError::Auth => CoreError::format("sync.errors.remotePasswordRejected"),
+            other => other,
+        })?;
+        decrypt(&vmk).map_err(|error| match error {
+            CoreError::Auth => CoreError::format("sync.errors.integrity"),
+            other => other,
+        })?
     } else if let Ok(plain) = decrypt(&vmk) {
         plain
     } else if let Some(previous) = previous {
@@ -1269,9 +1317,6 @@ pub fn check_compatibility(
         .map_err(|_| invalid())?;
     if current {
         check_remote_head_progress(conn, state.head.as_ref(), head, pending.as_ref())?;
-        if state.head.as_ref().is_some_and(|known| known.revision == head.revision && known != head) {
-            return Err(CoreError::format("sync.errors.integrity"));
-        }
     }
     Ok((schema_version, pending.map(|pending| pending == *head)))
 }
@@ -1282,6 +1327,17 @@ fn check_remote_head_progress(conn: &Connection, previous: Option<&Head>, remote
         return Err(CoreError::format("sync.errors.knownOldVersion"));
     }
     if let Some(previous) = previous {
+        if previous.revision == remote.revision && previous != remote {
+            return Err(CoreError::format("sync.errors.integrity"));
+        }
+        if previous.lineage.is_some() && remote.lineage.is_none() {
+            return Err(CoreError::format("sync.errors.knownOldVersion"));
+        }
+        if let (Some(previous), Some(remote)) = (&previous.lineage, &remote.lineage) {
+            if remote.sequence < previous.sequence {
+                return Err(CoreError::format("sync.errors.knownOldVersion"));
+            }
+        }
         if remote.revision != previous.revision && previous.parent.as_ref() == Some(&remote.revision) {
             return Err(CoreError::format("sync.errors.knownOldVersion"));
         }
@@ -1290,6 +1346,35 @@ fn check_remote_head_progress(conn: &Connection, previous: Option<&Head>, remote
         }
     }
     Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum LineageRelation {
+    Confirmed,
+    Diverged,
+    Unconfirmed,
+}
+
+fn compare_lineage(known: &Head, remote: &Head) -> LineageRelation {
+    if known.revision == remote.revision {
+        return if known == remote { LineageRelation::Confirmed } else { LineageRelation::Diverged };
+    }
+    let (Some(known_lineage), Some(remote_lineage)) = (&known.lineage, &remote.lineage) else {
+        // 已存在的旧入口沿用原格式，经认证的直接父版本仍可作为合并基准。
+        return if remote.parent.as_ref() == Some(&known.revision) {
+            LineageRelation::Confirmed
+        } else {
+            LineageRelation::Unconfirmed
+        };
+    };
+    if known_lineage.sequence >= remote_lineage.sequence {
+        return LineageRelation::Diverged;
+    }
+    match remote_lineage.recent.iter().find(|entry| entry.sequence == known_lineage.sequence) {
+        Some(entry) if entry.revision == known.revision => LineageRelation::Confirmed,
+        Some(_) => LineageRelation::Diverged,
+        None => LineageRelation::Unconfirmed,
+    }
 }
 
 pub fn prepare(
@@ -1312,9 +1397,10 @@ pub fn prepare(
         return Err(CoreError::format("sync.errors.initialRequired"));
     }
     let strategy = strategy.unwrap_or("merge");
-    if !["local", "remote", "merge"].contains(&strategy) {
+    if !["local", "remote", "merge", "merge_remote"].contains(&strategy) {
         return Err(invalid());
     }
+    let use_remote_control = matches!(strategy, "remote" | "merge_remote");
     let local = capture(conn)?;
     let previous = state
         .as_ref()
@@ -1351,7 +1437,7 @@ pub fn prepare(
                 if state.as_ref().is_some_and(|state| state.location == location && state.head.is_some()) {
                     return Err(CoreError::format("sync.errors.passwordUseNormalSync"));
                 }
-                if strategy != "remote" && config.control_revision <= remote_config.control_revision {
+                if !use_remote_control && config.control_revision <= remote_config.control_revision {
                     return Err(CoreError::format(if config.control_revision < remote_config.control_revision {
                         "sync.errors.controlRollback"
                     } else { "sync.errors.controlConflict" }));
@@ -1434,6 +1520,13 @@ pub fn prepare(
         .as_ref()
         .map(|(e, _, _)| e.document.clone())
         .unwrap_or_default();
+    // 发布确认丢失后，只有经认证的后继记录证明待发布版本已生效，才能把它当作合并基准。
+    let observed_pending = pending.as_ref().filter(|pending| {
+        !initial && head.as_ref().is_some_and(|remote| {
+            pending.head.generation == remote.generation
+                && compare_lineage(&pending.head, remote) == LineageRelation::Confirmed
+        })
+    });
     let (result, mut conflicts) = match strategy {
         "remote" if remote.is_none() => return Err(CoreError::format("sync.errors.remoteEmpty")),
         "remote" => (remote_doc.clone(), vec![]),
@@ -1442,17 +1535,40 @@ pub fn prepare(
             if initial {
                 None
             } else {
-                state.as_ref().map(|s| &s.baseline)
+                observed_pending.map(|pending| &pending.document)
+                    .or_else(|| state.as_ref().map(|s| &s.baseline))
             },
             &local,
             &remote_doc,
         ),
     };
-    if strategy == "merge" {
+    let known = observed_pending.map(|pending| &pending.head)
+        .or_else(|| state.as_ref().and_then(|state| state.head.as_ref()));
+    let local_sequence = known.and_then(|head| head.lineage.as_ref()).map(|lineage| lineage.sequence);
+    let mut lineage_confirmation_required = false;
+    if !initial {
+        if let (Some(known), Some(remote)) = (known, head.as_ref()) {
+            let relation = compare_lineage(known, remote);
+            lineage_confirmation_required = relation == LineageRelation::Diverged;
+            if relation != LineageRelation::Confirmed {
+                let mut needs_choice: BTreeSet<_> = conflicts.into_iter().collect();
+                for (key, record) in local.records.iter().chain(remote_doc.records.iter()) {
+                    if !same(Some(record), result.records.get(key)) {
+                        needs_choice.insert(key.clone());
+                    }
+                }
+                conflicts = needs_choice.into_iter().collect();
+                lineage_confirmation_required |= !conflicts.is_empty()
+                    || pending.as_ref().is_some_and(|pending| pending.head != *remote);
+            }
+        }
+    }
+    if matches!(strategy, "merge" | "merge_remote") {
         related_conflicts(&local, &remote_doc, &result, &mut conflicts);
     }
-    let (target_config, target_vmk) = if strategy == "remote" || password_updated {
-        let (_, remote_config, key) = remote.as_ref().ok_or_else(invalid)?;
+    let (target_config, target_vmk) = if use_remote_control || password_updated {
+        let (_, remote_config, key) = remote.as_ref()
+            .ok_or_else(|| CoreError::format("sync.errors.remoteEmpty"))?;
         if control_hash(remote_config)? != control_hash(config)? {
             if remote_password.is_empty() {
                 return Err(CoreError::format("sync.errors.remotePassword"));
@@ -1473,12 +1589,15 @@ pub fn prepare(
         .transpose()?;
     let remote_control_config = remote.as_ref().map(|(_, config, _)| config.clone());
     // 重试发布时也要保留首次接入/冲突处理的保护标记，不能因本地已应用而丢失。
-    let preserve_previous = initial || !conflicts.is_empty()
+    let preserve_previous = initial || lineage_confirmation_required || !conflicts.is_empty()
         || control_hash(&target_config)? != control_hash(config)?
         || remote_control_hash.as_deref() != Some(control_hash(&target_config)?.as_str())
         || pending.as_ref().is_some_and(|p| p.preserve_previous);
     let generation = if initial {
-        if strategy == "remote" {
+        if use_remote_control || remote.as_ref().is_some_and(|(_, remote_config, key)| {
+            &**key == vmk && remote_config.vault_id == config.vault_id
+                && control_hash(remote_config).ok().as_deref() == Some(current_hash.as_str())
+        }) {
             // 重新接入采用所选远端的代际，不能继承上一次未完成发布的任务。
             head.as_ref().ok_or_else(invalid)?.generation.clone()
         } else {
@@ -1516,6 +1635,9 @@ pub fn prepare(
         preserve_previous,
         password_updated,
         independent_password_confirmed,
+        lineage_confirmation_required,
+        legacy_empty_head: false,
+        local_sequence,
     })
 }
 
@@ -1561,12 +1683,20 @@ impl Plan {
         let conflicts: Vec<_> = self.conflicts.iter().map(|key| {
             let l=self.local.records.get(key); let r=self.remote.records.get(key);
             json!({"key":key,"local":document_metadata(&self.local,key),
-                "remote":document_metadata(&self.remote,key),"changed_fields":changed_fields(l,r)})
+                "remote":document_metadata(&self.remote,key),"changed_fields":changed_fields(l,r),
+                "local_has_password":self.conflict_password(key, false).is_some(),
+                "remote_has_password":self.conflict_password(key, true).is_some()})
         }).collect();
         let page = self.preview_changes(0, 20);
         json!({"plan_id":self.id,"initial":self.initial,"strategy":self.strategy,"local_count":self.local.records.len(),
+            "remote_credentials_changed":self.initial && self.remote_head.is_some()
+                && !matches!(self.strategy.as_str(), "remote" | "merge_remote")
+                && control_hash(&self.target_config).ok().as_deref() != self.remote_control_hash.as_deref(),
             "password_updated":self.password_updated,"control_revision":self.target_config.control_revision,
             "independent_password_confirmed":self.independent_password_confirmed,
+            "lineage_confirmation_required":self.lineage_confirmation_required,
+            "local_sequence":self.local_sequence,
+            "remote_sequence":self.remote_head.as_ref().and_then(|head| head.lineage.as_ref()).map(|lineage| lineage.sequence),
             "remote_host_name":self.remote_host_name,
             "download_only":self.download_only,
             "remote_count":self.remote.records.len(),"result_count":self.result.records.len(),"conflicts":conflicts,
@@ -1575,6 +1705,18 @@ impl Plan {
             "possible_duplicates":possible_duplicates(&self.result),
             "local_only":self.local.records.keys().filter(|k|!self.remote.records.contains_key(*k)).count(),
             "remote_only":self.remote.records.keys().filter(|k|!self.local.records.contains_key(*k)).count()})
+    }
+
+    pub fn conflict_password(&self, key: &str, remote: bool) -> Option<&str> {
+        let document = if remote { &self.remote } else { &self.local };
+        let record = document.records.get(key)?;
+        let password = if let Some(login) = record.tables.get("login_credentials").and_then(|rows| rows.first()) {
+            login["secret"].as_str()
+        } else {
+            let profile = record.tables.get("server_login_profiles")?.first()?;
+            profile["manual_secret"].as_str()
+        }?;
+        (!password.is_empty()).then_some(password)
     }
     pub fn resolve(&mut self, decisions: BTreeMap<String, String>) -> Result<()> {
         if decisions.keys().any(|k| !self.conflicts.contains(k))
@@ -1600,7 +1742,7 @@ impl Plan {
                 );
             }
         }
-        if self.strategy == "merge" {
+        if matches!(self.strategy.as_str(), "merge" | "merge_remote") {
             // 用户选择的另一端版本可能引入新的依赖；把缺失目标加入下一轮确认。
             related_conflicts(&self.local, &self.remote, &self.result, &mut self.conflicts);
         }
@@ -1706,7 +1848,7 @@ impl Plan {
                 .is_some_and(|h| h.vault_id == self.target_config.vault_id)
             && self.previous_remote_vmk.is_none()
             && self.remote_control_hash.as_deref() == Some(control_hash(&self.target_config)?.as_str())
-            && (!self.initial || self.strategy == "remote"));
+            && (!self.initial || matches!(self.strategy.as_str(), "remote" | "merge_remote" | "merge")));
         Ok(())
     }
     pub fn changes_local(&self) -> bool {
@@ -1717,6 +1859,22 @@ impl Plan {
         let generation = self.generation.clone();
         let revision = Uuid::new_v4().to_string();
         let parent = self.remote_head.as_ref().map(|h| h.revision.clone());
+        let lineage = if let Some(previous) = &self.remote_head {
+            previous.lineage.as_ref().map(|previous_lineage| {
+                let sequence = previous_lineage.sequence + 1;
+                if sequence > MAX_SYNC_SEQUENCE {
+                    return Err(CoreError::limit("sync revision"));
+                }
+                let mut recent = previous_lineage.recent.clone();
+                if recent.len() == RECENT_REVISIONS {
+                    recent.remove(0);
+                }
+                recent.push(RecentRevision { sequence: previous_lineage.sequence, revision: previous.revision.clone() });
+                Ok(HeadLineage { sequence, recent })
+            }).transpose()?
+        } else {
+            (!self.legacy_empty_head).then_some(HeadLineage { sequence: 1, recent: Vec::new() })
+        };
         let mut document = self.result.clone();
         normalize_legacy_ssh_details(&mut document)?;
         // 只有包含 PRF 密钥的快照才需要阻止旧客户端读取或覆盖。
@@ -1750,6 +1908,7 @@ impl Plan {
             generation,
             revision,
             parent,
+            lineage,
             snapshot: format!(
                 "snapshots/credpivot_{}_{}.ovb",
                 archive_time(),
@@ -2186,15 +2345,17 @@ pub fn authorize_publish(conn: &Connection, config: &CpvcConfig, location: &str,
 pub fn remember_drive_upload(conn: &Connection, upload: &DriveUpload) -> Result<()> {
     let valid_id = |id: &str| !id.is_empty() && id.len() <= 128
         && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
-    if !valid_id(&upload.slot) || !valid_id(&upload.snapshot_id) || !valid_id(&upload.next_id)
-        || upload.slot == upload.snapshot_id || upload.slot == upload.next_id || upload.snapshot_id == upload.next_id {
+    let ids = [Some(upload.slot.as_str()), Some(upload.snapshot_id.as_str()), Some(upload.next_id.as_str()), upload.metadata_id.as_deref()];
+    let ids: Vec<_> = ids.into_iter().flatten().collect();
+    if ids.iter().any(|id| !valid_id(id)) || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
         return Err(invalid());
     }
     // 发布授权与这个写入由 Agent 在同一个保险库锁内处理。一个 head 始终对应同一次上传。
     let updated = conn.execute(
         "UPDATE sync_state SET value=json_set(value,'$.drive_upload',json(?1))
          WHERE key='pending' AND (json_extract(value,'$.drive_upload') IS NULL
-           OR json_extract(value,'$.drive_upload')=json(?1))",
+           OR json_extract(value,'$.drive_upload')=json(?1))
+           AND (json_type(value,'$.head.lineage') IS NULL OR json_extract(?1,'$.metadata_id') IS NOT NULL)",
         [serde_json::to_string(upload).map_err(|_| invalid())?],
     )?;
     if updated != 1 { return Err(CoreError::Conflict); }
