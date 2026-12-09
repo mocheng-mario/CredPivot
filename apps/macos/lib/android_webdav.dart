@@ -217,41 +217,61 @@ class AndroidWebDav {
         'policy': await _scopePolicy(draft), 'credential': await _hash(utf8.encode(password)),
       }))));
 
+  String _agentFailureCode(AgentException error) {
+    if (error.message.startsWith('sync.')) return error.message;
+    if (error.code.startsWith('sync.')) return error.code;
+    if (error.code == 'locked') return 'sync.errors.locked';
+    return error.message.isNotEmpty ? error.message : error.code;
+  }
+
   Future<_DavReply> _request(Map<String, dynamic> config, String path, int epoch,
       {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024 * 1024,
-      Map<String, dynamic>? publishing, Uri? listingPage}) async {
+      Map<String, dynamic>? publishing, Uri? listingPage, bool lockCommit = false}) async {
     final location = config['location'] as String;
     final compatibilityLocation = config['_compatibility_only'] == true ? location : null;
-    if ((_bootstrapRead || compatibilityLocation != null) && method != 'GET') _fail('sync.errors.operation');
+    late final Uri root;
+    late final Uri uri;
+    late final String password;
+    late final HttpClient client;
     final writing = !['GET', 'HEAD', 'PROPFIND'].contains(method);
-    if (!await _scopeAllowed(config, writing: writing)) _fail('sync.policy.disabled');
-    await _check(epoch, publishing: publishing, compatibilityLocation: compatibilityLocation);
-    if (writing) {
-      await _loadProbeJournal();
-      final pendingMove = config['_pending_move'] == true &&
-          ((method == 'MKCOL' && path == '$_pendingDeleteDirectory/') ||
-           (method == 'MOVE' && _storageRole(path) == 'pending' &&
-            headers['Destination'] == Uri.parse(config['root'] as String).resolve('$_pendingDeleteDirectory/${path.split('/').last}').toString() &&
-            headers['Overwrite'] == 'F'));
-      if (_blockedWrites.contains(location) && config['_manual_probe'] != true && !pendingMove) _fail('sync.errors.probeMatchConcurrent');
+    try {
+      if ((_bootstrapRead || compatibilityLocation != null) && method != 'GET') _fail('sync.errors.operation');
+      if (!await _scopeAllowed(config, writing: writing && config['_lock_release'] != true)) _fail('sync.policy.disabled');
+      await _check(epoch, publishing: publishing, compatibilityLocation: compatibilityLocation);
+      if (writing && config['_lock_protocol'] != true && config['_nutstore_locked_publish'] != true) {
+        await _loadProbeJournal();
+        if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
+      }
+      final retry = _retryAfter[location];
+      if (retry != null && DateTime.now().isBefore(retry)) {
+        throw PlatformException(code: 'sync.errors.rateLimited', message: tr('sync.errors.rateLimited'),
+          details: {'retry_after': retry.difference(DateTime.now()).inSeconds + 1});
+      }
+      root = Uri.parse(config['root'] as String);
+      uri = Uri.parse(config['root'] as String).resolve(path);
+      if (path.startsWith('/') || path.contains(':') || path.contains('\\') || path.split('/').any((s) => s == '.' || s == '..') ||
+          uri.origin != root.origin || !uri.path.startsWith(root.path) || uri.hasQuery || uri.hasFragment) { _fail('sync.errors.requestPath'); }
+      if (listingPage != null && (method != 'PROPFIND' || headers['Depth'] != '1' ||
+          listingPage.origin != uri.origin || listingPage.path != uri.path || listingPage.userInfo.isNotEmpty ||
+          listingPage.hasFragment || listingPage.toString().length > 8192)) _fail('sync.cleanup.incomplete');
+      password = await _password(config);
+      if (lockCommit && epoch != _epoch) _fail(_cancellationKey);
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
+    } on PlatformException catch (error) {
+      if (lockCommit) throw _HeadNotSent(error.code);
+      rethrow;
+    } on AgentException catch (error) {
+      if (lockCommit) throw _HeadNotSent(_agentFailureCode(error));
+      rethrow;
+    } catch (_) {
+      if (lockCommit) throw _HeadNotSent('sync.errors.operation');
+      rethrow;
     }
-    final retry = _retryAfter[location];
-    if (retry != null && DateTime.now().isBefore(retry)) {
-      throw PlatformException(code: 'sync.errors.rateLimited', message: tr('sync.errors.rateLimited'),
-        details: {'retry_after': retry.difference(DateTime.now()).inSeconds + 1});
-    }
-    final root = Uri.parse(config['root'] as String), uri = Uri.parse(config['root'] as String).resolve(path);
-    if (path.startsWith('/') || path.contains(':') || path.contains('\\') || path.split('/').any((s) => s == '.' || s == '..') ||
-        uri.origin != root.origin || !uri.path.startsWith(root.path) || uri.hasQuery || uri.hasFragment) { _fail('sync.errors.requestPath'); }
-    if (listingPage != null && (method != 'PROPFIND' || headers['Depth'] != '1' ||
-        listingPage.origin != uri.origin || listingPage.path != uri.path || listingPage.userInfo.isNotEmpty ||
-        listingPage.hasFragment || listingPage.toString().length > 8192)) _fail('sync.cleanup.incomplete');
-    final password = await _password(config);
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
     _clients.add(client);
     try {
       final reply = await (() async {
         final request = await client.openUrl(method, listingPage ?? uri);
+        if (lockCommit && epoch != _epoch) throw _HeadNotSent(_cancellationKey);
         request.followRedirects = false;
         request.headers.set('Authorization', 'Basic ${base64Encode(utf8.encode('${config['username']}:$password'))}');
         request.headers.set('User-Agent', 'CredPivot/1');
@@ -315,7 +335,7 @@ class AndroidWebDav {
   }
 
   Future<void> _directory(Map<String, dynamic> config, String path, int epoch,
-      {bool create = true, String directory = 'target'}) async {
+      {bool create = true, bool allowMissing = false, String directory = 'target'}) async {
     var phase = 'read', reason = 'transport';
     int? status;
     Future<_DavReply> read() => _request(config, path, epoch, method: 'PROPFIND',
@@ -324,6 +344,7 @@ class AndroidWebDav {
     try {
       var reply = await read();
       status = reply.status;
+      if (status == 404 && allowMissing) return;
       if (status == 404 && create) {
         phase = 'create'; status = null;
         reply = await _request(config, path, epoch, method: 'MKCOL', limit: 1024);
@@ -382,6 +403,10 @@ class AndroidWebDav {
       _request(config, source, epoch, method: 'MOVE', headers: {'Destination': Uri.parse(config['root'] as String).resolve(target).toString(), 'Overwrite': 'F'}, limit: 1024,
         publishing: publishing);
   bool _rejects(Map<String, dynamic> config, int status) => status == 412 || (config['provider'] == 'nutstore' && status == 409);
+  static final _revisionPattern = RegExp(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$');
+  String _publishStage(String revision) => '.credpivot-publish-$revision.json';
+  bool _isPublishStage(String path) => path.startsWith('.credpivot-publish-') && path.endsWith('.json') &&
+      _revisionPattern.hasMatch(path.substring('.credpivot-publish-'.length, path.length - '.json'.length));
   bool _same(List<int> a, List<int> b) => a.length == b.length && List.generate(a.length, (i) => a[i] == b[i]).every((v) => v);
 
   Future<bool> _cleanupTestDirectory(Map<String, dynamic> config, String name, int epoch) async {
@@ -424,18 +449,22 @@ class AndroidWebDav {
     return [200, 204, 404].contains(deleted.status) && await listing('') == null;
   }
 
-  Future<void> _probe(Map<String, dynamic> configuration, int epoch, List<Map<String, dynamic>> checks, {bool cache = true}) async {
-    var config = configuration;
-    final location = config['location'] as String;
-    await _loadProbeJournal();
-    if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
-    void passed(String key, [List<int> statuses = const []]) => checks.add({'key': key, 'passed': true, 'statuses': statuses});
+  Future<void> _ensureTargetDirectory(Map<String, dynamic> config, int epoch) async {
     final base = {...config, 'root': config['server_url']};
     await _directory(base, '', epoch, create: false, directory: 'endpoint');
     var prefix = '';
     for (final part in (config['directory'] as String).split('/').where((s) => s.isNotEmpty)) {
       prefix += '${Uri.encodeComponent(part)}/'; await _directory(base, prefix, epoch);
     }
+  }
+
+  Future<void> _probe(Map<String, dynamic> configuration, int epoch, List<Map<String, dynamic>> checks, {bool cache = true}) async {
+    var config = configuration;
+    final location = config['location'] as String;
+    await _loadProbeJournal();
+    if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
+    void passed(String key, [List<int> statuses = const []]) => checks.add({'key': key, 'passed': true, 'statuses': statuses});
+    await _ensureTargetDirectory(config, epoch);
     passed('directory');
     final pending = _pendingTestDirectories.putIfAbsent(config['location'] as String, () => <String>{});
     for (final name in pending.toList().take(8)) {
@@ -582,8 +611,9 @@ class AndroidWebDav {
   }
 
   Future<Map<String, dynamic>> _read(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
-    final readOnly = config['_compatibility_only'] == true || _bootstrapRead || !await _probeJournalReadable() ||
-        _blockedWrites.contains(config['location']) || !await _scopeAllowed(config, writing: true);
+    final readOnly = _usesNutstoreCleanup(config) || config['_compatibility_only'] == true || _bootstrapRead || !await _probeJournalReadable() ||
+        _blockedWrites.contains(config['location']) ||
+        !await _scopeAllowed(config, writing: true);
     for (var attempt = 0; attempt < 3; attempt++) {
       final current = await _currentCommit(config, epoch);
       if (current == null) {
@@ -620,18 +650,149 @@ class AndroidWebDav {
         _fail('sync.errors.vaultDirectoryNotEmpty');
       }
     }
+    final nutstore = _usesNutstoreCleanup(config);
     if (entries.entries.any((entry) => entry.value['collection'] == true
-        ? !{'settings', _testDirectoryRoot, 'snapshots'}.contains(entry.key)
-        : !RegExp(r'^\.credpivot-probe-[0-9a-fA-F-]{36}$').hasMatch(entry.key))) {
+        ? !{'settings', _testDirectoryRoot, 'snapshots', 'locks'}.contains(entry.key)
+        : !(RegExp(r'^\.credpivot-probe-[0-9a-fA-F-]{36}$').hasMatch(entry.key) ||
+            (nutstore && _isPublishStage(entry.key))))) {
       _fail('sync.errors.vaultDirectoryNotEmpty');
     }
   }
 
+  bool _lockFile(String path) {
+    if (path == 'locks/publish.lock') return true;
+    final match = RegExp(r'^locks/(candidate|released)-([0-9a-fA-F-]{36})\.json$').firstMatch(path);
+    final id = match?.group(2);
+    return id != null && RegExp(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$').hasMatch(id);
+  }
+
+  Future<Map<String, dynamic>> _lockHttp(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
+    if (!_usesNutstoreCleanup(config) || args['location'] != config['location']) _fail('sync.errors.configuration');
+    final method = args['method']?.toString() ?? '';
+    final path = args['path']?.toString() ?? '';
+    final destination = args['destination']?.toString() ?? '';
+    final candidate = path.startsWith('locks/candidate-') && _lockFile(path);
+    final release = method == 'MOVE' && path == 'locks/publish.lock' &&
+        destination.startsWith('locks/released-') && _lockFile(destination);
+    final allowed = method == 'MKCOL' && path == 'locks/' ||
+        method == 'GET' && _lockFile(path) || method == 'PUT' && candidate ||
+        method == 'MOVE' && candidate && destination == 'locks/publish.lock' || release;
+    if (!allowed) _fail('sync.errors.requestPath');
+    Uint8List? body;
+    if (method == 'PUT') {
+      final encoded = args['body_base64'];
+      if (encoded is! String) _fail('sync.errors.operation');
+      body = base64Decode(encoded);
+      if (body.length > 4096) _fail('sync.errors.operation');
+    }
+    final headers = <String, String>{
+      if (method == 'PUT') 'Content-Type': 'application/json',
+      if (method == 'MOVE') ...{
+        'Overwrite': 'F',
+        'Destination': Uri.parse(config['root'] as String).resolve(destination).toString(),
+      },
+    };
+    final reply = await _request({...config, '_lock_protocol': true,
+        if (method == 'GET' || release) '_sync_scope': 'connection', if (release) '_lock_release': true}, path, epoch,
+        method: method, body: body, headers: headers, limit: 4096);
+    return {'status': reply.status, 'body_base64': base64Encode(reply.body)};
+  }
+
+  Future<void> _verifyPublishLock(Map<String, dynamic> config, Object? lockId, int epoch) async {
+    final id = lockId?.toString() ?? '';
+    if (!RegExp(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$').hasMatch(id)) {
+      _fail('sync.errors.operation');
+    }
+    final lock = await _request(config, 'locks/publish.lock', epoch, limit: 4096);
+    if (lock.status != 200) _fail('sync.errors.operation');
+    final object = jsonDecode(utf8.decode(lock.body));
+    if (object is! Map || object['version'] != 1 || object['resource'] != 'vault-publish' || object['lock_id'] != id) {
+      _fail('sync.errors.operation');
+    }
+    final released = await _request(config, 'locks/released-$id.json', epoch, limit: 4096);
+    if (released.status != 404) _fail('sync.errors.operation');
+  }
+
+  Map<String, dynamic> _headNotAttempted(String code) =>
+      {'published': false, 'head_not_attempted': true, 'error': code};
+
+  Future<Map<String, dynamic>> _commitLockedHead(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
+    if (!_usesNutstoreCleanup(config)) return _headNotAttempted('sync.errors.operation');
+    final head = args['head'];
+    if (args['location'] != config['location'] || head is! Map<String, dynamic>) return _headNotAttempted('sync.errors.integrity');
+    final revision = head['revision'];
+    if (revision is! String || !_revisionPattern.hasMatch(revision) || args['head_exists'] is! bool) {
+      return _headNotAttempted('sync.errors.integrity');
+    }
+    final headExists = args['head_exists'] == true;
+    final staged = args['staged_head'];
+    final locked = {...config, '_nutstore_locked_publish': true};
+    final publishing = {'location': config['location'], 'head': head};
+    final List<int> bytes;
+    String? destination;
+    try {
+      bytes = utf8.encode(jsonEncode(head));
+      await _verifyPublishLock(config, args['lock_id'], epoch);
+      await _check(epoch, publishing: publishing);
+      if (!headExists) {
+        if (staged is! String || (staged != _publishStage(revision) &&
+            !(args['resume'] == true && staged == '.credpivot-probe-$revision'))) {
+          return _headNotAttempted('sync.errors.integrity');
+        }
+        final source = await _request(locked, staged, epoch, publishing: publishing, limit: 64 * 1024);
+        if (source.status == 404) return _headNotAttempted('sync.errors.remoteChanged');
+        if (source.status != 200 || !_same(source.body, bytes)) return _headNotAttempted('sync.errors.integrity');
+        destination = Uri.parse(config['root'] as String).resolve('head.json').toString();
+      }
+    } on PlatformException catch (error) {
+      return _headNotAttempted(error.code);
+    } on AgentException catch (error) {
+      return _headNotAttempted(_agentFailureCode(error));
+    } catch (_) {
+      return _headNotAttempted('sync.errors.operation');
+    }
+    final _DavReply written;
+    try {
+      if (headExists) {
+        written = await _request(locked, 'head.json', epoch, method: 'PUT', body: bytes,
+            headers: {'Content-Type': 'application/json'}, publishing: publishing, limit: 64 * 1024, lockCommit: true);
+      } else {
+        written = await _request(locked, staged as String, epoch, method: 'MOVE',
+            headers: {'Destination': destination!, 'Overwrite': 'F'}, publishing: publishing, limit: 1024, lockCommit: true);
+      }
+    } on _HeadNotSent catch (error) {
+      return _headNotAttempted(error.code);
+    }
+    if (headExists) {
+      if (![200, 201, 204].contains(written.status)) _fail('sync.errors.upload');
+    } else if (written.status != 201 && written.status != 409 && written.status != 412) {
+      _fail('sync.errors.upload');
+    }
+    final visible = await _currentCommit(locked, epoch, publishing: publishing);
+    if (visible == null || !_same(visible.reply.body, bytes)) _fail('sync.errors.remoteChanged');
+    String? tag;
+    try { tag = _commitToken(visible); } on PlatformException { tag = null; }
+    return {'published': true, if (tag != null) 'etag': tag};
+  }
+
   Future<Map<String, dynamic>> _publish(Map<String, dynamic> config, Map<String, dynamic> args, int epoch) async {
     if (args['location'] != config['location']) _fail('sync.errors.configuration');
-    await _loadProbeJournal();
-    if (_blockedWrites.contains(config['location'])) _fail('sync.errors.probeMatchConcurrent');
+    final nutstore = _usesNutstoreCleanup(config);
+    final commitCheck = args['commit_check'] == true;
+    final deferHead = args['defer_head'] == true;
+    final commitOnly = commitCheck || args['commit_head'] == true;
+    final lockedPublish = nutstore && args['lock_id'] != null;
+    if (nutstore && !lockedPublish) _fail('sync.lock.disabled');
+    if (nutstore && !deferHead && !commitCheck) _fail('sync.errors.operation');
+    if (!nutstore) {
+      await _loadProbeJournal();
+      if (_blockedWrites.contains(config['location'])) _fail('sync.errors.probeMatchConcurrent');
+    }
     final head = Map<String, dynamic>.from(args['head'] as Map);
+    if (lockedPublish) {
+      await _verifyPublishLock(config, args['lock_id'], epoch);
+      config = {...config, '_nutstore_locked_publish': true};
+    }
     final publishing = {'location': config['location'], 'head': head};
     await _check(epoch, publishing: publishing);
     final resume = args['resume'] == true;
@@ -643,15 +804,32 @@ class AndroidWebDav {
     if (resume && prior != null && sameHead(old, head)) {
       final snapshot = await _request(config, path, epoch, publishing: publishing);
       if (snapshot.status != 200 || await _hash(snapshot.body) != head['sha256']) _fail('sync.errors.integrity');
-      return {'published': true, 'etag': _commitToken(prior)};
+      if (!lockedPublish) return {'published': true, 'etag': _commitToken(prior)};
+      String? resumed;
+      try { resumed = _commitToken(prior); } on PlatformException { resumed = null; }
+      return {'published': true, if (resumed != null) 'etag': resumed};
     }
-    final tag = prior == null ? null : _commitToken(prior);
-    if ((!resume && tag != args['etag']) || !sameHead(old, args['expected_head'] as Map?) || old?['revision'] != head['parent']) {
+    String? tag = null;
+    if (prior != null) {
+      if (lockedPublish) {
+        try { tag = _commitToken(prior); } on PlatformException { tag = null; }
+      } else {
+        tag = _commitToken(prior);
+      }
+    }
+    final baseMatches = sameHead(old, args['expected_head'] as Map?) && old?['revision'] == head['parent'];
+    if ((!resume && !lockedPublish && tag != args['etag']) || !baseMatches) {
+      if (commitOnly) return {'published': false, 'head_not_attempted': true};
       if (resume) return {'published': false};
       _fail('sync.errors.remoteChanged');
     }
     Uint8List? archive;
-    if (resume) {
+    if (commitOnly) {
+      final stagedSnapshot = await _request(config, path, epoch, publishing: publishing);
+      if (stagedSnapshot.status != 200 || await _hash(stagedSnapshot.body) != head['sha256']) {
+        return {'published': false, 'head_not_attempted': true};
+      }
+    } else if (resume) {
       final staged = await _request(config, path, epoch, publishing: publishing);
       if (staged.status == 404) return {'published': false};
       if (staged.status != 200 || await _hash(staged.body) != head['sha256']) _fail('sync.errors.integrity');
@@ -669,61 +847,80 @@ class AndroidWebDav {
       archive = base64Decode(text);
       if (await _hash(archive) != head['sha256']) _fail('sync.errors.integrity');
     }
-    final lineage = head['lineage'];
-    final expectedSequence = prior == null ? (resume && lineage == null ? null : 1)
-        : prior.sequence == null ? null : prior.sequence! + 1;
-    if (expectedSequence == null ? lineage != null : lineage is! Map || lineage['sequence'] != expectedSequence) {
-      _fail('sync.errors.integrity');
-    }
-    final authorization = await _agent({'type': 'sync_publish_authorize', ...publishing});
-    final important = prior != null && authorization['preserve_previous'] == true;
     final bytes = utf8.encode(jsonEncode(head));
-    final staged = '.credpivot-probe-$revision';
-    var remaining = (archive?.length ?? 0) + bytes.length;
-    if (prior == null) {
-      final stagedHead = await _request(config, staged, epoch, publishing: publishing, limit: 64 * 1024);
-      if (stagedHead.status == 200 && _same(stagedHead.body, bytes)) {
-        remaining -= bytes.length;
-      } else if (stagedHead.status != 404) {
+    final legacyStage = '.credpivot-probe-$revision';
+    var staged = lockedPublish ? _publishStage(revision) : legacyStage;
+    if (lockedPublish && resume && prior == null) {
+      // 升级前尚未发送 MOVE 的任务可以接续原暂存文件。
+      final legacy = await _request(config, legacyStage, epoch, publishing: publishing, limit: 64 * 1024);
+      if (legacy.status == 200 && _same(legacy.body, bytes)) { staged = legacyStage; }
+      else if (legacy.status != 404) { _fail('sync.errors.integrity'); }
+    }
+    if (!commitOnly) {
+      final lineage = head['lineage'];
+      final expectedSequence = prior == null ? (resume && lineage == null ? null : 1)
+          : prior.sequence == null ? null : prior.sequence! + 1;
+      if (expectedSequence == null ? lineage != null : lineage is! Map || lineage['sequence'] != expectedSequence) {
         _fail('sync.errors.integrity');
       }
-      await _verifyEmptyVaultDirectory(config, epoch);
-    }
-
-    List<int>? historyBody;
-    String? historyPath;
-    if (prior != null) {
-      final history = {'format': 'credpivot-history', 'version': 1, 'head': prior.head,
-        'important': important, 'retired': false};
-      try {
-        final modified = prior.reply.headers.value('last-modified');
-        if (modified != null) history['published_at_ms'] = HttpDate.parse(modified).millisecondsSinceEpoch;
-      } catch (_) {}
-      final stamp = path.split('_')[1];
-      historyPath = 'backups/head_${stamp}_$revision.json';
-      final existing = await _request(config, historyPath, epoch, publishing: publishing, limit: 64 * 1024);
-      if (existing.status == 200) {
-        final saved = _json(existing);
-        if (saved['format'] != 'credpivot-history' || saved['version'] != 1 ||
-            saved['retired'] is! bool || saved['important'] != important ||
-            !sameHead(saved['head'] as Map?, prior.head)) _fail('sync.errors.integrity');
-        if (saved['retired'] == true) {
-          historyPath = 'backups/head_${stamp}_${_nonce()}.json';
-          historyBody = utf8.encode(jsonEncode(history));
+      final authorization = await _agent({'type': 'sync_publish_authorize', ...publishing});
+      final important = prior != null && authorization['preserve_previous'] == true;
+      var remaining = (archive?.length ?? 0) + bytes.length;
+      if (prior == null) {
+        final stagedHead = await _request(config, staged, epoch, publishing: publishing, limit: 64 * 1024);
+        if (stagedHead.status == 200 && _same(stagedHead.body, bytes)) {
+          remaining -= bytes.length;
+        } else if (stagedHead.status != 404) {
+          _fail('sync.errors.integrity');
         }
-      } else if (existing.status == 404) {
-        historyBody = utf8.encode(jsonEncode(history));
-      } else {
-        _fail('sync.errors.upload');
+        await _verifyEmptyVaultDirectory(config, epoch);
       }
-      remaining += historyBody?.length ?? 0;
+      List<int>? historyBody;
+      String? historyPath;
+      if (prior != null) {
+        final history = {'format': 'credpivot-history', 'version': 1, 'head': prior.head,
+          'important': important, 'retired': false};
+        try {
+          final modified = prior.reply.headers.value('last-modified');
+          if (modified != null) history['published_at_ms'] = HttpDate.parse(modified).millisecondsSinceEpoch;
+        } catch (_) {}
+        final stamp = path.split('_')[1];
+        historyPath = 'backups/head_${stamp}_$revision.json';
+        final existing = await _request(config, historyPath, epoch, publishing: publishing, limit: 64 * 1024);
+        if (existing.status == 200) {
+          final saved = _json(existing);
+          if (saved['format'] != 'credpivot-history' || saved['version'] != 1 ||
+              saved['retired'] is! bool || saved['important'] != important ||
+              !sameHead(saved['head'] as Map?, prior.head)) _fail('sync.errors.integrity');
+          if (saved['retired'] == true) {
+            historyPath = 'backups/head_${stamp}_${_nonce()}.json';
+            historyBody = utf8.encode(jsonEncode(history));
+          }
+        } else if (existing.status == 404) {
+          historyBody = utf8.encode(jsonEncode(history));
+        } else {
+          _fail('sync.errors.upload');
+        }
+        remaining += historyBody?.length ?? 0;
+      }
+      await _checkStorage(config, epoch, args['storage_limit_bytes'], remaining);
+      if (!nutstore && _verifiedLocation != config['location']) await _probe(config, epoch, []);
+      await _directory(config, 'snapshots/', epoch);
+      if (historyPath != null) await _directory(config, 'backups/', epoch);
+      if (archive != null) await _unique(config, path, archive, epoch, publishing: publishing);
+      if (historyBody != null) await _unique(config, historyPath!, historyBody, epoch, publishing: publishing);
     }
-    await _checkStorage(config, epoch, args['storage_limit_bytes'], remaining);
-    if (_verifiedLocation != config['location']) await _probe(config, epoch, []);
-    await _directory(config, 'snapshots/', epoch);
-    if (historyPath != null) await _directory(config, 'backups/', epoch);
-    if (archive != null) await _unique(config, path, archive, epoch, publishing: publishing);
-    if (historyBody != null) await _unique(config, historyPath!, historyBody, epoch, publishing: publishing);
+    if (deferHead) return {'prepared': true};
+    if (commitCheck) {
+      if (prior == null) await _unique(config, staged, bytes, epoch, publishing: publishing);
+      final backup = old;
+      return {
+        'checked': true,
+        'head_exists': prior != null,
+        if (prior == null) 'staged_head': staged,
+        if (backup != null) 'remote_backup_path': _snapshot(backup),
+      };
+    }
     if (prior == null) {
       await _unique(config, staged, bytes, epoch, publishing: publishing);
       final moved = await _move(config, staged, 'head.json', epoch, publishing: publishing);
@@ -823,7 +1020,7 @@ class AndroidWebDav {
       for (final entry in entries.entries) {
         final path = '$directory${entry.key}', row = entry.value;
         if (row['collection'] == true && managed.contains('$path/')) directories.add('$path/');
-        final role = _storageRole(path);
+        final role = _usesNutstoreCleanup(config) && _isPublishStage(path) ? 'publishStage' : _storageRole(path);
         if (role == null || (row['collection'] == true && role != 'gate')) continue;
         final size = int.tryParse(row['getcontentlength'].toString());
         DateTime? modified;
@@ -878,12 +1075,12 @@ class AndroidWebDav {
     final queued = resume && nutstore ? await _pendingMoves(location) : <String, String>{};
     if (resume && queued.isEmpty) return {'has_pending_moves': false};
     final selected = resume ? <String, dynamic>{} : Map<String, dynamic>.from(args['selected'] as Map? ?? {});
-    final readConfig = {...config, '_sync_scope': 'connection', if (resume && nutstore) '_pending_move': true};
+    final readConfig = {...config, '_sync_scope': 'connection'};
     final rows = await _storageFiles(readConfig, epoch);
     final status = await _agent({'type': 'sync_status'});
-    final allowed = args['allow_delete'] == true && status['connected'] == true &&
+    final allowed = !nutstore && args['allow_delete'] == true && status['connected'] == true &&
         status['location'] == config['location'] && await _scopeAllowed(config, writing: true) &&
-        (nutstore || (await _writePauseStatus(config['location'] as String?))['writes_paused'] == false);
+        (await _writePauseStatus(config['location'] as String?))['writes_paused'] == false;
     if ((resume || selected.isNotEmpty) && !allowed) _fail('sync.cleanup.changed');
     try {
       final current = await _read(readConfig, const {}, epoch);
@@ -1346,13 +1543,33 @@ class AndroidWebDav {
       cancel(reason: method == 'webdavTestCancel' ? 'sync.test.cancelled' : 'sync.errors.locked');
       return {};
     }
-    if (_busy) _fail('sync.errors.busy');
+    final args = arguments ?? <String, dynamic>{};
+    final finalCommit = method == 'webdavPublish' && args['commit_put'] == true;
+    if (_busy) {
+      if (finalCommit) return _headNotAttempted('sync.errors.busy');
+      _fail('sync.errors.busy');
+    }
     _busy = true;
     _bootstrapRead = method == 'webdavBootstrapRead' || method == 'webdavBootstrapTemplate';
-    final epoch = _epoch, args = arguments ?? <String, dynamic>{};
+    final epoch = _epoch;
     final compatibilityOnly = method == 'webdavRead' && args['compatibility_only'] == true;
     final checks = <Map<String, dynamic>>[];
     try {
+      if (finalCommit) {
+        final Map<String, dynamic> config;
+        try {
+          await _check(epoch);
+          final settings = await _settings();
+          config = Map<String, dynamic>.from(settings['webdav'] as Map? ?? {});
+        } on PlatformException catch (error) {
+          return _headNotAttempted(error.code);
+        } on AgentException catch (error) {
+          return _headNotAttempted(_agentFailureCode(error));
+        } catch (_) {
+          return _headNotAttempted('sync.errors.operation');
+        }
+        return await _commitLockedHead(config, args, epoch);
+      }
       if (compatibilityOnly) {
         final access = await _agent({'type': 'sync_compatibility_access'});
         final webdav = access['webdav'], policy = access['policy'];
@@ -1406,13 +1623,18 @@ class AndroidWebDav {
         if (password == null || password.isEmpty) _fail('sync.errors.passwordMissing');
         final location = next['location'] as String;
         final draft = {...next, '_password': password, '_sync_policy': args['sync_policy'], '_sync_scope': 'connection'};
+        final nutstore = _usesNutstoreCleanup(draft);
+        final newNutstoreTarget = nutstore && config['location'] != location && await _scopeAllowed(draft, writing: true);
         if (method == 'webdavTest') {
           _testedDraft = null;
           final identity = await _draftIdentity(draft, password);
-          final writable = await _scopeAllowed(draft, writing: true);
+          final writable = !nutstore && await _scopeAllowed(draft, writing: true);
           if (writable) { await _probe({...draft, '_manual_probe': true}, epoch, checks, cache: false); }
           else {
-            await _directory(draft, '', epoch, create: false);
+            if (newNutstoreTarget) {
+              await _directory({...draft, 'root': draft['server_url']}, '', epoch, create: false, directory: 'endpoint');
+            }
+            await _directory(draft, '', epoch, create: false, allowMissing: newNutstoreTarget);
             checks.add({'key': 'readOnly', 'passed': true});
           }
           await _check(epoch);
@@ -1425,10 +1647,11 @@ class AndroidWebDav {
           config['location'] != location || config['provider'] != next['provider']);
         var writable = reuse && testedDraft.writable;
         if (shouldVerify) {
-          writable = await _scopeAllowed(draft, writing: true);
+          writable = !nutstore && await _scopeAllowed(draft, writing: true);
           if (writable) { await _probe(draft, epoch, checks, cache: false); }
-          else { await _directory(draft, '', epoch, create: false); }
+          else if (!newNutstoreTarget) { await _directory(draft, '', epoch, create: false); }
         }
+        if (newNutstoreTarget) await _ensureTargetDirectory(draft, epoch);
         await _check(epoch);
         final oldPolicy = (await _agent({'type': 'sync_policy_get', 'location': next['location']}))['policy'];
         await _channel.invokeMethod('androidSecureWrite', {'location': next['location'], 'password': password});
@@ -1453,8 +1676,13 @@ class AndroidWebDav {
         return {...next, 'password_saved': true, ...await _writePauseStatus(location)};
       }
       if (config.isEmpty) _fail('sync.errors.configuration');
-      if (method == 'webdavProbe') { await _probe(config, epoch, checks); return {'ok': true}; }
+      if (method == 'webdavProbe') {
+        if (_usesNutstoreCleanup(config)) _fail('sync.lock.disabled');
+        await _probe(config, epoch, checks);
+        return {'ok': true};
+      }
       if (method == 'webdavRead') return await _read(config, args, epoch);
+      if (method == 'webdavLockHttp') return await _lockHttp(config, args, epoch);
       if (method == 'webdavPublish') return await _publish(config, args, epoch);
       if (method == 'webdavCleanup') return await _cleanup(config, args, epoch);
       if (method == 'webdavResumeMoves') return await _manageStorage(config, args, epoch, resume: true);
@@ -1477,6 +1705,11 @@ class AndroidWebDav {
       rethrow;
     } finally { _bootstrapRead = false; _busy = false; }
   }
+}
+
+class _HeadNotSent implements Exception {
+  _HeadNotSent(this.code);
+  final String code;
 }
 
 class _DavCommit {

@@ -871,6 +871,9 @@ class _VaultHomePageState extends State<VaultHomePage> {
               if (secret.isEmpty) { update(() => error = tr('vault.exportOvb.passwordRequired')); return; }
               update(() { exporting = true; error = ''; });
               try {
+                // 先确认主密码，避免选完保存位置后才发现密码错误。
+                await AgentBridge.request({'type': 'verify_master_password', 'password': secret});
+                if (!ctx.mounted || closing) return;
                 final path = await AgentBridge.pickSaveFile();
                 if (path == null || !ctx.mounted || closing) return;
                 await AgentBridge.vaultExportOvb(path, secret);
