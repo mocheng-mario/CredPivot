@@ -433,6 +433,11 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     stored[location] = moves.isEmpty ? nil : moves
     UserDefaults.standard.set(stored,forKey:pendingMovesKey)
   }
+  /// 坚果云保险库由协作锁保护。写入暂停标记只约束其它 WebDAV，不拦截坚果云的设置和模板上传。
+  private func ignoresWritePause(_ config: [String: Any]) -> Bool {
+    WebDAVProviderPolicy.forCleanupDelete(config) == .nutstore
+  }
+
   private func setWritesBlocked(_ blocked: Bool, location: String) {
     if blocked {
       blockedWrites.insert(location)
@@ -710,7 +715,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       let creatingNutstoreDirectory = allowDirectoryCreation && method == "MKCOL" &&
         config["_sync_scope"] as? String == "connection" && WebDAVProviderPolicy.forCleanupDelete(config) == .nutstore
       if !["GET", "HEAD", "PROPFIND"].contains(method), !lockProtocol, !lockedPublish,
-         !creatingNutstoreDirectory, blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
+         !creatingNutstoreDirectory, !ignoresWritePause(config), blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
         throw WebDAVFailure("sync.errors.probeMatchConcurrent", stage:"matchConcurrent")
       }
       rateLimits = rateLimits.filter { $0.value > Date() }
@@ -957,12 +962,13 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     guard let location = config["location"] as? String, config["root"] is String else {
       throw WebDAVFailure("sync.errors.configuration")
     }
-    if blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
+    let nutstore = ignoresWritePause(config)
+    if !nutstore, blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
       throw WebDAVFailure("sync.errors.probeMatchConcurrent", stage:"matchConcurrent")
     }
     var unsafeWrites = false
-    // 先清理本次探测目录，再暂停这条连接的后续写入。
-    defer { if unsafeWrites { setWritesBlocked(true,location:location) } }
+    // 先清理本次探测目录，再暂停这条连接的后续写入。坚果云不记录这条标记。
+    defer { if unsafeWrites, !nutstore { setWritesBlocked(true,location:location) } }
     try await ensureTargetDirectory(config)
     checked("directory")
     try await directory(config,testDirectoryRoot + "/")
@@ -2330,7 +2336,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       let data = try JSONSerialization.data(withJSONObject:document,options:[.sortedKeys])
       if let remoteDocument, data == (try JSONSerialization.data(withJSONObject:remoteDocument,options:[.sortedKeys])) { return ["failed":[]] }
       let settingsLocation = config["location"] as? String ?? ""
-      if blockedWrites.contains(settingsLocation) { return ["failed":[],"local_newer":["browser"]] }
+      if !ignoresWritePause(config), blockedWrites.contains(settingsLocation) { return ["failed":[],"local_newer":["browser"]] }
       guard try scopeAllowed(config,writing:true) else { return ["failed":[],"local_newer":remoteDocument == nil ? [] : ["browser"]] }
       try await putSettings(config,path:path,data:data,remote:remote)
       return ["failed":[]]
@@ -2343,7 +2349,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     try authorize()
     var config = original
     config["_sync_scope"] = "template"
-    if writeCapabilities?.location != config["location"] as? String ||
+    if !ignoresWritePause(config), writeCapabilities?.location != config["location"] as? String ||
         writeCapabilities?.policy != WebDAVProviderPolicy(config) {
       writeCapabilities = try await probe(config)
     }
@@ -2382,7 +2388,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       var value = settings() ?? [:]
       if let location = value["location"] as? String {
         value["password_saved"] = (try? password(location)) != nil
-        value["writes_paused"] = blockedWrites.contains(location)
+        value["writes_paused"] = !ignoresWritePause(value) && blockedWrites.contains(location)
         value["has_pending_moves"] = !pendingMoves(location).isEmpty
       }
       result(value); return
@@ -2528,7 +2534,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
           }
           var saved = next
           saved["password_saved"] = true
-          saved["writes_paused"] = blockedWrites.contains(location)
+          saved["writes_paused"] = !ignoresWritePause(saved) && blockedWrites.contains(location)
           result(saved); return
         }
         guard var config = settings() else { throw WebDAVFailure("sync.errors.configuration") }

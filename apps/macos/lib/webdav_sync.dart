@@ -3249,7 +3249,6 @@ class WebDavSyncPage extends StatelessWidget {
               children: [
                 AppPanel(
                     title: tr(sync.usesGoogleDrive ? 'sync.providers.googleDrive' : 'sync.title'),
-                    subtitle: tr('sync.description'),
                     icon: Icons.cloud_sync_outlined,
                     trailing: FilledButton.icon(
                         onPressed: !sync.unlocked || sync.busy || sync.scopesChanged || (sync.hasPreview && !sync.settingsDownload) || (sync.configured && !sync.anyDownload)
@@ -3320,20 +3319,22 @@ class WebDavSyncPage extends StatelessWidget {
                             AppNotice(sync.settingsNotice),
                             const SizedBox(height: 16)
                           ],
-                          if (sync.lastResult.isNotEmpty) ...[
-                            Row(children: [
-                              Icon(Icons.check_circle_outline,
-                                  size: 18, color: AppColors.green),
-                              const SizedBox(width: 8),
-                              Expanded(child: Text(sync.lastResult)),
-                            ]),
-                            const SizedBox(height: 16)
-                          ],
                           LText(sync.configured && !sync.vaultDownload ? 'sync.scope.settingsOnly' : sync.connected
                               ? (sync.settings['automatic'] == true
                                   ? 'sync.status.automatic'
                                   : 'sync.status.paused')
-                              : 'sync.status.notConnected'),
+                              : 'sync.status.notConnected',
+                              style: Theme.of(context).textTheme.titleSmall),
+                          if (sync.configured) ...[
+                            const SizedBox(height: 4),
+                            LText('sync.status.lastSuccess', args: {
+                              'time': _time(sync.status['last_synced_ms'])
+                            }, style: Theme.of(context).textTheme.bodySmall),
+                          ],
+                          if (sync.lastResult.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(sync.lastResult, style: Theme.of(context).textTheme.bodySmall),
+                          ],
                           if (sync.writesPaused && !sync._usesNutstoreWebDav) ...[
                             const SizedBox(height: 12),
                             AppNotice(tr(sync.settings['write_pause_reason'] == 'sync.errors.probeJournal'
@@ -3344,24 +3345,19 @@ class WebDavSyncPage extends StatelessWidget {
                             )),
                           ],
                           if (sync._usesNutstoreWebDav) ...[
-                            const SizedBox(height: 12),
-                            AppNotice(tr(sync.lockJournalBlocked
-                                ? 'sync.lock.journal'
-                                : sync.nutstoreLockEnabled ? 'sync.lock.enabled' : 'sync.lock.enableHelp')),
-                            if (!sync.lockJournalBlocked) Align(alignment: Alignment.centerLeft, child: OutlinedButton(
-                              onPressed: !sync.unlocked || sync.busy ? null
-                                  : () => sync.setNutstoreLockEnabled(!sync.nutstoreLockEnabled),
-                              child: LText(sync.nutstoreLockEnabled ? 'sync.lock.disable' : 'sync.lock.enable'),
-                            )),
+                            if (sync.lockJournalBlocked || !sync.nutstoreLockEnabled) ...[
+                              const SizedBox(height: 12),
+                              AppNotice(tr(sync.lockJournalBlocked ? 'sync.lock.journal' : 'sync.lock.enableHelp')),
+                            ],
+                            if (!sync.lockJournalBlocked) ...[
+                              const SizedBox(height: 8),
+                              Align(alignment: Alignment.centerLeft, child: OutlinedButton(
+                                onPressed: !sync.unlocked || sync.busy ? null
+                                    : () => sync.setNutstoreLockEnabled(!sync.nutstoreLockEnabled),
+                                child: LText(sync.nutstoreLockEnabled ? 'sync.lock.disable' : 'sync.lock.enable'),
+                              )),
+                            ],
                             if (sync.settings['has_pending_moves'] == true) AppNotice(tr('sync.lock.movesPaused')),
-                          ],
-                          if (sync.unlocked) ...[
-                            const SizedBox(height: 10),
-                            LText('sync.host.local', args: {'name': sync.status['sync_host_name'] ?? ''}),
-                          ],
-                          if (sync.connected && sync.status['control_revision'] != null) ...[
-                            const SizedBox(height: 10),
-                            LText('sync.password.version', args: {'version': sync.status['control_revision']}),
                           ],
                           if (sync.connected && sync.status['password_state'] == 'pending_publish') ...[
                             const SizedBox(height: 12),
@@ -3379,29 +3375,36 @@ class WebDavSyncPage extends StatelessWidget {
                             }),
                           ],
                           if (sync.configured) ...[
-                            const SizedBox(height: 16),
-                            if (!sync.anyDownload) const LText('sync.scope.none'),
-                            if (!sync.writesPaused && sync.status['local_changes_retained'] == true) const LText('sync.scope.retained'),
-                            const SizedBox(height: 10),
-                            if (!sync.connected && sync.vaultDownload) ...[
-                              const SizedBox(height: 10),
-                              const LText('sync.status.joinHelp')
-                            ],
-                            const SizedBox(height: 12),
-                            LText('sync.status.lastSuccess', args: {
-                              'time': _time(sync.status['last_synced_ms'])
-                            }),
-                            if (sync.connected && sync.status['generation'] != null) ...[
+                            if (!sync.anyDownload) ...[
                               const SizedBox(height: 8),
-                              LText('sync.host.remote', args: {'name':
-                                (sync.status['remote_host_name']?.toString() ?? '').isEmpty
-                                  ? tr('sync.host.unknown') : sync.status['remote_host_name']}),
+                              const LText('sync.scope.none'),
+                            ],
+                            if (!sync.writesPaused && sync.status['local_changes_retained'] == true) ...[
+                              const SizedBox(height: 8),
+                              const LText('sync.scope.retained'),
+                            ],
+                            if (!sync.connected && sync.vaultDownload) ...[
+                              const SizedBox(height: 8),
+                              const LText('sync.status.joinHelp'),
                             ],
                             if (sync.status['pending_upload'] == true ||
                                 (sync.writesPaused && sync.status['local_changes_retained'] == true)) ...[
                               const SizedBox(height: 8),
-                              LText(sync.writesPaused ? 'sync.status.pendingWritesPaused' : 'sync.status.pending')
+                              LText(sync.writesPaused ? 'sync.status.pendingWritesPaused' : 'sync.status.pending'),
                             ],
+                          ],
+                          if (sync.unlocked || (sync.connected && sync.status['generation'] != null)) ...[
+                            const SizedBox(height: 8),
+                            Wrap(spacing: 16, runSpacing: 4, children: [
+                              if (sync.unlocked)
+                                LText('sync.host.local', args: {'name': sync.status['sync_host_name'] ?? ''},
+                                    style: Theme.of(context).textTheme.bodySmall),
+                              if (sync.connected && sync.status['generation'] != null)
+                                LText('sync.host.remote', args: {'name':
+                                  (sync.status['remote_host_name']?.toString() ?? '').isEmpty
+                                    ? tr('sync.host.unknown') : sync.status['remote_host_name']},
+                                    style: Theme.of(context).textTheme.bodySmall),
+                            ]),
                           ],
                           const SizedBox(height: 20),
                           _syncActionSections(context),

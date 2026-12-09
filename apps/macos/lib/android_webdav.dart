@@ -97,10 +97,10 @@ class AndroidWebDav {
     }
   }
 
-  Future<Map<String, dynamic>> _writePauseStatus(String? location) async {
+  Future<Map<String, dynamic>> _writePauseStatus(String? location, {bool nutstore = false}) async {
     final journalUnavailable = location != null && !await _probeJournalReadable();
     return {
-      'writes_paused': journalUnavailable || _blockedWrites.contains(location),
+      'writes_paused': journalUnavailable || (!nutstore && _blockedWrites.contains(location)),
       if (journalUnavailable) 'write_pause_reason': 'sync.errors.probeJournal',
     };
   }
@@ -238,7 +238,7 @@ class AndroidWebDav {
       if ((_bootstrapRead || compatibilityLocation != null) && method != 'GET') _fail('sync.errors.operation');
       if (!await _scopeAllowed(config, writing: writing && config['_lock_release'] != true)) _fail('sync.policy.disabled');
       await _check(epoch, publishing: publishing, compatibilityLocation: compatibilityLocation);
-      if (writing && config['_lock_protocol'] != true && config['_nutstore_locked_publish'] != true) {
+      if (writing && config['_lock_protocol'] != true && config['_nutstore_locked_publish'] != true && !_ignoresWritePause(config)) {
         await _loadProbeJournal();
         if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
       }
@@ -462,7 +462,7 @@ class AndroidWebDav {
     var config = configuration;
     final location = config['location'] as String;
     await _loadProbeJournal();
-    if (_blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
+    if (!_ignoresWritePause(config) && _blockedWrites.contains(location) && config['_manual_probe'] != true) _fail('sync.errors.probeMatchConcurrent');
     void passed(String key, [List<int> statuses = const []]) => checks.add({'key': key, 'passed': true, 'statuses': statuses});
     await _ensureTargetDirectory(config, epoch);
     passed('directory');
@@ -555,7 +555,7 @@ class AndroidWebDav {
         try { cleaned = await _cleanupTestDirectory(configuration, testDirectory, epoch); } catch (_) {}
       }
       if (cleaned) pending.remove(testDirectory);
-      if (unsafeWrites) {
+      if (unsafeWrites && !_ignoresWritePause(configuration)) {
         _blockedWrites.add(location);
         if (_verifiedLocation == location) _verifiedLocation = null;
         _testedDraft = null;
@@ -986,6 +986,9 @@ class AndroidWebDav {
 
   bool _usesNutstoreCleanup(Map<String, dynamic> config) => config['provider'] == 'nutstore' ||
       Uri.tryParse(config['root'] as String? ?? '')?.host.toLowerCase() == 'dav.jianguoyun.com';
+
+  /// 坚果云保险库由协作锁保护。写入暂停标记只约束其它 WebDAV，不拦截坚果云的设置和模板上传。
+  bool _ignoresWritePause(Map<String, dynamic> config) => _usesNutstoreCleanup(config);
 
   Future<Map<String, String>> _pendingMoves(String location) async {
     final value = await _channel.invokeMethod<String>('androidSecureRead', 'move-queue-$location');
@@ -1511,7 +1514,7 @@ class AndroidWebDav {
   Future<Map<String, dynamic>> _publishTemplate(Map<String, dynamic> original, int epoch) async {
     await _agent({'type': 'sync_control_authorize'});
     final config = {...original, '_sync_scope': 'template'};
-    if (_verifiedLocation != config['location']) await _probe(config, epoch, []);
+    if (!_ignoresWritePause(config) && _verifiedLocation != config['location']) await _probe(config, epoch, []);
     const path = 'settings/templates/android.json';
     final template = (await _agent({'type': 'settings_template_get'}))['template'];
     if (template is! Map) _fail('sync.errors.settingsRead');
@@ -1598,7 +1601,7 @@ class AndroidWebDav {
           'password_saved': config.isNotEmpty && (await _channel.invokeMethod<String>('androidSecureRead', config['location'])) != null,
           if (_usesNutstoreCleanup(config) && config['location'] is String)
             'has_pending_moves': (await _pendingMoves(config['location'] as String)).isNotEmpty,
-          ...await _writePauseStatus(config['location'] as String?),
+          ...await _writePauseStatus(config['location'] as String?, nutstore: _usesNutstoreCleanup(config)),
         };
       }
       if (method == 'webdavRemove') {
@@ -1673,7 +1676,7 @@ class AndroidWebDav {
           }
           if (epoch == _epoch) _verifiedLocation = writable ? location : null;
         }
-        return {...next, 'password_saved': true, ...await _writePauseStatus(location)};
+        return {...next, 'password_saved': true, ...await _writePauseStatus(location, nutstore: _usesNutstoreCleanup(next))};
       }
       if (config.isEmpty) _fail('sync.errors.configuration');
       if (method == 'webdavProbe') {
