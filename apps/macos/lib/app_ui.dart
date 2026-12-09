@@ -298,7 +298,12 @@ ThemeData buildAppTheme({Brightness? brightness}) {
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
-      backgroundColor: dark ? const Color(0xFF384057) : ink,
+      // Android 暗色提示使用反色背景，匹配默认的深色正文和操作按钮。
+      backgroundColor: dark
+          ? (base.platform == TargetPlatform.android
+              ? scheme.inverseSurface
+              : const Color(0xFF384057))
+          : ink,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
     ),
     listTileTheme: ListTileThemeData(iconColor: muted),
