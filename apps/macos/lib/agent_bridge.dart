@@ -534,7 +534,9 @@ class AgentBridge {
       _channel.invokeMethod('writeTextFile', {'path': path, 'text': text});
 
   /// 在验证/取密之前记录代次；不能在复制时重新获取，否则锁定后重解锁会放行旧结果。
-  static Future<int> clipboardSession() async {
+  static Future<int> clipboardSession() => unlockedVaultGeneration();
+
+  static Future<int> unlockedVaultGeneration() async {
     final status = payloadOf(await request({'type': 'status'}));
     final generation = status['vault_lock_generation'];
     if (status['unlocked'] != true || generation is! num) {

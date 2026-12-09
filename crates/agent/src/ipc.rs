@@ -1815,7 +1815,7 @@ async fn handle_request_inner(
                 return AgentResponse::err("locked", "vault locked");
             }
             v.touch_activity();
-            if v.get_credential(&credential_id).is_err() {
+            if !v.db.as_ref().is_some_and(|db| db.login_summary(&credential_id).is_ok()) {
                 return AgentResponse::err("not_found", "credential not found");
             }
             if !v.credential_matches_page(&credential_id, &origin) {
@@ -2281,7 +2281,9 @@ async fn handle_request_inner(
                     Err(message) => return AgentResponse::err("vault", message),
                 }
             };
-            if !login_credential_id.trim().is_empty() && v.get_credential(&login_credential_id).is_err() {
+            if !login_credential_id.trim().is_empty()
+                && !v.db.as_ref().is_some_and(|db| db.login_summary(&login_credential_id).is_ok())
+            {
                 return AgentResponse::err("not_found", "login credential not found");
             }
             if let Some(totp)=&totp {

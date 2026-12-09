@@ -51,6 +51,11 @@ pub enum VaultAction {
     PasswordVersions {
         credential_id: String,
     },
+    PasswordVersionGet {
+        credential_id: String,
+        version_id: String,
+        candidate: bool,
+    },
     CandidateCreate {
         credential_id: String,
         expected_revision: String,
@@ -876,9 +881,26 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
         }
         PasswordVersions { credential_id } => {
             changed = false;
-            let current = crate::get_login_secret(&tx, &credential_id)?;
-            json!({"current_revision":current.current_revision,"active_password_revision":tx.query_row("SELECT active_password_revision FROM login_credentials WHERE id=?1",[&credential_id],|r|r.get::<_,String>(0))?,"candidates":rows(&tx,"SELECT id,secret,created_at_ms,base_active_revision FROM password_candidates WHERE credential_id=?1 ORDER BY created_at_ms DESC",[&credential_id])?,
-                "history":rows(&tx,"SELECT id,secret,activated_at_ms,retired_at_ms FROM password_history WHERE credential_id=?1 ORDER BY retired_at_ms DESC,id DESC",[&credential_id])?})
+            let (current_revision, active_password_revision): (String, String) = tx.query_row(
+                "SELECT c.current_revision, c.active_password_revision FROM login_credentials c
+                 JOIN items i ON i.id=c.item_id WHERE c.id=?1 AND i.trashed=0",
+                [&credential_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?.ok_or_else(|| CoreError::format("credential not found"))?;
+            json!({"current_revision":current_revision,"active_password_revision":active_password_revision,
+                "candidates":rows(&tx,"SELECT id,created_at_ms,base_active_revision FROM password_candidates WHERE credential_id=?1 ORDER BY created_at_ms DESC",[&credential_id])?,
+                "history":rows(&tx,"SELECT id,activated_at_ms,retired_at_ms FROM password_history WHERE credential_id=?1 ORDER BY retired_at_ms DESC,id DESC",[&credential_id])?})
+        }
+        PasswordVersionGet { credential_id, version_id, candidate } => {
+            changed = false;
+            let table = if candidate { "password_candidates" } else { "password_history" };
+            let secret: String = tx.query_row(
+                &format!("SELECT v.secret FROM {table} v JOIN login_credentials c ON c.id=v.credential_id
+                          JOIN items i ON i.id=c.item_id WHERE v.id=?1 AND c.id=?2 AND i.trashed=0"),
+                params![version_id, credential_id],
+                |r| r.get(0),
+            ).optional()?.ok_or(CoreError::Conflict)?;
+            json!({"secret":secret})
         }
         CandidateCreate {
             credential_id,

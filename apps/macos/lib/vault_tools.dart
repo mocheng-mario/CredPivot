@@ -126,23 +126,60 @@ class _PasswordVersions extends StatefulWidget {
 class _PasswordVersionsState extends State<_PasswordVersions> {
   late Map<String, dynamic> data = widget.initial;
   bool busy = false;
-  final Set<String> visible = {};
-  Future<void> toggleVisible(String id) async {
-    if (visible.contains(id)) {
-      setState(() => visible.remove(id));
+  bool reading = false;
+  final Map<(bool, String), String> visible = {};
+
+  @override
+  void dispose() {
+    visible.clear();
+    super.dispose();
+  }
+
+  Future<void> _readVersion(String id, bool candidate, {bool copy = false}) async {
+    final key = (candidate, id);
+    if (!copy && visible.containsKey(key)) {
+      setState(() => visible.remove(key));
       return;
     }
+    if (busy || reading) return;
+    final route = ModalRoute.of(context);
+    setState(() => reading = true);
     try {
-      if (await requireTouchId(context, reason: tr('vaultTools.toggleVisible.reason'), confirmAction: false) && mounted) {
-        setState(() => visible.add(id));
+      final session = await AgentBridge.unlockedVaultGeneration();
+      if (!mounted || route?.isCurrent != true) return;
+      if (!await requireTouchId(context,
+          reason: tr(copy ? 'server.build.text.item11' : 'vaultTools.toggleVisible.reason'),
+          confirmAction: false)) return;
+      if (!mounted || route?.isCurrent != true) return;
+      final result = await AgentBridge.manage({
+        'action': 'password_version_get',
+        'credential_id': widget.row['id'],
+        'version_id': id,
+        'candidate': candidate,
+      });
+      if (!mounted || route?.isCurrent != true) return;
+      final secret = result['secret'] as String;
+      if (copy) {
+        await AgentBridge.copyConcealed(secret, session: session);
+      } else {
+        final currentSession = await AgentBridge.unlockedVaultGeneration();
+        if (!mounted || route?.isCurrent != true) return;
+        if (currentSession != session) {
+          setState(visible.clear);
+          return;
+        }
+        setState(() => visible[key] = secret);
       }
     } catch (e) {
-      vaultMessage(context, e);
+      if (mounted && route?.isCurrent == true) vaultMessage(context, e);
+    } finally {
+      if (mounted) setState(() => reading = false);
     }
   }
 
   Future<void> _operate(
       String action, Map<String, dynamic> version, bool candidate) async {
+    if (busy || reading) return;
     final title = action == 'candidate_activate'
         ? tr('vaultTools.operate.text')
         : action == 'history_restore'
@@ -155,8 +192,11 @@ class _PasswordVersionsState extends State<_PasswordVersions> {
             ? tr('vaultTools.operate.text.item4')
             : action == 'history_restore'
                 ? tr('vaultTools.operate.text.item5')
-                : tr('vaultTools.operate.text.item6'))) return;
-    setState(() => busy = true);
+                : tr('vaultTools.operate.text.item6')) || !mounted) return;
+    setState(() {
+      busy = true;
+      visible.clear();
+    });
     try {
       await vaultAction(
           context,
@@ -171,11 +211,7 @@ class _PasswordVersionsState extends State<_PasswordVersions> {
       final next = await vaultAction(context,
           {'action': 'password_versions', 'credential_id': widget.row['id']},
           confirmed: true);
-      if (mounted)
-        setState(() {
-          data = next;
-          visible.clear();
-        });
+      if (mounted) setState(() => data = next);
     } catch (e) {
       vaultMessage(context, e);
     } finally {
@@ -185,6 +221,7 @@ class _PasswordVersionsState extends State<_PasswordVersions> {
 
   Widget _versions(String title, String key, bool candidate) {
     final values = (data[key] as List? ?? []).cast<Map>();
+    final blocked = busy || reading;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       LText('${tr(title)} · ${values.length}',
           style: Theme.of(context).textTheme.titleMedium),
@@ -206,34 +243,21 @@ class _PasswordVersionsState extends State<_PasswordVersions> {
                         const LText('vaultTools.versions.text.item3'),
                       const SizedBox(height: 8),
                       SelectableText(
-                          visible.contains(v['id'])
-                              ? v['secret'].toString()
-                              : '••••••••••••',
+                          visible[(candidate, v['id'].toString())] ?? '••••••••••••',
                           style: const TextStyle(fontFamily: 'monospace')),
                       Wrap(spacing: 8, children: [
                         TextButton(
-                            onPressed: busy
+                            onPressed: blocked && !visible.containsKey((candidate, v['id'].toString()))
                                 ? null
-                                : () => toggleVisible(v['id'].toString()),
+                                : () => _readVersion(v['id'].toString(), candidate),
                             child: const LText('common.toggleVisibility')),
                         TextButton(
-                            onPressed: busy
+                            onPressed: blocked
                                 ? null
-                                : () async {
-                                    try {
-                                      final session = await AgentBridge.clipboardSession();
-                                      if (!mounted) return;
-                                      if (await requireTouchId(context,
-                                          reason: tr('server.build.text.item11'), confirmAction: false))
-                                        await AgentBridge.copyConcealed(
-                                            v['secret'].toString(), session: session);
-                                    } catch (e) {
-                                      vaultMessage(context, e);
-                                    }
-                                  },
+                                : () => _readVersion(v['id'].toString(), candidate, copy: true),
                             child: const LText('common.copy')),
                         TextButton(
-                            onPressed: busy ||
+                            onPressed: blocked ||
                                     (candidate &&
                                         v['base_active_revision'] !=
                                             data['active_password_revision'])
@@ -247,7 +271,7 @@ class _PasswordVersionsState extends State<_PasswordVersions> {
                             child: LText(candidate ? tr('vaultTools.versions.text.item4') : tr('vaultTools.versions.text.item5'))),
                         if (candidate)
                           TextButton(
-                              onPressed: busy
+                              onPressed: blocked
                                   ? null
                                   : () => _operate('candidate_discard',
                                       Map<String, dynamic>.from(v), true),
