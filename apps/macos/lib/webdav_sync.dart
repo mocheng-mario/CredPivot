@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'agent_bridge.dart';
@@ -9,6 +10,7 @@ import 'credential_confirm.dart';
 import 'touch_id_gate.dart';
 import 'android_webdav.dart';
 import 'google_drive_setup.dart';
+import 'remote_lock.dart';
 import 'google_drive_sync.dart';
 import 'sync_scopes.dart';
 
@@ -27,7 +29,12 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get usesGoogleDrive => settings['provider'] == googleDriveProvider;
   bool get _usesNutstoreWebDav => !usesGoogleDrive && (settings['provider'] == 'nutstore' ||
       Uri.tryParse(settings['root']?.toString() ?? '')?.host.toLowerCase() == 'dav.jianguoyun.com');
-  bool get canUploadVault => vaultUpload && !writesPaused;
+  bool _nutstoreLockEnabled = false;
+  bool _lockJournalBlocked = false;
+  bool get nutstoreLockEnabled => _nutstoreLockEnabled;
+  bool get lockJournalBlocked => _lockJournalBlocked;
+  bool get canUploadVault => vaultUpload && (_usesNutstoreWebDav
+      ? _nutstoreLockEnabled && !_lockJournalBlocked : !writesPaused);
   bool get anyDownload => syncScopeNames.keys.any((kind) => scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   bool get settingsDownload => !usesGoogleDrive && syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   Map<String, dynamic>? _remote;
@@ -39,8 +46,11 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   DateTime _due = DateTime.now(),
       _retryAfter = DateTime.fromMillisecondsSinceEpoch(0),
       _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _rebasing = false;
+  String? _manualPreviewLocation;
   Timer? _timer;
-  DateTime _pendingMoveDue = DateTime.fromMillisecondsSinceEpoch(0);
+  RemoteLock? _remoteLock;
+  String? _remoteLockKey;
   DateTime _lockedVersionDue = DateTime.fromMillisecondsSinceEpoch(0);
   ({String location, String revision, Duration interval})? _lockedVersionCheck;
   bool _checkingLockedVersion = false;
@@ -153,6 +163,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       scopeDraft = null;
       scopeSaveError = '';
       _remote = null;
+      _remoteLock = null;
+      _remoteLockKey = null;
       error = '';
       errorRecord = null;
       backupPath = '';
@@ -207,7 +219,6 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (epoch != _epoch || !unlocked) return;
     if (_remoteChangedWhileLocked != nextSettings['location']) _remoteChangedWhileLocked = null;
     if (settings['location'] != nextSettings['location']) {
-      _pendingMoveDue = DateTime.fromMillisecondsSinceEpoch(0);
       _resetCompatibility();
       templateError = '';
       templateUploadedAt = null;
@@ -227,6 +238,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       lastResult = '';
     }
     settings = nextSettings;
+    await _loadNutstoreLockEnabled();
     policy = nextPolicy;
     if (scopeDraft != null && sameSyncScopes(scopeDraft!, policy)) {
       scopeDraft = null;
@@ -244,18 +256,14 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     if (busy || _checkingLockedVersion || _storageBusy || _showingFailure || _interacting || now.isBefore(_retryAfter)) return;
-    if (_usesNutstoreWebDav && connected && vaultUpload &&
-        settings['has_pending_moves'] == true && !now.isBefore(_pendingMoveDue)) {
-      _run(_resumePendingMoves, vaultOperation: false, scheduleNext: false);
-      return;
-    }
     if (!configured ||
         !anyDownload ||
         settings['automatic'] != true ||
         now.isBefore(_due)) {
       return;
     }
-    if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview) {
+    final manualConfirmationPending = canUploadVault && _manualPreviewLocation == settings['location'];
+    if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview || manualConfirmationPending) {
       if (settingsDownload) _run(_syncSettings, vaultOperation: false);
     } else { check(); }
   }
@@ -278,36 +286,6 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       if (epoch == _epoch && !unlocked) _recordRateLimit(e);
     } finally {
       _checkingLockedVersion = false;
-    }
-  }
-
-  Future<void> _resumePendingMoves(int epoch) async {
-    final location = settings['location'];
-    _pendingMoveDue = DateTime.now().add(const Duration(minutes: 1));
-    try {
-      progress = 'sync.progress.cleanup';
-      notifyListeners();
-      final result = await _native('webdavResumeMoves', {'location': location, 'allow_delete': true});
-      if (epoch != _epoch || settings['location'] != location) return;
-      settings['has_pending_moves'] = result['has_pending_moves'] == true;
-      final moved = (result['moved'] as num? ?? 0).toInt();
-      final unconfirmed = (result['move_unconfirmed'] as num? ?? 0).toInt();
-      final missing = (result['move_missing'] as num? ?? 0).toInt();
-      final previousNotice = cleanupNotice;
-      if (moved > 0 || unconfirmed > 0 || missing > 0) {
-        cleanupNotice = [
-          if (moved > 0) tr('sync.storage.movedToPendingDelete', args: {'count': moved}),
-          if (unconfirmed > 0) tr('sync.storage.moveUnconfirmed', args: {'count': unconfirmed}),
-          if (missing > 0) tr('sync.storage.moveMissing', args: {'count': missing}),
-        ].join('\n');
-      } else if (settings['has_pending_moves'] == false) {
-        cleanupNotice = '';
-      }
-      if (moved > 0 || cleanupNotice != previousNotice || settings['has_pending_moves'] == false) _storageRevision++;
-    } catch (e) {
-      if (epoch != _epoch || settings['location'] != location) return;
-      _recordRateLimit(e);
-      cleanupNotice = tr('sync.storage.pendingMoveRetry', args: {'reason': _operationError(e)});
     }
   }
 
@@ -382,7 +360,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     _failures++;
     // 限流/断网采用退避；认证和格式问题等待用户处理，避免无效轮询。
     final localChanged = problem is AgentException && problem.code == 'sync_error' &&
-        ['sync.errors.localChanged', 'sync.errors.previewExpired'].contains(problem.message);
+        ['sync.errors.localChanged', 'sync.errors.previewExpired', 'sync.lock.previewChanged'].contains(problem.message);
     final retryable = localChanged || (problem is PlatformException && const [
       'sync_network', 'sync.errors.network', 'sync.errors.timeout', 'sync.errors.rateLimited', 'sync.errors.server',
       'sync.errors.remoteChanged', 'sync.errors.localChanged',
@@ -507,14 +485,12 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     _storageBusy = true;
     try {
       final result = await _native('webdavStorage', {
-        'location': location, 'allow_delete': connected && (canUploadVault || (_usesNutstoreWebDav && vaultUpload)),
+        'location': location, 'allow_delete': connected && !_usesNutstoreWebDav && canUploadVault,
         if (selected != null) 'selected': selected,
       });
       if (!unlocked || epoch != _epoch || settings['location'] != location) throw _storageError('sync.cleanup.changed');
       if (result['has_pending_moves'] is bool) {
-        final hasPending = result['has_pending_moves'] == true;
-        if (hasPending && settings['has_pending_moves'] != true) _pendingMoveDue = DateTime.fromMillisecondsSinceEpoch(0);
-        settings['has_pending_moves'] = hasPending;
+        settings['has_pending_moves'] = result['has_pending_moves'] == true;
       }
       return result;
     } catch (e) {
@@ -529,7 +505,10 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> save(Map<String, dynamic> values) => _run((epoch) async {
-        final saved = await _native('webdavSave', {...values, 'verify': values['verify'] != false});
+        final saved = await _native('webdavSave', {
+          ...values,
+          'verify': values['verify'] != false,
+        });
         if (epoch != _epoch) return;
         if (settings['location'] != saved['location']) {
           _resetCompatibility();
@@ -586,7 +565,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         'head': source['head'],
         'remote_ovb': source['remote_ovb'],
         if (source['legacy_head'] == true) 'legacy_head': true,
-        if (writesPaused) 'download_only': true,
+        if (!canUploadVault) 'download_only': true,
         if (strategy != null) 'strategy': strategy,
         'remote_password': remotePassword,
       });
@@ -601,7 +580,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> prepareInitial(String strategy, String remotePassword) =>
       _run((epoch) async {
         try {
-          if (canUploadVault) await _native('webdavProbe');
+          await _loadNutstoreLockEnabled();
+          if (canUploadVault && !_usesNutstoreWebDav) await _native('webdavProbe');
           if (epoch == _epoch) {
             await _prepare(epoch,
                 strategy: strategy, remotePassword: remotePassword);
@@ -619,12 +599,15 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         try {
           await refresh();
           if (vaultDownload && connected && epoch == _epoch && !hasPreview) {
+            if (_usesNutstoreWebDav && await _guardNutstoreLock(epoch)) return;
             if (await _resumePending(epoch) || epoch != _epoch || !unlocked) return;
             await _prepare(epoch);
             final planId = preview['plan_id'];
             if (epoch == _epoch && planId is String && conflicts.isEmpty &&
-                preview['lineage_confirmation_required'] != true) {
-              await _apply(epoch, planId);
+                preview['lineage_confirmation_required'] != true &&
+                (!_usesNutstoreWebDav || (_canApplyAutomatically(preview) &&
+                    (_manualPreviewLocation != settings['location'] || preview['download_only'] == true)))) {
+              await _apply(epoch, planId, automatic: true);
             }
           }
         } finally { await _syncSettings(epoch); }
@@ -819,15 +802,371 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     return true;
   }
 
+  bool _sameStoredHead(Object? left, Object? right) {
+    if (left == null && right == null) return true;
+    if (left is! Map || right is! Map) return false;
+    return lockCanonical(left) == lockCanonical(right);
+  }
+
+  Object? _remoteHead(Map<String, dynamic> remote) => remote['empty'] == true ? null : remote['head'];
+
+  Future<File> _lockJournalFile() async {
+    final String home;
+    if (Platform.isAndroid) {
+      final paths = await _channel.invokeMapMethod<String, dynamic>('androidPaths');
+      final value = paths?['home'];
+      if (value is! String || value.isEmpty) throw StateError('sync.lock.unknown');
+      home = value;
+    } else {
+      final value = Platform.environment['HOME'];
+      if (value == null || value.isEmpty) throw StateError('sync.lock.unknown');
+      home = value;
+    }
+    final folder = Platform.isMacOS && kDebugMode ? '.credpivot-debug' : '.credpivot';
+    return File('$home/$folder/remote-lock.json');
+  }
+
+  Future<LockHttpResult> _lockExchange(String location, LockExchange request) async {
+    try {
+      final result = await _native('webdavLockHttp', {
+        'location': location,
+        'method': request.method,
+        'path': request.path,
+        if (request.destination != null) 'destination': request.destination,
+        if (request.body != null) 'body_base64': base64Encode(request.body!),
+      });
+      final status = result['status'];
+      final encoded = result['body_base64'];
+      if (status is! int) return const LockHttpResult.unknown();
+      return LockHttpResult(status, encoded is String ? base64Decode(encoded) : const <int>[]);
+    } on PlatformException {
+      return const LockHttpResult.unknown();
+    }
+  }
+
+  Future<RemoteLock> _locks() async {
+    final scope = LockScope(settings['location']?.toString() ?? '', settings['username']?.toString() ?? '', settings['root']?.toString() ?? '');
+    if (_remoteLock != null && _remoteLockKey == scope.key) return _remoteLock!;
+    _remoteLock = RemoteLock(await _lockJournalFile(), (request) => _lockExchange(scope.location, request), scope);
+    _remoteLockKey = scope.key;
+    return _remoteLock!;
+  }
+
+  Future<LockOutcome> _acquireNutstore(RemoteLock lock) async {
+    final host = await AgentBridge.syncHostInfo();
+    return lock.acquire(
+      deviceName: host['sync_host_name']?.toString() ?? '',
+      platform: Platform.isAndroid ? 'android' : 'macos');
+  }
+
+  void _showLock(LockOutcome outcome) {
+    if (outcome.kind == 'busy') {
+      lastResult = tr('sync.lock.busy', args: {
+        'name': outcome.holder.isEmpty ? tr('sync.host.unknown') : outcome.holder,
+        'time': outcome.createdAt.isEmpty ? tr('sync.host.unknown') : outcome.createdAt,
+      });
+    } else if (outcome.kind == 'retryable') {
+      lastResult = tr('sync.lock.retryable');
+    } else {
+      lastResult = tr('sync.lock.unknown');
+    }
+    notifyListeners();
+  }
+
+  void _dropUploadablePreview() {
+    if (preview['plan_id'] is String && preview['download_only'] != true) preview = {};
+  }
+
+  void _blockLockJournal() {
+    _lockJournalBlocked = true;
+    _nutstoreLockEnabled = false;
+    _dropUploadablePreview();
+    final notice = tr('sync.lock.journal');
+    if (lastResult != notice) {
+      lastResult = notice;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _loadNutstoreLockEnabled() async {
+    final location = settings['location'];
+    final epoch = _epoch;
+    if (!_usesNutstoreWebDav) {
+      _nutstoreLockEnabled = false;
+      _lockJournalBlocked = false;
+      return;
+    }
+    try {
+      final enabled = await (await _locks()).publishEnabled();
+      if (epoch != _epoch || settings['location'] != location) return;
+      _nutstoreLockEnabled = enabled;
+      _lockJournalBlocked = false;
+      if (!enabled) _dropUploadablePreview();
+      if (lastResult == tr('sync.lock.journal')) lastResult = '';
+    } catch (_) {
+      if (epoch == _epoch && settings['location'] == location) _blockLockJournal();
+    }
+  }
+
+  Future<void> setNutstoreLockEnabled(bool enabled) => _run((epoch) async {
+        final location = settings['location'];
+        if (location is! String || location.isEmpty) {
+          throw PlatformException(code: 'sync.lock.unknown', message: tr('sync.lock.unknown'));
+        }
+        final lock = await _locks();
+        await lock.setPublishEnabled(enabled);
+        if (epoch != _epoch || !unlocked || settings['location'] != location) return;
+        _nutstoreLockEnabled = enabled;
+        preview = {};
+        _remote = null;
+        _due = DateTime.now();
+        lastResult = tr(enabled ? 'sync.lock.enabled' : 'sync.lock.disabled');
+        notifyListeners();
+        if (!enabled) await _guardNutstoreLock(epoch);
+      }, vaultOperation: false);
+
+  Future<String?> _nutstoreUploadBlock() async {
+    if (!_usesNutstoreWebDav) return null;
+    await _loadNutstoreLockEnabled();
+    if (_lockJournalBlocked) return 'sync.lock.journal';
+    return _nutstoreLockEnabled ? null : 'sync.lock.disabled';
+  }
+
+  bool _canApplyAutomatically(Map<String, dynamic> plan) {
+    final conflicts = plan['conflicts'];
+    return (conflicts is! List || conflicts.isEmpty) &&
+        plan['initial'] != true &&
+        plan['password_updated'] != true &&
+        plan['independent_password_confirmed'] != true &&
+        plan['lineage_confirmation_required'] != true &&
+        plan['remote_missing'] != true;
+  }
+
+  Future<void> _acknowledgeHead(String location, Object? head) async {
+    try {
+      await _agent({'type': 'sync_acknowledge', 'location': location, 'head': head});
+    } catch (error) {
+      final status = await _agent({'type': 'sync_status'});
+      if (!_sameStoredHead(status['known_head'], head)) rethrow;
+    }
+  }
+
+  Future<bool> _guardNutstoreLock(int epoch) async {
+    final location = settings['location'];
+    if (location is! String) return true;
+    final RemoteLock lock;
+    final bool headPending;
+    try {
+      lock = await _locks();
+      headPending = await lock.headWritePending();
+    } catch (_) {
+      if (epoch == _epoch && settings['location'] == location) _blockLockJournal();
+      return false;
+    }
+    if (epoch != _epoch || !unlocked || settings['location'] != location) return true;
+    if (!headPending) {
+      try {
+        if (!canUploadVault) {
+          if (!await lock.releaseAfterDisable()) _showLock(const LockOutcome('unknown'));
+        } else if (await lock.releasePending() && !await lock.release()) {
+          _showLock(const LockOutcome('unknown'));
+          return true;
+        }
+      } catch (_) {
+        if (epoch == _epoch && settings['location'] == location) _blockLockJournal();
+      }
+      return false;
+    }
+    final remote = await _native('webdavRead');
+    if (epoch != _epoch || !unlocked || settings['location'] != location || remote['location'] != location && remote['empty'] != true) {
+      return true;
+    }
+    final pending = await lock.pendingHeads();
+    final head = _remoteHead(remote);
+    if (_sameStoredHead(head, pending.intended)) {
+      await _acknowledgeHead(location, pending.intended);
+      await lock.clearHeadWritePending();
+      if (!await lock.release()) _showLock(const LockOutcome('unknown'));
+      if (epoch != _epoch || !unlocked || settings['location'] != location) return true;
+      await _completeSync(epoch, location, pending.intended, remote['etag']);
+      return true;
+    }
+    _showLock(LockOutcome(_sameStoredHead(head, pending.base) ? 'retryable' : 'unknown'));
+    if (_sameStoredHead(head, pending.base)) lastResult = tr('sync.lock.headPending');
+    notifyListeners();
+    // 应用旧 head 的仅下载计划也会消费 Agent 的待发布记录。
+    return true;
+  }
+
+  Future<bool> _nutstoreBaseHeld(int epoch, String location, Object? expectedHead, RemoteLock lock,
+      {required bool automatic}) async {
+    final outcome = await _acquireNutstore(lock);
+    if (outcome.kind == 'releasePending') {
+      if (!await lock.release()) _showLock(const LockOutcome('unknown'));
+      return false;
+    }
+    if (outcome.kind != 'acquired') {
+      _showLock(outcome);
+      if (automatic) preview = {};
+      return false;
+    }
+    final Map<String, dynamic> remote;
+    try {
+      remote = await _native('webdavRead');
+    } catch (_) {
+      try { await lock.release(); } catch (_) {}
+      rethrow;
+    }
+    if (epoch != _epoch || !unlocked || settings['location'] != location) {
+      await lock.release();
+      return false;
+    }
+    if (_sameStoredHead(_remoteHead(remote), expectedHead)) return true;
+    if (await lock.headWritePending()) {
+      lastResult = tr('sync.lock.headPending');
+      notifyListeners();
+      return false;
+    }
+    final released = await lock.release();
+    preview = {};
+    _remote = null;
+    if (epoch != _epoch || !unlocked || settings['location'] != location) return false;
+    if (!automatic) {
+      _manualPreviewLocation = location;
+      throw AgentException('sync_error', 'sync.lock.previewChanged');
+    }
+    if (!released) {
+      _showLock(const LockOutcome('unknown'));
+      return false;
+    }
+    if (_rebasing) return false;
+    await _prepare(epoch);
+    if (epoch != _epoch || !unlocked || settings['location'] != location) return false;
+    if (!_canApplyAutomatically(preview)) return false;
+    final planId = preview['plan_id'];
+    if (planId is! String) return false;
+    _rebasing = true;
+    try {
+      await _apply(epoch, planId, automatic: true);
+    } finally {
+      _rebasing = false;
+    }
+    return false;
+  }
+
+  Future<Map<String, dynamic>?> _finishLockedPublish(int epoch, String location, Map<String, dynamic> request,
+      Map<String, dynamic> published, RemoteLock lock) async {
+    remoteBackupPath = published['remote_backup_path']?.toString() ?? '';
+    progress = 'sync.progress.acknowledging';
+    notifyListeners();
+    await _acknowledgeHead(location, request['head']);
+    await lock.clearHeadWritePending();
+    if (!await lock.release()) _showLock(const LockOutcome('unknown'));
+    if (epoch != _epoch || !unlocked || settings['location'] != location) return null;
+    storageUploadPaused = false;
+    return published;
+  }
+
+  Future<Map<String, dynamic>?> _sendLockedPublication(int epoch, String location, Map<String, dynamic> request) async {
+    final lock = await _locks();
+    final outcome = await _acquireNutstore(lock);
+    if (outcome.kind == 'releasePending') {
+      if (!await lock.release()) _showLock(const LockOutcome('unknown'));
+      return null;
+    }
+    if (outcome.kind != 'acquired') {
+      _showLock(outcome);
+      return null;
+    }
+    final id = await lock.currentLockId();
+    if (id == null) {
+      _showLock(const LockOutcome('unknown'));
+      return null;
+    }
+    try {
+      final prepared = await _native('webdavPublish', {...request, 'lock_id': id, 'defer_head': true});
+      if (epoch != _epoch || !unlocked || settings['location'] != location) {
+        if (!await lock.headWritePending()) await lock.release();
+        return null;
+      }
+      if (prepared['published'] == true) return await _finishLockedPublish(epoch, location, request, prepared, lock);
+      if (prepared['prepared'] != true) {
+        await lock.release();
+        return null;
+      }
+      final commit = {...request}..remove('ovb');
+      final checked = await _native('webdavPublish', {...commit, 'lock_id': id, 'commit_check': true});
+      if (epoch != _epoch || !unlocked || settings['location'] != location) {
+        if (!await lock.headWritePending()) await lock.release();
+        return null;
+      }
+      if (checked['published'] == true) return await _finishLockedPublish(epoch, location, request, checked, lock);
+      if (checked['checked'] != true) {
+        await lock.release();
+        return null;
+      }
+      await lock.markHeadWritePending(base: request['expected_head'], intended: request['head'] as Object);
+      if (epoch != _epoch || !unlocked || settings['location'] != location) {
+        await lock.clearHeadWritePending();
+        await lock.release();
+        return null;
+      }
+      final committed = await _native('webdavPublish', {
+        ...commit,
+        'lock_id': id,
+        'commit_put': true,
+        'head_exists': checked['head_exists'] == true,
+        if (checked['staged_head'] is String) 'staged_head': checked['staged_head'],
+      });
+      if (committed['published'] == true && checked['remote_backup_path'] != null) {
+        committed['remote_backup_path'] = checked['remote_backup_path'];
+      }
+      if (committed['head_not_attempted'] == true) {
+        await lock.clearHeadWritePending();
+        await lock.release();
+        final code = committed['error'];
+        if (code is String && code.isNotEmpty) {
+          throw PlatformException(code: code, message: tr(code));
+        }
+        return null;
+      }
+      if (epoch != _epoch || !unlocked || settings['location'] != location || committed['published'] != true) return null;
+      return await _finishLockedPublish(epoch, location, request, committed, lock);
+    } on PlatformException {
+      // 传输层抛出的错误可能发生在请求已经发出之后。只有 head_not_attempted 才表示确认没发出。
+      if (!await lock.headWritePending()) {
+        try { await lock.release(); } catch (_) {}
+      }
+      rethrow;
+    } catch (error) {
+      if (!await lock.headWritePending()) {
+        try { await lock.release(); } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
   Future<Map<String, dynamic>?> _sendPublication(int epoch, String location, Map<String, dynamic> request) async {
+    final block = await _nutstoreUploadBlock();
+    if (block != null) {
+      _dropUploadablePreview();
+      lastResult = tr(block);
+      notifyListeners();
+      return null;
+    }
     final limit = await _readStorageLimit(location, epoch);
     if (epoch != _epoch || !unlocked || settings['location'] != location) return null;
     progress = 'sync.progress.uploading';
     notifyListeners();
-    final published = await _native('webdavPublish', {
+    final payload = {
       ...request, 'location': location,
       if (limit != null) 'storage_limit_bytes': limit * _bytesPerMiB,
-    });
+    };
+    if (_usesNutstoreWebDav) {
+      if (!canUploadVault) return null;
+      return _sendLockedPublication(epoch, location, payload);
+    }
+    final published = await _native('webdavPublish', payload);
     if (epoch != _epoch || !unlocked || settings['location'] != location || published['published'] != true) return null;
     remoteBackupPath = published['remote_backup_path']?.toString() ?? '';
     progress = 'sync.progress.acknowledging';
@@ -838,9 +1177,16 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     return published;
   }
 
-  Future<void> _apply(int epoch, String planId) async {
+  Future<void> _apply(int epoch, String planId, {bool automatic = false}) async {
     final remote = _remote;
     final location = settings['location'];
+    final block = _usesNutstoreWebDav ? await _nutstoreUploadBlock() : null;
+    if (block != null && preview['download_only'] != true) {
+      _dropUploadablePreview();
+      lastResult = tr(block);
+      notifyListeners();
+      return;
+    }
     if (_compatibilityBlocked || preview['plan_id'] != planId || remote == null ||
         location is! String || remote['location'] != location) {
       throw AgentException('sync_error', 'sync.errors.previewExpired');
@@ -855,26 +1201,50 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (_compatibilityBlocked || preview['plan_id'] != planId || settings['location'] != location) {
       throw AgentException('sync_error', 'sync.errors.previewExpired');
     }
-    final result = await _agent({'type': 'sync_apply', 'plan_id': planId,
-      'host_name': hostInfo['sync_host_name'] ?? ''});
-    if (epoch != _epoch || !unlocked) return;
-    preview = {};
-    backupPath = result['backup_path']?.toString() ?? backupPath;
-    if (result['changed'] == true) AgentBridge.notifyVaultChanged();
-    if (result['no_upload'] != true) {
-      final published = await _sendPublication(epoch, location, {
-        'etag': tag,
-        'expected_head': expectedHead,
-        'head': result['head'],
-        'ovb': result['ovb'],
-      });
-      if (published == null) return;
-      cleanupHead = result['head'];
-      cleanupTag = published['etag'];
+    if (_usesNutstoreWebDav && await _guardNutstoreLock(epoch)) return;
+    final RemoteLock? heldLock;
+    if (_usesNutstoreWebDav && preview['download_only'] != true) {
+      if (!canUploadVault || preview['plan_id'] != planId) return;
+      final lock = await _locks();
+      heldLock = lock;
+      if (!await _nutstoreBaseHeld(epoch, location, expectedHead, lock,
+          automatic: automatic && _canApplyAutomatically(preview))) return;
+    } else {
+      heldLock = null;
     }
-    await _completeSync(epoch, location, cleanupHead, cleanupTag,
-      upToDate: result['no_upload'] == true && result['changed'] != true,
-      gitIdentityPending: result['git_identity_update_pending'] == true);
+    if (epoch != _epoch || !unlocked || settings['location'] != location || preview['plan_id'] != planId) {
+      await heldLock?.release();
+      return;
+    }
+    try {
+      final result = await _agent({'type': 'sync_apply', 'plan_id': planId,
+        'host_name': hostInfo['sync_host_name'] ?? ''});
+      if (epoch != _epoch || !unlocked) return;
+      if (!automatic && _manualPreviewLocation == location) _manualPreviewLocation = null;
+      preview = {};
+      backupPath = result['backup_path']?.toString() ?? backupPath;
+      if (result['changed'] == true) AgentBridge.notifyVaultChanged();
+      if (result['no_upload'] != true) {
+        final published = await _sendPublication(epoch, location, {
+          'etag': tag,
+          'expected_head': expectedHead,
+          'head': result['head'],
+          'ovb': result['ovb'],
+        });
+        if (published == null) return;
+        cleanupHead = result['head'];
+        cleanupTag = published['etag'];
+      } else if (heldLock != null) {
+        await heldLock.release();
+      }
+      await _completeSync(epoch, location, cleanupHead, cleanupTag,
+        upToDate: result['no_upload'] == true && result['changed'] != true,
+        gitIdentityPending: result['git_identity_update_pending'] == true);
+    } catch (error) {
+      // release 会保留结果未明的写入所持有的锁。
+      try { await heldLock?.release(); } catch (_) {}
+      rethrow;
+    }
   }
 
   Future<void> _completeSync(int epoch, String location, dynamic cleanupHead, dynamic cleanupTag,
@@ -885,7 +1255,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (_remoteChangedWhileLocked == location) _remoteChangedWhileLocked = null;
     if (status['pending_upload'] != true) storageUploadPaused = false;
     // 仅在远端发布/确认和状态刷新完成后展示成功；清理失败另行提示。
-    lastResult = tr(writesPaused ? 'sync.status.downloadChecked' : upToDate ? 'sync.result.upToDate' : 'sync.result.completed');
+    lastResult = tr(!canUploadVault ? 'sync.status.downloadChecked' : upToDate ? 'sync.result.upToDate' : 'sync.result.completed');
     if (gitIdentityPending) {
       lastResult += '\n${tr('ssh.git.identity.updatePending')}';
     }
@@ -1201,6 +1571,91 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
     return '${(bytes / WebDavSync._bytesPerMiB).toStringAsFixed(1)} MiB';
   }
 
+  Future<void> _copyName(String name) async {
+    var message = 'common.copied';
+    try {
+      await Clipboard.setData(ClipboardData(text: name));
+    } on PlatformException {
+      message = 'common.operationFailed';
+    }
+    if (mounted && _valid) setState(() => _notice = tr(message));
+  }
+
+  void _toggleFile(String id, bool selected) {
+    setState(() {
+      if (selected) { _selected.add(id); } else { _selected.remove(id); }
+    });
+  }
+
+  /// 手机弹窗很窄，文件名、时间和状态分列，避免状态词被从中间折断。
+  Widget _androidBackupTile(Map<String, dynamic> row, String title, String name, String status) {
+    final removable = row['deletable'] == true;
+    final id = row['id'] as String;
+    final checked = _selected.contains(id);
+    final canToggle = removable && !_busy;
+    final muted = TextStyle(color: AppColors.muted, fontSize: 13, height: 1.35);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Checkbox(
+          value: checked,
+          visualDensity: VisualDensity.compact,
+          onChanged: canToggle ? (value) => _toggleFile(id, value == true) : null,
+        ),
+        Expanded(child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: canToggle ? () => _toggleFile(id, !checked) : null,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 10, bottom: 8),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title, style: Theme.of(context).textTheme.titleSmall),
+              const SizedBox(height: 4),
+              Text(name, style: Theme.of(context).textTheme.bodyMedium),
+              const SizedBox(height: 4),
+              Text(widget.formatTime(row['time_ms']), style: muted),
+              const SizedBox(height: 2),
+              Wrap(spacing: 6, runSpacing: 2, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                Text(_formatBytes(row['bytes'] as num?), style: muted),
+                Text('·', style: muted),
+                Text(status, style: muted),
+              ]),
+            ]),
+          ),
+        )),
+        IconButton(
+          tooltip: tr('sync.storage.copyFileName'),
+          icon: const Icon(Icons.copy_outlined),
+          onPressed: _busy ? null : () => _copyName(name),
+        ),
+      ]),
+    );
+  }
+
+  Widget _androidStorageActions(BuildContext context, {required bool valid, required Set<String> suggested, required String? pendingDirectory}) {
+    final ready = !_busy && valid;
+    final buttonStyle = TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 8), visualDensity: VisualDensity.compact);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(children: [
+        Expanded(child: OutlinedButton(
+          style: buttonStyle,
+          onPressed: ready && suggested.isNotEmpty ? () => setState(() => _selected.addAll(suggested)) : null,
+          child: const LText('sync.storage.selectSuggested', maxLines: 2, textAlign: TextAlign.center),
+        )),
+        const SizedBox(width: 8),
+        Expanded(child: FilledButton(
+          style: buttonStyle,
+          onPressed: ready && _selected.isNotEmpty ? _applySelection : null,
+          child: LText(pendingDirectory == null ? 'common.delete' : 'sync.storage.moveToPendingDelete', maxLines: 2, textAlign: TextAlign.center),
+        )),
+      ]),
+      const SizedBox(height: 4),
+      Row(children: [
+        TextButton(onPressed: _busy && valid ? null : () => Navigator.pop(context), child: const LText('common.close')),
+        TextButton(onPressed: ready ? _load : null, child: const LText('common.refresh')),
+      ]),
+    ]);
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.sync,
@@ -1221,14 +1676,8 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
         }
         if (oldest != null) suggested.add(oldest['id'] as String);
       }
-      return PopScope(
-        canPop: !_busy || !valid,
-        child: AlertDialog(
-          title: const LText('sync.storage.manage'),
-          content: SizedBox(
-            width: 610,
-            height: MediaQuery.sizeOf(context).height * .55,
-            child: !valid ? const LText('sync.cleanup.changed') : Column(
+      final android = Theme.of(context).platform == TargetPlatform.android;
+      final body = !valid ? const LText('sync.cleanup.changed') : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (_busy) const LinearProgressIndicator(),
@@ -1267,40 +1716,66 @@ class _RemoteStorageDialogState extends State<_RemoteStorageDialog> {
                         : suggested.contains(row['id']) ? 'sync.storage.suggested'
                         : removable ? 'sync.storage.deletable' : 'sync.storage.kept');
                     final name = (row['name'] as String).split('/').last;
+                    final title = sequence is int ? tr('sync.storage.snapshotVersion', args: {
+                      'version': sequence, 'role': role,
+                    }) : role;
+                    if (Theme.of(context).platform == TargetPlatform.android) {
+                      return _androidBackupTile(row, title, name, status);
+                    }
                     return Row(children: [
                       Expanded(child: CheckboxListTile(
                         controlAffinity: ListTileControlAffinity.leading,
                         value: _selected.contains(row['id']),
-                        onChanged: removable && !_busy ? (checked) => setState(() {
-                          final id = row['id'] as String;
-                          if (checked == true) { _selected.add(id); } else { _selected.remove(id); }
-                        }) : null,
-                        title: Text(sequence is int ? tr('sync.storage.snapshotVersion', args: {
-                          'version': sequence, 'role': role,
-                        }) : role, style: Theme.of(context).textTheme.titleSmall),
+                        onChanged: removable && !_busy ? (checked) => _toggleFile(row['id'] as String, checked == true) : null,
+                        title: Text(title, style: Theme.of(context).textTheme.titleSmall),
                         subtitle: Text('$name\n${widget.formatTime(row['time_ms'])}  ·  ${_formatBytes(row['bytes'] as num?)}  ·  $status'),
                         isThreeLine: true,
                       )),
                       IconButton(
                         tooltip: tr('sync.storage.copyFileName'),
                         icon: const Icon(Icons.copy_outlined),
-                        onPressed: _busy ? null : () async {
-                          var message = 'common.copied';
-                          try {
-                            await Clipboard.setData(ClipboardData(text: name));
-                          } on PlatformException {
-                            message = 'common.operationFailed';
-                          }
-                          if (mounted && _valid) setState(() => _notice = tr(message));
-                        },
+                        onPressed: _busy ? null : () => _copyName(name),
                       ),
                       const SizedBox(width: 8),
                     ]);
                   },
                 )),
               ],
+      );
+      if (android) {
+        return PopScope(
+          canPop: !_busy || !valid,
+          child: Dialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
+            child: SizedBox(
+              width: double.maxFinite,
+              height: MediaQuery.sizeOf(context).height * .9,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 16, 0),
+                  child: DefaultTextStyle(
+                    style: Theme.of(context).textTheme.titleLarge!,
+                    child: const LText('sync.storage.manage'),
+                  ),
+                ),
+                Expanded(child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 4, 4, 0),
+                  child: body,
+                )),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                  child: _androidStorageActions(context, valid: valid, suggested: suggested, pendingDirectory: pendingDirectory),
+                ),
+              ]),
             ),
           ),
+        );
+      }
+      return PopScope(
+        canPop: !_busy || !valid,
+        child: AlertDialog(
+          title: const LText('sync.storage.manage'),
+          content: SizedBox(width: 610, height: MediaQuery.sizeOf(context).height * .55, child: body),
           actions: [
             TextButton(onPressed: _busy && valid ? null : () => Navigator.pop(context), child: const LText('common.close')),
             TextButton(onPressed: _busy || !valid ? null : _load, child: const LText('common.refresh')),
@@ -2757,7 +3232,7 @@ class WebDavSyncPage extends StatelessWidget {
                                   ? 'sync.status.automatic'
                                   : 'sync.status.paused')
                               : 'sync.status.notConnected'),
-                          if (sync.writesPaused) ...[
+                          if (sync.writesPaused && !sync._usesNutstoreWebDav) ...[
                             const SizedBox(height: 12),
                             AppNotice(tr(sync.settings['write_pause_reason'] == 'sync.errors.probeJournal'
                                 ? 'sync.status.writeJournalUnavailable' : 'sync.status.writesPaused')),
@@ -2765,6 +3240,18 @@ class WebDavSyncPage extends StatelessWidget {
                               onPressed: !sync.unlocked || sync.busy ? null : () => sync.interact(() => _configure(context)),
                               child: const LText('sync.actions.retestWrites'),
                             )),
+                          ],
+                          if (sync._usesNutstoreWebDav) ...[
+                            const SizedBox(height: 12),
+                            AppNotice(tr(sync.lockJournalBlocked
+                                ? 'sync.lock.journal'
+                                : sync.nutstoreLockEnabled ? 'sync.lock.enabled' : 'sync.lock.enableHelp')),
+                            if (!sync.lockJournalBlocked) Align(alignment: Alignment.centerLeft, child: OutlinedButton(
+                              onPressed: !sync.unlocked || sync.busy ? null
+                                  : () => sync.setNutstoreLockEnabled(!sync.nutstoreLockEnabled),
+                              child: LText(sync.nutstoreLockEnabled ? 'sync.lock.disable' : 'sync.lock.enable'),
+                            )),
+                            if (sync.settings['has_pending_moves'] == true) AppNotice(tr('sync.lock.movesPaused')),
                           ],
                           if (sync.unlocked) ...[
                             const SizedBox(height: 10),

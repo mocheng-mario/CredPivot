@@ -12142,6 +12142,93 @@
       "placeholders": {},
       "locations": ["webdav_sync.dart"]
     },
+    "sync.lock.busy": {
+      "source": "另一台设备正在发布（{name}，{time}）。本机改动会保留。",
+      "translation": "另一台设备正在发布（{name}，{time}）。本机改动会保留。",
+      "description": "坚果云协作锁被其他设备持有。",
+      "placeholders": {
+        "name": {"description": "Value for name. Keep {name} unchanged."},
+        "time": {"description": "Value for time. Keep {time} unchanged."}
+      },
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.unknown": {
+      "source": "无法确认远端发布锁或上次发布是否已经生效，已停止继续写入。",
+      "translation": "无法确认远端发布锁或上次发布是否已经生效，已停止继续写入。",
+      "description": "坚果云协作锁状态不确定时停止发布。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.retryable": {
+      "source": "这次没有拿到发布锁，本机改动会保留，稍后会再试。",
+      "translation": "这次没有拿到发布锁，本机改动会保留，稍后会再试。",
+      "description": "坚果云协作锁本次未取得，可以稍后重试。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.enable": {
+      "source": "为此保险库启用协作锁",
+      "translation": "为此保险库启用协作锁",
+      "description": "只给当前坚果云目录写入锁发布记录。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.disable": {
+      "source": "关闭此保险库的协作锁",
+      "translation": "关闭此保险库的协作锁",
+      "description": "只关闭当前坚果云目录的锁发布记录。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.enableHelp": {
+      "source": "当前坚果云保险库仅下载。请先确认旧写入端已停止，并且这个目录的交接已经验收，再启用协作锁上传。",
+      "translation": "当前坚果云保险库仅下载。请先确认旧写入端已停止，并且这个目录的交接已经验收，再启用协作锁上传。",
+      "description": "启用当前保险库协作锁前的说明。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.enabled": {
+      "source": "当前保险库已启用协作锁。发布时需要先取得远端锁。",
+      "translation": "当前保险库已启用协作锁。发布时需要先取得远端锁。",
+      "description": "当前保险库的锁发布已经写入。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.disabled": {
+      "source": "当前坚果云保险库仅下载。启用协作锁后才可上传。",
+      "translation": "当前坚果云保险库仅下载。启用协作锁后才可上传。",
+      "description": "未启用协作锁时仅下载。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.journal": {
+      "source": "本机锁记录无法读取，已暂停保险库上传。下载仍可继续。",
+      "translation": "本机锁记录无法读取，已暂停保险库上传。下载仍可继续。",
+      "description": "锁日志损坏或过大时暂停写入并保留下载。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.movesPaused": {
+      "source": "坚果云历史备份移动已暂停，已有待移动记录会保留。",
+      "translation": "坚果云历史备份移动已暂停，已有待移动记录会保留。",
+      "description": "坚果云历史备份移动暂停时的队列提示。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.previewChanged": {
+      "source": "远端版本已变化。请重新预览并确认同步方案。",
+      "translation": "远端版本已变化。请重新预览并确认同步方案。",
+      "description": "坚果云手动确认的预览过期时暂停自动应用。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.lock.headPending": {
+      "source": "上次发布的结果还不能确认。在确认之前不会再次写入，避免覆盖另一台设备。",
+      "translation": "上次发布的结果还不能确认。在确认之前不会再次写入，避免覆盖另一台设备。",
+      "description": "head 写入结果未知时继续持锁并停止发布。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.status.writeJournalUnavailable": {
       "source": "无法读取本机 WebDAV 探测记录，写入已暂停。仍可下载或断开连接。",
       "translation": "无法读取本机 WebDAV 探测记录，写入已暂停。仍可下载或断开连接。",
@@ -14064,6 +14151,13 @@
       "locations": [
         "webdav_sync.dart"
       ]
+    },
+    "sync.storage.role.publishStage": {
+      "source": "发布暂存文件",
+      "translation": "发布暂存文件",
+      "description": "坚果云首次发布使用的暂存入口。",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
     },
     "sync.storage.role.gate": {
       "source": "初始化保护目录",
