@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -14,6 +15,43 @@ class AgentBridge {
   static String activePartitionId = personalPartitionId;
   static const _channel = MethodChannel('credpivot/agent');
   static Future<bool>? _agentReadyCheck;
+  static int? _vaultOperationGeneration;
+  static int _vaultOperationEpoch = 0;
+  static int _vaultStatusRequest = 0;
+  static int _vaultStatusResponse = 0;
+  static final _vaultOperationZoneKey = Object();
+  static final _vaultOperationZoneEpochKey = Object();
+
+  static void cancelVaultOperations() {
+    _vaultOperationGeneration = null;
+    _vaultOperationEpoch++;
+    if (Platform.isMacOS) {
+      unawaited(_channel.invokeMethod<void>('cancelVaultOperations').catchError((Object _) {}));
+    }
+  }
+
+  static Future<T> withVaultOperation<T>(Future<T> Function() action, {bool enabled = true}) async {
+    if (!Platform.isMacOS || !enabled) return action();
+    // 嵌套调用继承原操作的会话，不能在重新解锁后借用新的会话。
+    final session = Zone.current[_vaultOperationZoneKey] as int? ?? _vaultOperationGeneration;
+    if (session == null) throw AgentException('locked', tr('common.unlockFirst'));
+    final epoch = Zone.current[_vaultOperationZoneEpochKey] as int? ?? _vaultOperationEpoch;
+    if (epoch != _vaultOperationEpoch) throw AgentException('locked', tr('common.unlockFirst'));
+    final id = await _channel.invokeMethod<String>('beginVaultOperation', session);
+    if (id == null) {
+      if (epoch == _vaultOperationEpoch && session == _vaultOperationGeneration) notifyVaultLocked();
+      throw AgentException('locked', tr('common.unlockFirst'));
+    }
+    try {
+      if (epoch != _vaultOperationEpoch) throw AgentException('locked', tr('common.unlockFirst'));
+      return await runZoned(action, zoneValues: {
+        _vaultOperationZoneKey: session,
+        _vaultOperationZoneEpochKey: epoch,
+      });
+    } finally {
+      await _channel.invokeMethod<void>('endVaultOperation', id);
+    }
+  }
 
   /// 接收菜单栏/系统触发的锁定通知。
   static void Function()? _onVaultLocked;
@@ -119,6 +157,8 @@ class AgentBridge {
 
   static Future<Map<String, dynamic>> request(Map<String, dynamic> body,
       {String? partitionId, bool allPartitions = false}) async {
+    final operationEpoch = _vaultOperationEpoch;
+    final statusRequest = body['type'] == 'status' ? ++_vaultStatusRequest : 0;
     const scopedTypes = {'credential_list', 'credential_save', 'import_bitwarden', 'totp_list', 'totp_create',
       'ssh_key_list', 'ssh_key_generate', 'server_profile_list', 'server_profile_create',
       'recovery_codes_list', 'recovery_codes_create', 'credential_group_list', 'credential_group_create', 'passkey_list'};
@@ -143,6 +183,20 @@ class AgentBridge {
         decoded['message'] as String? ?? 'unknown',
         decoded['details'] is Map ? Map<String, dynamic>.from(decoded['details'] as Map) : null,
       );
+    }
+    // 锁定前的状态响应以及乱序返回的旧响应，不能覆盖新会话的登记依据。
+    if (statusRequest > _vaultStatusResponse && operationEpoch == _vaultOperationEpoch) {
+      _vaultStatusResponse = statusRequest;
+      final payload = decoded['payload'] as Map?;
+      if (payload?['unlocked'] == true) {
+        final session = (payload?['vault_lock_generation'] as num?)?.toInt();
+        if (_vaultOperationGeneration != null && _vaultOperationGeneration != session) {
+          cancelVaultOperations();
+        }
+        _vaultOperationGeneration = session;
+      } else if (_vaultOperationGeneration != null) {
+        cancelVaultOperations();
+      }
     }
     return decoded;
   }

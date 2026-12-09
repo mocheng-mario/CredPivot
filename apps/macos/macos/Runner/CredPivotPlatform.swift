@@ -948,7 +948,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     func checked(_ key: String, _ statuses: [Int] = [], passed: Bool = true, skipped: Bool = false) {
       onCheck?(["key":key,"passed":passed,"statuses":statuses,"skipped":skipped])
     }
-    guard let location = config["location"] as? String, let root = config["root"] as? String else {
+    guard let location = config["location"] as? String, config["root"] is String else {
       throw WebDAVFailure("sync.errors.configuration")
     }
     if blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
@@ -1285,8 +1285,6 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     guard let visible = try await currentCommit(config), visible.reply.data == body else {
       throw WebDAVFailure("sync.errors.remoteChanged")
     }
-    if unconditional, let token = try? commitToken(visible) { return token }
-    if unconditional { return "" }
     return try commitToken(visible)
   }
   private func verifyEmptyVaultDirectory(_ config: [String: Any]) async throws {
@@ -2595,6 +2593,12 @@ final class CredPivotPlatform: NSObject {
   private var updatePasskeyPartition: ((Int) -> Void)?
   private var shortcutController: CredPivotShortcuts?
   private var foregroundUnlockArmed = true
+  private var vaultOperations: [String: UInt64] = [:]
+  private var refreshingVaultOperations: Set<String> = []
+  private var vaultOperationEpoch = 0
+  private var vaultOperationTimer: Timer?
+  // 开始、前后台更新和结束按提交顺序处理，避免迟到的刷新覆盖结束状态。
+  private let vaultOperationQueue = DispatchQueue(label: "credpivot.vault.operations", qos: .userInitiated)
 
   init(messenger: FlutterBinaryMessenger) {
     channel = FlutterMethodChannel(name: "credpivot/agent", binaryMessenger: messenger)
@@ -2622,12 +2626,66 @@ final class CredPivotPlatform: NSObject {
     return NSApp.isActive && window.isVisible && !window.isMiniaturized
   }
 
+  private func sendVaultOperation(_ id: String, generation: UInt64, action: String,
+                                  completion: ((Bool) -> Void)? = nil) {
+    let foreground = isMainWindowForeground
+    vaultOperationQueue.async {
+      let reply = LocalVaultUnlock.request(["type":"app_operation","operation_id":id,
+        "vault_lock_generation":generation,"action":action,"foreground":foreground])
+      let active = reply?["active"] as? Bool == true
+      DispatchQueue.main.async { completion?(active) }
+    }
+  }
+
+  private func refreshVaultOperations(force: Bool = false) {
+    for (id, generation) in vaultOperations {
+      guard refreshingVaultOperations.insert(id).inserted || force else { continue }
+      sendVaultOperation(id, generation:generation, action:"refresh") { [weak self] active in
+        guard let self = self else { return }
+        self.refreshingVaultOperations.remove(id)
+        guard !active, self.vaultOperations[id] == generation else { return }
+        self.vaultOperations.removeValue(forKey:id)
+        self.stopVaultOperationTimerIfIdle()
+      }
+    }
+  }
+
+  private func stopVaultOperationTimerIfIdle() {
+    if vaultOperations.isEmpty {
+      vaultOperationTimer?.invalidate()
+      vaultOperationTimer = nil
+    }
+  }
+
+  private func startVaultOperationTimerIfNeeded() {
+    guard vaultOperationTimer == nil else { return }
+    let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+      self?.refreshVaultOperations()
+    }
+    vaultOperationTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+    RunLoop.main.add(timer, forMode: .modalPanel)
+  }
+
+  private func cancelVaultOperations() {
+    vaultOperationEpoch += 1
+    let operations = vaultOperations
+    vaultOperations.removeAll()
+    refreshingVaultOperations.removeAll()
+    stopVaultOperationTimerIfIdle()
+    for (id, generation) in operations {
+      sendVaultOperation(id, generation:generation, action:"end")
+    }
+  }
+
   @objc private func appResignedActive() {
+    refreshVaultOperations(force:true)
     // 验证弹窗和原生模态窗口也会暂时夺走焦点，返回时不能再次自动验证。
     foregroundUnlockArmed = !TouchIdGate.isAuthenticating && NSApp.modalWindow == nil
   }
 
   @objc private func appBecameActive() {
+    refreshVaultOperations(force:true)
     guard foregroundUnlockArmed else { return }
     notifyAppForeground()
   }
@@ -3099,12 +3157,14 @@ final class CredPivotPlatform: NSObject {
   }
 
   deinit {
+    vaultOperationTimer?.invalidate()
     sshAuthorizationTimer?.invalidate()
     NotificationCenter.default.removeObserver(self)
   }
 
   @objc private func vaultLockedExternally() {
     DispatchQueue.main.async {
+      self.cancelVaultOperations()
       CredPivotWebDAV.shared.cancel()
       GoogleDriveHTTP.shared.cancel()
       self.channel.invokeMethod("onVaultLocked", arguments: nil)
@@ -3130,6 +3190,31 @@ final class CredPivotPlatform: NSObject {
         let snapshot = info
         DispatchQueue.main.async { result(snapshot) }
       }
+    case "beginVaultOperation":
+      guard let generation = call.arguments as? NSNumber else {
+        result(nil); return
+      }
+      let id = UUID().uuidString.lowercased()
+      let session = generation.uint64Value
+      let epoch = vaultOperationEpoch
+      sendVaultOperation(id, generation:session, action:"begin") { active in
+        guard active, epoch == self.vaultOperationEpoch else {
+          if active { self.sendVaultOperation(id, generation:session, action:"end") }
+          result(nil); return
+        }
+        self.vaultOperations[id] = session
+        self.refreshVaultOperations()
+        self.startVaultOperationTimerIfNeeded()
+        result(id)
+      }
+    case "endVaultOperation":
+      guard let id = call.arguments as? String,
+            let generation = vaultOperations.removeValue(forKey:id) else { result(nil); return }
+      stopVaultOperationTimerIfIdle()
+      sendVaultOperation(id, generation:generation, action:"end") { _ in result(nil) }
+    case "cancelVaultOperations":
+      cancelVaultOperations()
+      result(nil)
     case "isMainWindowForeground":
       let forAutomaticUnlock = call.arguments as? Bool == true
       result(isMainWindowForeground && !TouchIdGate.isAuthenticating && NSApp.modalWindow == nil &&

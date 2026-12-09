@@ -307,7 +307,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     String? compatibilityFailure;
     Object? compatibilityFailureLocation;
     try {
-      await action(epoch);
+      await AgentBridge.withVaultOperation(() => action(epoch));
       if (epoch == _epoch && vaultOperation) {
         _failures = 0;
         if (vaultOperation) _attention = false;
@@ -485,10 +485,10 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
     _storageBusy = true;
     try {
-      final result = await _native('webdavStorage', {
+      final result = await AgentBridge.withVaultOperation(() => _native('webdavStorage', {
         'location': location, 'allow_delete': connected && !_usesNutstoreWebDav && canUploadVault,
         if (selected != null) 'selected': selected,
-      });
+      }));
       if (!unlocked || epoch != _epoch || settings['location'] != location) throw _storageError('sync.cleanup.changed');
       if (result['has_pending_moves'] is bool) {
         settings['has_pending_moves'] = result['has_pending_moves'] == true;
@@ -637,37 +637,39 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     compatibilityPendingResult = '';
     notifyListeners();
     try {
-      // 独立读取，避免进入会确认待发布任务或自动应用的同步流程。
-      final remote = await _native('webdavRead', {'compatibility_only': true});
-      if (!isCurrent()) return;
-      if (remote['location'] != location) throw AgentException('sync_error', 'sync.errors.configuration');
-      if (remote['empty'] == true) {
-        await checkPendingWithoutRemote();
+      await AgentBridge.withVaultOperation(() async {
+        // 独立读取，避免进入会确认待发布任务或自动应用的同步流程。
+        final remote = await _native('webdavRead', {'compatibility_only': true});
         if (!isCurrent()) return;
-        compatibilityResult = tr('sync.compatibility.empty');
-        return;
-      }
-      final result = await _agent({
-        'type': 'sync_check_compatibility',
-        'location': location,
-        'head': remote['head'],
-        'remote_ovb': remote['remote_ovb'],
+        if (remote['location'] != location) throw AgentException('sync_error', 'sync.errors.configuration');
+        if (remote['empty'] == true) {
+          await checkPendingWithoutRemote();
+          if (!isCurrent()) return;
+          compatibilityResult = tr('sync.compatibility.empty');
+          return;
+        }
+        final result = await _agent({
+          'type': 'sync_check_compatibility',
+          'location': location,
+          'head': remote['head'],
+          'remote_ovb': remote['remote_ovb'],
+        });
+        if (!isCurrent()) return;
+        if (_compatibilityBlocked) {
+          _compatibilityBlocked = false;
+          _due = DateTime.now();
+        }
+        compatibilityResult = tr('sync.compatibility.passed', args: {
+          'local': result['local_schema_version'],
+          'remote': result['remote_schema_version'],
+        });
+        final pendingMatchesRemote = result['pending_matches_remote'];
+        if (pendingMatchesRemote is bool) {
+          compatibilityPendingResult = tr(pendingMatchesRemote
+              ? 'sync.compatibility.pendingMatch'
+              : 'sync.compatibility.pendingDifferent');
+        }
       });
-      if (!isCurrent()) return;
-      if (_compatibilityBlocked) {
-        _compatibilityBlocked = false;
-        _due = DateTime.now();
-      }
-      compatibilityResult = tr('sync.compatibility.passed', args: {
-        'local': result['local_schema_version'],
-        'remote': result['remote_schema_version'],
-      });
-      final pendingMatchesRemote = result['pending_matches_remote'];
-      if (pendingMatchesRemote is bool) {
-        compatibilityPendingResult = tr(pendingMatchesRemote
-            ? 'sync.compatibility.pendingMatch'
-            : 'sync.compatibility.pendingDifferent');
-      }
     } catch (error) {
       if (!isCurrent()) return;
       compatibilityResult = _operationError(error);
@@ -761,7 +763,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     // 配置和身份验证窗口打开期间，不启动后台同步来抢占用户的本次操作。
     _interacting = true;
     try {
-      await action();
+      await AgentBridge.withVaultOperation(action, enabled: unlocked);
+    } on AgentException catch (error) {
+      if (error.code != 'locked') rethrow;
     } finally {
       _interacting = false;
     }
@@ -2872,6 +2876,94 @@ class WebDavSyncPage extends StatelessWidget {
     );
   }
 
+  Widget _syncActionSections(BuildContext context) {
+    final sections = <(String, List<Widget>)>[
+      if (sync.connected)
+        (
+          'sync.actions.groupSync',
+          [
+            if (sync.vaultDownload)
+              OutlinedButton(
+                onPressed: sync.busy || sync.scopesChanged ? null : sync.checkCompatibility,
+                child: const LText('sync.compatibility.check'),
+              ),
+            if (sync.vaultDownload)
+              OutlinedButton(
+                onPressed: sync.busy || sync.scopesChanged || sync.needsPassword || sync.status['password_state'] == 'pending_publish'
+                    ? null
+                    : () => sync.interact(() => _initial(context)),
+                child: const LText('sync.actions.reconnect'),
+              ),
+            OutlinedButton(
+              onPressed: sync.busy || sync.scopesChanged ? null : () => sync.interact(() => _toggle(context)),
+              child: LText(sync.settings['automatic'] == true ? 'sync.actions.pause' : 'sync.actions.resume'),
+            ),
+          ],
+        ),
+      if (sync.configured)
+        (
+          'sync.actions.groupStorage',
+          [
+            OutlinedButton(
+              onPressed: sync.busy ? null : () => sync.interact(() => _manageRemoteStorage(context)),
+              child: const LText('sync.storage.manage'),
+            ),
+            OutlinedButton(
+              onPressed: sync.busy ? null : () => sync.interact(() => _editStorageLimit(context)),
+              child: const LText('sync.storage.limit'),
+            ),
+          ],
+        ),
+      if (sync.configured)
+        (
+          'sync.actions.groupConnection',
+          [
+            TextButton(
+              onPressed: sync.busy || sync.scopesChanged ? null : () => sync.interact(() => _configure(context)),
+              child: const LText('sync.actions.configure'),
+            ),
+            TextButton(
+              onPressed: sync.busy || sync.scopesChanged ? null : () => sync.interact(() => _disconnect(context)),
+              child: const LText('sync.actions.disconnect'),
+            ),
+          ],
+        ),
+    ];
+    if (sections.isEmpty) return const SizedBox.shrink();
+    Widget section((String, List<Widget>) item) => DecoratedBox(
+          decoration: BoxDecoration(
+            color: AppColors.background,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              LText(item.$1, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.muted)),
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, runSpacing: 8, children: item.$2),
+            ]),
+          ),
+        );
+    return LayoutBuilder(builder: (context, constraints) {
+      final sideBySide = constraints.maxWidth >= 760 && sections.length > 1;
+      if (!sideBySide) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (var i = 0; i < sections.length; i++) ...[
+            if (i > 0) const SizedBox(height: 12),
+            section(sections[i]),
+          ],
+        ]);
+      }
+      return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        for (var i = 0; i < sections.length; i++) ...[
+          if (i > 0) const SizedBox(width: 12),
+          Expanded(child: section(sections[i])),
+        ],
+      ]);
+    });
+  }
+
   String _time(dynamic value) {
     if (value is! num || value <= 0) return tr('sync.time.unknown');
     final date = DateTime.fromMillisecondsSinceEpoch(value.toInt()).toLocal();
@@ -3304,55 +3396,7 @@ class WebDavSyncPage extends StatelessWidget {
                             ],
                           ],
                           const SizedBox(height: 20),
-                          Wrap(spacing: 10, runSpacing: 10, children: [
-                            if (sync.connected && sync.vaultDownload)
-                              OutlinedButton(
-                                onPressed: sync.busy || sync.scopesChanged ? null : sync.checkCompatibility,
-                                child: const LText('sync.compatibility.check'),
-                              ),
-                            if (sync.connected && sync.vaultDownload)
-                              OutlinedButton(
-                                  onPressed: sync.busy || sync.scopesChanged || sync.needsPassword || sync.status['password_state'] == 'pending_publish'
-                                      ? null
-                                      : () => sync
-                                          .interact(() => _initial(context)),
-                                  child: const LText('sync.actions.reconnect')),
-                            if (sync.connected)
-                              OutlinedButton(
-                                  onPressed: sync.busy || sync.scopesChanged
-                                      ? null
-                                      : () =>
-                                          sync.interact(() => _toggle(context)),
-                                  child: LText(
-                                      sync.settings['automatic'] == true
-                                          ? 'sync.actions.pause'
-                                          : 'sync.actions.resume')),
-                            if (sync.configured)
-                              OutlinedButton(
-                                onPressed: sync.busy ? null : () => sync.interact(() => _manageRemoteStorage(context)),
-                                child: const LText('sync.storage.manage'),
-                              ),
-                            if (sync.configured)
-                              OutlinedButton(
-                                onPressed: sync.busy ? null : () => sync.interact(() => _editStorageLimit(context)),
-                                child: const LText('sync.storage.limit'),
-                              ),
-                            if (sync.configured)
-                              TextButton(
-                                  onPressed: sync.busy || sync.scopesChanged
-                                      ? null
-                                      : () => sync
-                                          .interact(() => _configure(context)),
-                                  child: const LText('sync.actions.configure')),
-                            if (sync.configured)
-                              TextButton(
-                                  onPressed: sync.busy || sync.scopesChanged
-                                      ? null
-                                      : () => sync
-                                          .interact(() => _disconnect(context)),
-                                  child:
-                                      const LText('sync.actions.disconnect')),
-                          ]),
+                          _syncActionSections(context),
                         ])),
                 if (sync.unlocked && sync.configured && !sync.usesGoogleDrive) ...[
                   const SizedBox(height: 20),

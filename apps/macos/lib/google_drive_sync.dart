@@ -667,7 +667,7 @@ class GoogleDriveSync {
       if (restoring && (state['vault_exists'] != false || state['unlocked'] == true)) {
         throw error('sync.bootstrap.existing');
       }
-      final result = await _probePublication(generation, session).timeout(const Duration(seconds: 30), onTimeout: () {
+      final result = await _probePublication(generation, session).timeout(const Duration(minutes: 5), onTimeout: () {
         _check(generation);
         cancel();
         throw error('sync.errors.timeout');
@@ -863,6 +863,33 @@ class GoogleDriveSync {
     _connection = session;
     _connectionLocation = config['location'] as String;
     return session;
+  }
+
+  /// 配置窗口优先使用已保存的刷新令牌。令牌缺失、过期或账号不符时由调用方改走重新授权。
+  Future<GoogleDriveConnection> resumeAuthorization(Map<String, dynamic> config) async {
+    final generation = _generation;
+    final session = await _configuredConnection(generation, config);
+    try {
+      final reply = await _authRequest(session.authAttempt, 'account', () => _drive(
+          generation, session, 'GET', '/drive/v3/about',
+          query: {'fields': 'user(permissionId,emailAddress)'}));
+      _expect(reply, {200}, failure: 'sync.googleDrive.authorization');
+      final user = reply.object['user'];
+      final email = user is Map ? user['emailAddress'] : null;
+      if (user is! Map || email is! String || email.isEmpty ||
+          _id(user['permissionId']) != config['account_id'] || email != config['account_email']) {
+        recordAuthEvent(session.authAttempt, 'account', 'failed', reason: 'account_mismatch');
+        throw error('sync.googleDrive.accountMismatch');
+      }
+      _check(generation);
+      return session;
+    } catch (e) {
+      if (_connectionLocation == config['location']) {
+        _connection = null;
+        _connectionLocation = null;
+      }
+      rethrow;
+    }
   }
 
   Future<String?> _readToken(Object? location, int attempt, {bool compatibilityOnly = false}) async {

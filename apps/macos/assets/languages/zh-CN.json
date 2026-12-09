@@ -12334,6 +12334,33 @@
         "sync.rs"
       ]
     },
+    "sync.actions.groupSync": {
+      "source": "同步操作",
+      "translation": "同步操作",
+      "description": "同步页操作分区：检查、重新接入、暂停或恢复",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.actions.groupStorage": {
+      "source": "远端备份",
+      "translation": "远端备份",
+      "description": "同步页操作分区：管理远端备份和存储上限",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
+    "sync.actions.groupConnection": {
+      "source": "连接",
+      "translation": "连接",
+      "description": "同步页操作分区：连接配置和解除绑定",
+      "placeholders": {},
+      "locations": [
+        "webdav_sync.dart"
+      ]
+    },
     "sync.actions.apply": {
       "source": "确认应用并同步",
       "translation": "确认应用并同步",

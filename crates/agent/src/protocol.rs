@@ -31,6 +31,14 @@ pub struct AndroidSaveVault {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppOperationAction {
+    Begin,
+    Refresh,
+    End,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentRequest {
     /// App 的列表/创建请求携带分区；浏览器仍按网站匹配全库，不继承 App 页面状态。
@@ -42,6 +50,12 @@ pub enum AgentRequest {
     },
     Ping,
     Status,
+    AppOperation {
+        vault_lock_generation: u64,
+        operation_id: uuid::Uuid,
+        action: AppOperationAction,
+        foreground: bool,
+    },
     SyncStatus,
     SyncCompatibilityAccess {
         location: Option<String>,
@@ -457,6 +471,7 @@ impl AgentRequest {
             Self::AndroidPasswordSave { .. } => "android_password_save",
             Self::Ping => "ping",
             Self::Status => "status",
+            Self::AppOperation { .. } => "app_operation",
             Self::SyncStatus => "sync_status",
             Self::SyncCompatibilityAccess { .. } => "sync_compatibility_access",
             Self::SyncCheckCompatibility { .. } => "sync_check_compatibility",

@@ -35,6 +35,46 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
 
   bool get editing => !widget.bootstrap && widget.stored['provider'] == googleDriveProvider;
 
+  bool get _hasSavedDriveAuth {
+    final stored = widget.stored;
+    return stored['provider'] == googleDriveProvider &&
+        stored['location'] is String &&
+        stored['account_id'] is String &&
+        stored['account_email'] is String;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (!_hasSavedDriveAuth) return;
+    busy = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _restore();
+    });
+  }
+
+  Future<void> _restore() async {
+    setState(() {
+      busy = true;
+      error = '';
+      connection = null;
+      folders = [];
+      selected = null;
+      probeResult = null;
+    });
+    try {
+      final session = await drive.resumeAuthorization(widget.stored);
+      _authAttempt = session.authAttempt;
+      await _acceptSession(session, session.authAttempt);
+    } catch (problem) {
+      final attempt = _authAttempt;
+      if (attempt != null) drive.recordAuthFailure(attempt, 'setup', problem);
+      if (mounted) setState(() => error = _message(problem));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> authorize() async {
     final attempt = drive.nextAuthAttempt();
     _authAttempt = attempt;
@@ -48,37 +88,41 @@ class _GoogleDriveSetupState extends State<_GoogleDriveSetup> {
     });
     try {
       final session = await drive.authorize(attempt: attempt, email: widget.stored['account_email'] as String?);
-      if (editing && session.accountId != widget.stored['account_id']) {
-        throw GoogleDriveSync.error('sync.googleDrive.accountMismatch');
-      }
-      final choices = await drive.folders(session);
-      final matching = choices.where((value) => value['location'] == widget.stored['location']).firstOrNull;
-      if (editing && matching == null) {
-        throw GoogleDriveSync.error('sync.googleDrive.folderMissing');
-      }
-      if (!mounted) {
-        drive.recordAuthEvent(attempt, 'setup', 'cancelled', reason: 'dialog_closed');
-        return;
-      }
-      setState(() {
-        connection = session;
-        folders = choices;
-        if (editing) {
-          selected = matching?['folder_id'] as String?;
-        } else {
-          final defaults = kDebugMode
-              ? folders.where((folder) => folder['label'] == defaultSyncDirectory).toList()
-              : folders;
-          selected = defaults.length == 1 ? defaults.single['folder_id'] as String : null;
-        }
-      });
-      drive.recordAuthEvent(attempt, 'setup', 'ok');
+      await _acceptSession(session, attempt);
     } catch (problem) {
       drive.recordAuthFailure(attempt, 'setup', problem);
       if (mounted) setState(() => error = _message(problem));
     } finally {
       if (mounted) setState(() => busy = false);
     }
+  }
+
+  Future<void> _acceptSession(GoogleDriveConnection session, int attempt) async {
+    if (editing && session.accountId != widget.stored['account_id']) {
+      throw GoogleDriveSync.error('sync.googleDrive.accountMismatch');
+    }
+    final choices = await drive.folders(session);
+    final matching = choices.where((value) => value['location'] == widget.stored['location']).firstOrNull;
+    if (editing && matching == null) {
+      throw GoogleDriveSync.error('sync.googleDrive.folderMissing');
+    }
+    if (!mounted) {
+      drive.recordAuthEvent(attempt, 'setup', 'cancelled', reason: 'dialog_closed');
+      return;
+    }
+    setState(() {
+      connection = session;
+      folders = choices;
+      if (editing) {
+        selected = matching?['folder_id'] as String?;
+      } else {
+        final defaults = kDebugMode
+            ? folders.where((folder) => folder['label'] == defaultSyncDirectory).toList()
+            : folders;
+        selected = defaults.length == 1 ? defaults.single['folder_id'] as String : null;
+      }
+    });
+    drive.recordAuthEvent(attempt, 'setup', 'ok');
   }
 
   String _message(Object problem) => problem is PlatformException

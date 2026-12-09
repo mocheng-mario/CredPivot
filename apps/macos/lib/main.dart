@@ -221,6 +221,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
   }
 
   void _onVaultLockedExternally({bool refresh = true}) {
+    AgentBridge.cancelVaultOperations();
     WebDavSync.instance.setUnlocked(false);
     CredentialPartitions.instance.setUnlocked(false);
     _statusRequestGeneration++;
@@ -273,6 +274,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
 
   @override
   void dispose() {
+    AgentBridge.cancelVaultOperations();
     CredentialPartitions.instance.removeListener(_onPartitionsChanged);
     CredentialPartitions.instance.stop();
     WebDavSync.instance.onFailure = null;
@@ -290,7 +292,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
     super.dispose();
   }
 
-  Future<void> _run(String label, Future<void> Function() action, {String? vaultOperation}) async {
+  Future<void> _run(String label, Future<void> Function() action,
+      {String? vaultOperation, bool maintainActivity = true}) async {
     if (_busy || !mounted) return;
     setState(() {
       _busy = true;
@@ -298,7 +301,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
       _vaultDiagnostic = null;
     });
     try {
-      await action();
+      await AgentBridge.withVaultOperation(action, enabled: _unlocked && maintainActivity);
     } on AgentException catch (e) {
       final msg = AgentBridge.diagnosticMessage(e);
       final message = tr('vault.errors.operationFailed', args: {'label': label, 'error': msg});
@@ -825,7 +828,7 @@ class _VaultHomePageState extends State<VaultHomePage> {
       await AgentBridge.lockVault();
       clearSensitiveAuthGrace();
       await _refreshStatus();
-    });
+    }, maintainActivity: false);
   }
 
   Future<void> _changePassword() async {

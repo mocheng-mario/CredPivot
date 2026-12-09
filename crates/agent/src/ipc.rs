@@ -553,6 +553,7 @@ async fn handle_request_inner(
         | AgentRequest::UnlockLocal { .. } | AgentRequest::VerifyMasterPassword { .. }
         | AgentRequest::SensitiveAuthGrant | AgentRequest::ExtensionGateGrant { .. }
         | AgentRequest::AppSettingsGet | AgentRequest::AppSettingsBackup | AgentRequest::AppSettingsSet { .. }
+        | AgentRequest::AppOperation { .. }
         | AgentRequest::BrowserExtensionId { .. } | AgentRequest::BrowserIntegration { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. }
         | AgentRequest::SettingsTemplateGet | AgentRequest::SettingsTemplatePreview { .. }
@@ -582,7 +583,7 @@ async fn handle_request_inner(
         return AgentResponse::err("forbidden", "authentication control is App-only");
     }
     // 连接、取消及周期状态查询必须保持轻量；恢复点已有独立定时任务，不能挡住验证弹窗。
-    if !req.is_read_only_vault_check() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
+    if !req.is_read_only_vault_check() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::AppOperation { .. } | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
         | AgentRequest::DiagnosticGoogleDriveAuth { .. }
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
@@ -1392,6 +1393,25 @@ async fn handle_request_inner(
             if approved && (!v.unlocked || !v.authorize_sensitive_operation()) { return AgentResponse::err("auth_required","请先验证身份"); }
             if v.ssh_authorization.resolve(&request_id,approved,key_id,remember) { AgentResponse::ok(json!({"resolved":true})) }
             else { AgentResponse::err("request_gone","SSH 请求已断开或过期") }
+        }
+        AgentRequest::AppOperation { vault_lock_generation, operation_id, action, foreground } => {
+            let mut v = st.vault.lock().await;
+            if !cfg!(target_os = "macos") || !v.unlocked || v.idle_expired()
+                || crate::paths::read_vault_lock_generation() != vault_lock_generation {
+                return AgentResponse::ok(json!({"active":false}));
+            }
+            use crate::protocol::AppOperationAction;
+            let active = match action {
+                AppOperationAction::Begin => v.app_operations.insert(operation_id),
+                AppOperationAction::Refresh => v.app_operations.contains(&operation_id),
+                AppOperationAction::End => v.app_operations.remove(&operation_id),
+            };
+            // 旧操作的结束或续期不能影响当前操作；后台任务继续受空闲期限约束。
+            if active {
+                v.app_operations_foreground = foreground;
+                if foreground { v.touch_activity(); }
+            }
+            AgentResponse::ok(json!({"active":active}))
         }
         AgentRequest::Status => {
             let v = st.vault.lock().await;

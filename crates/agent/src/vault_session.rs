@@ -65,6 +65,8 @@ pub struct VaultSession {
     pub data_revision: String,
     pub idle_timeout: Duration,
     pub last_activity: Instant,
+    pub(crate) app_operations: std::collections::HashSet<uuid::Uuid>,
+    pub(crate) app_operations_foreground: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +118,8 @@ impl VaultSession {
             idle_timeout: Duration::from_secs(settings.vault_idle_seconds),
             settings,
             last_activity: Instant::now(),
+            app_operations: Default::default(),
+            app_operations_foreground: false,
         }
     }
 
@@ -146,6 +150,8 @@ impl VaultSession {
     }
 
     fn abort_partial_unlock(&mut self) {
+        self.app_operations.clear();
+        self.app_operations_foreground = false;
         self.terminal_connections.clear();
         self.sync_plan = None;
         self.passkey_requests.clear();
@@ -287,12 +293,18 @@ impl VaultSession {
     }
 
     pub fn idle_expired(&self) -> bool {
-        self.unlocked && (self.last_activity.elapsed() > self.idle_timeout || self.master_password_required())
+        self.unlocked && ((self.last_activity.elapsed() > self.idle_timeout && !self.has_foreground_app_operation())
+            || self.master_password_required())
     }
 
     pub(crate) fn idle_expired_with_settings(&self, settings: &credpivot_core::AppSettings) -> bool {
-        self.unlocked && (self.last_activity.elapsed() > Duration::from_secs(settings.vault_idle_seconds)
+        self.unlocked && ((self.last_activity.elapsed() > Duration::from_secs(settings.vault_idle_seconds)
+            && !self.has_foreground_app_operation())
             || self.master_password_reason_with_settings(settings).is_some())
+    }
+
+    fn has_foreground_app_operation(&self) -> bool {
+        self.app_operations_foreground && !self.app_operations.is_empty()
     }
 
     pub(crate) fn unlocked_for_read_only_check(&self) -> bool {
@@ -301,6 +313,8 @@ impl VaultSession {
 
     /// 丢掉内存中的密钥，不写恢复点。重置前使用，避免把即将删除的库再备份一份。
     pub fn discard_secrets(&mut self) {
+        self.app_operations.clear();
+        self.app_operations_foreground = false;
         self.terminal_connections.clear();
         self.bootstrap_plan = None;
         self.sync_plan = None;
@@ -319,6 +333,8 @@ impl VaultSession {
     }
 
     pub fn lock(&mut self) {
+        self.app_operations.clear();
+        self.app_operations_foreground = false;
         self.terminal_connections.clear();
         self.bootstrap_plan = None;
         self.sync_plan = None;
