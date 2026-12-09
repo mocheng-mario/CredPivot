@@ -2675,7 +2675,11 @@ class WebDavSyncPage extends StatelessWidget {
                                     'strategy': strategy!,
                                     'password': password.text
                                   }),
-                          child: const LText('sync.initial.preview'))
+                          child: strategy == null
+                              ? const LText('sync.initial.preview')
+                              : LText('sync.initial.previewWithStrategy',
+                                  args: {'strategy': tr('sync.strategy.$strategy')},
+                                  textAlign: TextAlign.center))
                     ],
                   )));
     } finally {
@@ -3271,7 +3275,11 @@ class WebDavSyncPage extends StatelessWidget {
                                 : tr('sync.diff.actionRequired', args: {'count': unresolved.length}), icon: Icons.compare_arrows),
                             Wrap(spacing: 12, runSpacing: 8, children: [
                               FilledButton(onPressed: sync.canApplyPreview ? () => sync.interact(() => _apply(context)) : null,
-                                  child: const LText('sync.actions.apply')),
+                                  child: sync.preview['initial'] == true
+                                      ? LText('sync.actions.applyWithStrategy',
+                                          args: {'strategy': tr('sync.strategy.${sync.preview['strategy']}')},
+                                          textAlign: TextAlign.center)
+                                      : const LText('sync.actions.apply')),
                               if (sync.conflicts.isNotEmpty)
                                 OutlinedButton(onPressed: () => _showAllConflicts(context),
                                     child: const LText('sync.diff.allConflicts')),

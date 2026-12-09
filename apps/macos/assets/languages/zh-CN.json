@@ -12067,6 +12067,15 @@
         "sync.rs"
       ]
     },
+    "sync.initial.previewWithStrategy": {
+      "source": "检查并预览 · {strategy}",
+      "translation": "检查并预览 · {strategy}",
+      "description": "首次接入或重新接入时，在预览按钮回显所选策略。",
+      "placeholders": {
+        "strategy": {"description": "本次接入选择的同步策略。"}
+      },
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.initial.preview": {
       "source": "检查并预览",
       "translation": "检查并预览",
@@ -12360,6 +12369,15 @@
       "locations": [
         "webdav_sync.dart"
       ]
+    },
+    "sync.actions.applyWithStrategy": {
+      "source": "确认应用并同步 · {strategy}",
+      "translation": "确认应用并同步 · {strategy}",
+      "description": "首次接入或重新接入时，在最终确认按钮回显实际预览策略。",
+      "placeholders": {
+        "strategy": {"description": "实际同步预览采用的接入策略。"}
+      },
+      "locations": ["webdav_sync.dart"]
     },
     "sync.actions.apply": {
       "source": "确认应用并同步",

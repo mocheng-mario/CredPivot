@@ -686,7 +686,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
 
   private func request(_ config: [String: Any], _ path: String, method: String = "GET", data: Data? = nil,
                        headers: [String: String] = [:], limit: Int = 64 * 1024 * 1024,
-                       listingPage: URL? = nil, lockCommit: Bool = false) async throws -> WebDAVTransfer.Reply {
+                       listingPage: URL? = nil, lockCommit: Bool = false,
+                       allowDirectoryCreation: Bool = false) async throws -> WebDAVTransfer.Reply {
     let compatibilityOnly = config["_compatibility_only"] as? Bool == true
     let remoteVersionOnly = config["_remote_version_only"] as? Bool == true
     let prepared: (request: URLRequest, location: String)
@@ -705,8 +706,11 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       }
       let lockProtocol = config["_lock_protocol"] as? Bool == true && path.hasPrefix("locks/")
       let lockedPublish = config["_nutstore_locked_publish"] as? Bool == true
+      // 显式重新接入可补建目录；MKCOL 不覆盖已有内容，也不授予保险库发布权限。
+      let creatingNutstoreDirectory = allowDirectoryCreation && method == "MKCOL" &&
+        config["_sync_scope"] as? String == "connection" && WebDAVProviderPolicy.forCleanupDelete(config) == .nutstore
       if !["GET", "HEAD", "PROPFIND"].contains(method), !lockProtocol, !lockedPublish,
-         blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
+         !creatingNutstoreDirectory, blockedWrites.contains(location), config["_manual_probe"] as? Bool != true {
         throw WebDAVFailure("sync.errors.probeMatchConcurrent", stage:"matchConcurrent")
       }
       rateLimits = rateLimits.filter { $0.value > Date() }
@@ -802,13 +806,15 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
   private func etag(_ reply: WebDAVTransfer.Reply) throws -> String {
     try validatedETag(reply.response.value(forHTTPHeaderField:"ETag"))
   }
-  private func directory(_ config: [String: Any], _ path: String, create: Bool = true, allowMissing: Bool = false) async throws {
+  private func directory(_ config: [String: Any], _ path: String, create: Bool = true, allowMissing: Bool = false,
+                         allowDirectoryCreation: Bool = false) async throws {
     let reply = try await request(config,path,method:"PROPFIND",
       data:Data("<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>".utf8),
       headers:["Depth":"0","Content-Type":"application/xml"],limit:256 * 1024)
     if reply.response.statusCode == 404, allowMissing { return }
     if reply.response.statusCode == 404, create {
-      let created = try await request(config,path,method:"MKCOL",limit:256 * 1024)
+      let created = try await request(config,path,method:"MKCOL",limit:256 * 1024,
+                                      allowDirectoryCreation:allowDirectoryCreation)
       if created.response.statusCode == 201 { return }
       // 另一台设备可能刚创建了同一目录，重新读取确认。
       if created.response.statusCode == 405 ||
@@ -924,7 +930,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     return try await removeEmptyTestCollection(scratch,"")
   }
 
-  private func ensureTargetDirectory(_ config: [String: Any]) async throws {
+  private func ensureTargetDirectory(_ config: [String: Any], allowDirectoryCreation: Bool = false) async throws {
     guard let server = config["server_url"] as? String, !server.isEmpty,
           let root = config["root"] as? String else { throw WebDAVFailure("sync.errors.configuration") }
     var parent = config
@@ -939,7 +945,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
       component.remove(charactersIn:"/%?#:")
       guard let encoded = String(segment).addingPercentEncoding(withAllowedCharacters:component) else { throw WebDAVFailure("sync.errors.directoryPath") }
       prefix += encoded + "/"
-      try await directory(parent,prefix)
+      try await directory(parent,prefix,allowDirectoryCreation:allowDirectoryCreation)
     }
   }
 
@@ -2491,7 +2497,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
               verifiedCapabilities = try await probe(draft)
             } else if !newNutstoreTarget { try await directory(draft,"",create:false) }
           }
-          if newNutstoreTarget { try await ensureTargetDirectory(draft) }
+          if newNutstoreTarget { try await ensureTargetDirectory(draft,allowDirectoryCreation:true) }
           guard draft["_transfer_generation"] as? Int == generation else { throw WebDAVFailure(cancellationKey) }
           guard unlocked() else { throw WebDAVFailure("sync.errors.locked") }
           guard let previousPolicy = try settingsAgent(["type":"sync_policy_get","location":location])["policy"] else {
