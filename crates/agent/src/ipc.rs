@@ -1394,22 +1394,31 @@ async fn handle_request_inner(
             if v.ssh_authorization.resolve(&request_id,approved,key_id,remember) { AgentResponse::ok(json!({"resolved":true})) }
             else { AgentResponse::err("request_gone","SSH 请求已断开或过期") }
         }
-        AgentRequest::AppOperation { vault_lock_generation, operation_id, action, foreground } => {
+        AgentRequest::AppOperation { vault_lock_generation, operation_id, action, foreground, allow_background } => {
             let mut v = st.vault.lock().await;
             if !cfg!(target_os = "macos") || !v.unlocked || v.idle_expired()
                 || crate::paths::read_vault_lock_generation() != vault_lock_generation {
                 return AgentResponse::ok(json!({"active":false}));
             }
             use crate::protocol::AppOperationAction;
+            let mut background = v.app_operations.get(&operation_id).copied().unwrap_or(false);
             let active = match action {
-                AppOperationAction::Begin => v.app_operations.insert(operation_id),
-                AppOperationAction::Refresh => v.app_operations.contains(&operation_id),
-                AppOperationAction::End => v.app_operations.remove(&operation_id),
+                AppOperationAction::Begin => match v.app_operations.entry(operation_id) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        // 仅在前台开始的本次同步可继续保活，后台轮询不能反复延长解锁。
+                        background = allow_background && foreground;
+                        entry.insert(background);
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => false,
+                },
+                AppOperationAction::Refresh => v.app_operations.contains_key(&operation_id),
+                AppOperationAction::End => v.app_operations.remove(&operation_id).is_some(),
             };
-            // 旧操作的结束或续期不能影响当前操作；后台任务继续受空闲期限约束。
+            // 后台保活资格来自开始时的登记，刷新和结束不能提升其他操作的权限。
             if active {
                 v.app_operations_foreground = foreground;
-                if foreground { v.touch_activity(); }
+                if foreground || background { v.touch_activity(); }
             }
             AgentResponse::ok(json!({"active":active}))
         }

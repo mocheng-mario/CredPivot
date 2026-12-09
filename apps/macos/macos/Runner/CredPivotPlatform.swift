@@ -2627,11 +2627,13 @@ final class CredPivotPlatform: NSObject {
   }
 
   private func sendVaultOperation(_ id: String, generation: UInt64, action: String,
+                                  allowBackground: Bool = false,
                                   completion: ((Bool) -> Void)? = nil) {
     let foreground = isMainWindowForeground
     vaultOperationQueue.async {
       let reply = LocalVaultUnlock.request(["type":"app_operation","operation_id":id,
-        "vault_lock_generation":generation,"action":action,"foreground":foreground])
+        "vault_lock_generation":generation,"action":action,"foreground":foreground,
+        "allow_background":allowBackground])
       let active = reply?["active"] as? Bool == true
       DispatchQueue.main.async { completion?(active) }
     }
@@ -3191,13 +3193,15 @@ final class CredPivotPlatform: NSObject {
         DispatchQueue.main.async { result(snapshot) }
       }
     case "beginVaultOperation":
-      guard let generation = call.arguments as? NSNumber else {
+      guard let args = call.arguments as? [String: Any],
+            let generation = args["generation"] as? NSNumber else {
         result(nil); return
       }
       let id = UUID().uuidString.lowercased()
       let session = generation.uint64Value
       let epoch = vaultOperationEpoch
-      sendVaultOperation(id, generation:session, action:"begin") { active in
+      sendVaultOperation(id, generation:session, action:"begin",
+                         allowBackground:args["allow_background"] as? Bool == true) { active in
         guard active, epoch == self.vaultOperationEpoch else {
           if active { self.sendVaultOperation(id, generation:session, action:"end") }
           result(nil); return

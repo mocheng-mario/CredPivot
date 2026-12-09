@@ -30,14 +30,18 @@ class AgentBridge {
     }
   }
 
-  static Future<T> withVaultOperation<T>(Future<T> Function() action, {bool enabled = true}) async {
+  static Future<T> withVaultOperation<T>(Future<T> Function() action,
+      {bool enabled = true, bool allowBackground = false}) async {
     if (!Platform.isMacOS || !enabled) return action();
     // 嵌套调用继承原操作的会话，不能在重新解锁后借用新的会话。
     final session = Zone.current[_vaultOperationZoneKey] as int? ?? _vaultOperationGeneration;
     if (session == null) throw AgentException('locked', tr('common.unlockFirst'));
     final epoch = Zone.current[_vaultOperationZoneEpochKey] as int? ?? _vaultOperationEpoch;
     if (epoch != _vaultOperationEpoch) throw AgentException('locked', tr('common.unlockFirst'));
-    final id = await _channel.invokeMethod<String>('beginVaultOperation', session);
+    final id = await _channel.invokeMethod<String>('beginVaultOperation', {
+      'generation': session,
+      'allow_background': allowBackground,
+    });
     if (id == null) {
       if (epoch == _vaultOperationEpoch && session == _vaultOperationGeneration) notifyVaultLocked();
       throw AgentException('locked', tr('common.unlockFirst'));

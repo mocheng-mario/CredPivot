@@ -65,7 +65,7 @@ pub struct VaultSession {
     pub data_revision: String,
     pub idle_timeout: Duration,
     pub last_activity: Instant,
-    pub(crate) app_operations: std::collections::HashSet<uuid::Uuid>,
+    pub(crate) app_operations: std::collections::HashMap<uuid::Uuid, bool>,
     pub(crate) app_operations_foreground: bool,
 }
 
@@ -293,18 +293,19 @@ impl VaultSession {
     }
 
     pub fn idle_expired(&self) -> bool {
-        self.unlocked && ((self.last_activity.elapsed() > self.idle_timeout && !self.has_foreground_app_operation())
+        self.unlocked && ((self.last_activity.elapsed() > self.idle_timeout && !self.has_active_app_operation())
             || self.master_password_required())
     }
 
     pub(crate) fn idle_expired_with_settings(&self, settings: &credpivot_core::AppSettings) -> bool {
         self.unlocked && ((self.last_activity.elapsed() > Duration::from_secs(settings.vault_idle_seconds)
-            && !self.has_foreground_app_operation())
+            && !self.has_active_app_operation())
             || self.master_password_reason_with_settings(settings).is_some())
     }
 
-    fn has_foreground_app_operation(&self) -> bool {
-        self.app_operations_foreground && !self.app_operations.is_empty()
+    fn has_active_app_operation(&self) -> bool {
+        (self.app_operations_foreground && !self.app_operations.is_empty())
+            || self.app_operations.values().any(|allow_background| *allow_background)
     }
 
     pub(crate) fn unlocked_for_read_only_check(&self) -> bool {

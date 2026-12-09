@@ -265,7 +265,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview || _manualConfirmationPending) {
-      if (settingsDownload) _run(_syncSettings, vaultOperation: false);
+      if (settingsDownload) _run(_syncSettings, vaultOperation: false, allowBackground: true);
     } else { check(); }
   }
 
@@ -291,7 +291,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _run(Future<void> Function(int epoch) action,
-      {bool vaultOperation = true, bool scheduleNext = true}) async {
+      {bool vaultOperation = true, bool scheduleNext = true, bool allowBackground = false}) async {
     if (busy || !unlocked || _showingFailure) return;
     busy = true;
     if (vaultOperation) {
@@ -307,7 +307,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     String? compatibilityFailure;
     Object? compatibilityFailureLocation;
     try {
-      await AgentBridge.withVaultOperation(() => action(epoch));
+      await AgentBridge.withVaultOperation(() => action(epoch), allowBackground: allowBackground);
       if (epoch == _epoch && vaultOperation) {
         _failures = 0;
         if (vaultOperation) _attention = false;
@@ -588,13 +588,13 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
                 strategy: strategy, remotePassword: remotePassword);
           }
         } finally { await _syncSettings(epoch); }
-      });
+      }, allowBackground: true);
   Future<void> confirmPasswordChange(String password) => _run((epoch) async {
         try {
           await _prepare(epoch, remotePassword: password);
           if (epoch == _epoch) await refresh();
         } finally { await _syncSettings(epoch); }
-      });
+      }, allowBackground: true);
   Future<void> check() => _run((epoch) async {
         _attention = false;
         try {
@@ -613,7 +613,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
             }
           }
         } finally { await _syncSettings(epoch); }
-      });
+      }, allowBackground: true);
 
   Future<void> checkCompatibility() async {
     if (!unlocked || busy || _showingFailure || !connected || !vaultDownload || scopesChanged) return;
@@ -773,7 +773,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> apply(String planId) => _run((epoch) async {
     try { await _apply(epoch, planId); } finally { await _syncSettings(epoch); }
-  });
+  }, allowBackground: true);
 
   Future<void> cancelPreview() => _run((epoch) async {
         await _agent({'type': 'sync_cancel'});
@@ -1350,7 +1350,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       _recordRateLimit(error);
       templateError = _operationError(error);
     }
-  }, vaultOperation: false, scheduleNext: false);
+  }, vaultOperation: false, scheduleNext: false, allowBackground: true);
 
   Future<void> pause(bool automatic) => _run((epoch) async {
         final saved =

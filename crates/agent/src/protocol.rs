@@ -55,6 +55,8 @@ pub enum AgentRequest {
         operation_id: uuid::Uuid,
         action: AppOperationAction,
         foreground: bool,
+        #[serde(default)]
+        allow_background: bool,
     },
     SyncStatus,
     SyncCompatibilityAccess {
