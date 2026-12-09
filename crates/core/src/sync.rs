@@ -1685,7 +1685,8 @@ impl Plan {
             json!({"key":key,"local":document_metadata(&self.local,key),
                 "remote":document_metadata(&self.remote,key),"changed_fields":changed_fields(l,r),
                 "local_has_password":self.conflict_password(key, false).is_some(),
-                "remote_has_password":self.conflict_password(key, true).is_some()})
+                "remote_has_password":self.conflict_password(key, true).is_some(),
+                "password_compare":self.password_compare(key)})
         }).collect();
         let page = self.preview_changes(0, 20);
         json!({"plan_id":self.id,"initial":self.initial,"strategy":self.strategy,"local_count":self.local.records.len(),
@@ -1705,6 +1706,16 @@ impl Plan {
             "possible_duplicates":possible_duplicates(&self.result),
             "local_only":self.local.records.keys().filter(|k|!self.remote.records.contains_key(*k)).count(),
             "remote_only":self.remote.records.keys().filter(|k|!self.local.records.contains_key(*k)).count()})
+    }
+
+    /// 只告诉界面两端密码是否相同。不保存 hash，也不把密码放进预览。
+    fn password_compare(&self, key: &str) -> Option<&'static str> {
+        match (self.conflict_password(key, false), self.conflict_password(key, true)) {
+            (None, None) => None,
+            (Some(_), None) => Some("local_only"),
+            (None, Some(_)) => Some("remote_only"),
+            (Some(local), Some(remote)) => Some(if local == remote { "same" } else { "different" }),
+        }
     }
 
     pub fn conflict_password(&self, key: &str, remote: bool) -> Option<&str> {

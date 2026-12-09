@@ -12528,6 +12528,34 @@
         "sync.rs"
       ]
     },
+    "sync.conflict.passwordSame": {
+      "source": "两端密码相同",
+      "translation": "两端密码相同",
+      "description": "冲突预览中本地与远端密码一致，不展示密码或摘要",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.conflict.passwordDifferent": {
+      "source": "两端密码不同",
+      "translation": "两端密码不同",
+      "description": "冲突预览中本地与远端密码不一致，不展示密码或摘要",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.conflict.passwordLocalOnly": {
+      "source": "仅本地有密码",
+      "translation": "仅本地有密码",
+      "description": "冲突预览中只有本地保存了密码",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.conflict.passwordRemoteOnly": {
+      "source": "仅远端有密码",
+      "translation": "仅远端有密码",
+      "description": "冲突预览中只有远端保存了密码",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.conflict.fields": {
       "source": "存在差异：{fields}",
       "translation": "存在差异：{fields}",

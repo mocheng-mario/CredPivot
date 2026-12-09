@@ -2714,18 +2714,53 @@ class WebDavSyncPage extends StatelessWidget {
         builder: (context, _) {
           final active = sync.unlocked && sync.preview['plan_id'] == planId;
           final conflicts = active ? sync.conflicts : <Map<String, dynamic>>[];
+          final body = active
+              ? ListView.builder(
+                  itemCount: conflicts.length,
+                  itemBuilder: (context, index) => _conflict(context, conflicts[index]),
+                )
+              : LText(sync.unlocked ? 'sync.errors.previewExpired' : 'sync.errors.locked');
+          if (Theme.of(context).platform == TargetPlatform.android) {
+            return Dialog(
+              insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 20),
+              child: SizedBox(
+                width: double.maxFinite,
+                height: MediaQuery.sizeOf(context).height * .9,
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 16, 16, 0),
+                    child: DefaultTextStyle(
+                      style: Theme.of(context).textTheme.titleLarge!,
+                      child: const LText('sync.diff.allConflicts'),
+                    ),
+                  ),
+                  Expanded(child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                    child: body,
+                  )),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                      child: TextButton(
+                        onPressed: () => Navigator.pop(dialog),
+                        child: const LText('common.close'),
+                      ),
+                    ),
+                  ),
+                ]),
+              ),
+            );
+          }
           return AlertDialog(
             title: const LText('sync.diff.allConflicts'),
             content: active
                 ? SizedBox(
                     width: 680,
                     height: MediaQuery.sizeOf(context).height * .6,
-                    child: ListView.builder(
-                      itemCount: conflicts.length,
-                      itemBuilder: (context, index) => _conflict(conflicts[index]),
-                    ),
+                    child: body,
                   )
-                : LText(sync.unlocked ? 'sync.errors.previewExpired' : 'sync.errors.locked'),
+                : body,
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(dialog),
@@ -3018,10 +3053,33 @@ class WebDavSyncPage extends StatelessWidget {
     return tr('sync.fields.other');
   }
 
-  Widget _side(BuildContext context, Map<String, dynamic> conflict, String side) {
+  String? _passwordCompareKey(Object? value) => switch (value) {
+        'same' => 'sync.conflict.passwordSame',
+        'different' => 'sync.conflict.passwordDifferent',
+        'local_only' => 'sync.conflict.passwordLocalOnly',
+        'remote_only' => 'sync.conflict.passwordRemoteOnly',
+        _ => null,
+      };
+
+  String _caption(String key) {
+    final marked = tr(key, args: {'time': '\u0001'});
+    return marked.split('\u0001').first.replaceFirst(RegExp(r'[：:]\s*$'), '');
+  }
+
+  Widget _narrowFact(BuildContext context, String label, String value) => Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label, style: TextStyle(fontSize: 12, color: AppColors.muted, height: 1.2)),
+          const SizedBox(height: 2),
+          Text(value, style: Theme.of(context).textTheme.bodyMedium),
+        ]),
+      );
+
+  Widget _side(BuildContext context, Map<String, dynamic> conflict, String side, {required bool narrow}) {
     final info = Map<String, dynamic>.from(conflict[side] as Map);
     final selected = sync.decisions[conflict['key']] == side;
     final account = info['username']?.toString().trim() ?? '';
+    final partition = info['partition_name']?.toString() ?? '';
     final planId = sync.preview['plan_id'];
     return Material(
       color: selected ? AppColors.primary.withValues(alpha: .08) : AppColors.background,
@@ -3031,7 +3089,7 @@ class WebDavSyncPage extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         onTap: sync.busy ? null : () => sync.choose(conflict['key'] as String, side),
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: EdgeInsets.all(narrow ? 12 : 16),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
               Icon(selected ? Icons.radio_button_checked : Icons.radio_button_off,
@@ -3045,14 +3103,22 @@ class WebDavSyncPage extends StatelessWidget {
             else
               Text(info['title']?.toString() ?? tr('sync.conflict.untitled'),
                   style: const TextStyle(fontWeight: FontWeight.w600)),
-            const SizedBox(height: 8),
-            if (account.isNotEmpty && account != info['title'])
-              Text('${tr('common.account')}：$account'),
-            if ((info['partition_name']?.toString() ?? '').isNotEmpty)
-              Text('${tr('partitions.label')}：${info['partition_name']}'),
-            LText('sync.conflict.created', args: {'time': _time(info['created_at_ms'])}),
-            const SizedBox(height: 6),
-            LText('sync.conflict.modified', args: {'time': _time(info['updated_at_ms'])}),
+            if (narrow) ...[
+              if (account.isNotEmpty && account != info['title'])
+                _narrowFact(context, tr('common.account'), account),
+              if (partition.isNotEmpty) _narrowFact(context, tr('partitions.label'), partition),
+              _narrowFact(context, _caption('sync.conflict.created'), _time(info['created_at_ms'])),
+              _narrowFact(context, _caption('sync.conflict.modified'), _time(info['updated_at_ms'])),
+            ] else ...[
+              const SizedBox(height: 8),
+              if (account.isNotEmpty && account != info['title'])
+                Text('${tr('common.account')}：$account'),
+              if (partition.isNotEmpty)
+                Text('${tr('partitions.label')}：$partition'),
+              LText('sync.conflict.created', args: {'time': _time(info['created_at_ms'])}),
+              const SizedBox(height: 6),
+              LText('sync.conflict.modified', args: {'time': _time(info['updated_at_ms'])}),
+            ],
           ]),
         ),
       ),
@@ -3078,7 +3144,7 @@ class WebDavSyncPage extends StatelessWidget {
     );
   }
 
-  Widget _conflict(Map<String, dynamic> conflict) {
+  Widget _conflict(BuildContext context, Map<String, dynamic> conflict) {
     final local = conflict['local'] as Map, remote = conflict['remote'] as Map;
     final lt = local['updated_at_ms'], rt = remote['updated_at_ms'];
     final seconds =
@@ -3104,6 +3170,13 @@ class WebDavSyncPage extends StatelessWidget {
                 .toSet()
                 .join('、')
           }),
+          if (_passwordCompareKey(conflict['password_compare']) case final key?) ...[
+            const SizedBox(height: 8),
+            LText(key, style: TextStyle(
+              color: conflict['password_compare'] == 'same' ? AppColors.green : AppColors.primary,
+              fontWeight: FontWeight.w600,
+            )),
+          ],
           const SizedBox(height: 8),
           if (seconds != null)
             LText('sync.conflict.timeDifference', args: {
@@ -3114,9 +3187,10 @@ class WebDavSyncPage extends StatelessWidget {
             }),
           const SizedBox(height: 14),
           LayoutBuilder(builder: (context, constraints) {
-            final localSide = _side(context, conflict, 'local');
-            final remoteSide = _side(context, conflict, 'remote');
-            if (constraints.maxWidth < 400) {
+            final narrow = constraints.maxWidth < 640;
+            final localSide = _side(context, conflict, 'local', narrow: narrow);
+            final remoteSide = _side(context, conflict, 'remote', narrow: narrow);
+            if (narrow) {
               return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                 localSide,
                 const SizedBox(height: 8),
@@ -3285,7 +3359,7 @@ class WebDavSyncPage extends StatelessWidget {
                               TextButton(onPressed: sync.busy ? null : sync.cancelPreview,
                                   child: const LText('sync.actions.cancelPreview')),
                             ]),
-                            if (nextConflict != null) _conflict(nextConflict),
+                            if (nextConflict != null) _conflict(context, nextConflict),
                             const SizedBox(height: 16),
                           ] else if (sync._remoteChangedWhileLocked != null) ...[
                             AppNotice(tr('sync.status.remoteChangedWhileLocked')),
@@ -3562,7 +3636,7 @@ class WebDavSyncPage extends StatelessWidget {
                             for (final conflict in sync.conflicts.where((conflict) =>
                                 conflict['key'] != nextConflict?['key'] &&
                                 (sync.preview['changes'] as List? ?? []).any((row) => row['key'] == conflict['key'])))
-                              _conflict(conflict),
+                              _conflict(context, conflict),
                           ]))
                 ],
                 if (sync.backupPath.isNotEmpty ||
