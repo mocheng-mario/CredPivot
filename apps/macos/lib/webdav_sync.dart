@@ -35,6 +35,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get lockJournalBlocked => _lockJournalBlocked;
   bool get canUploadVault => vaultUpload && (_usesNutstoreWebDav
       ? _nutstoreLockEnabled && !_lockJournalBlocked : !writesPaused);
+  bool get _manualConfirmationPending => _usesNutstoreWebDav && canUploadVault &&
+      _manualPreviewLocation == settings['location'];
   bool get anyDownload => syncScopeNames.keys.any((kind) => scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   bool get settingsDownload => !usesGoogleDrive && syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   Map<String, dynamic>? _remote;
@@ -262,8 +264,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         now.isBefore(_due)) {
       return;
     }
-    final manualConfirmationPending = canUploadVault && _manualPreviewLocation == settings['location'];
-    if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview || manualConfirmationPending) {
+    if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview || _manualConfirmationPending) {
       if (settingsDownload) _run(_syncSettings, vaultOperation: false);
     } else { check(); }
   }
@@ -600,13 +601,14 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           await refresh();
           if (vaultDownload && connected && epoch == _epoch && !hasPreview) {
             if (_usesNutstoreWebDav && await _guardNutstoreLock(epoch)) return;
-            if (await _resumePending(epoch) || epoch != _epoch || !unlocked) return;
+            if (!_manualConfirmationPending && await _resumePending(epoch)) return;
+            if (epoch != _epoch || !unlocked) return;
             await _prepare(epoch);
             final planId = preview['plan_id'];
             if (epoch == _epoch && planId is String && conflicts.isEmpty &&
                 preview['lineage_confirmation_required'] != true &&
                 (!_usesNutstoreWebDav || (_canApplyAutomatically(preview) &&
-                    (_manualPreviewLocation != settings['location'] || preview['download_only'] == true)))) {
+                    (!_manualConfirmationPending || preview['download_only'] == true)))) {
               await _apply(epoch, planId, automatic: true);
             }
           }
