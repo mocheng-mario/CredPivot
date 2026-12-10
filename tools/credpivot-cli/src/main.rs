@@ -128,11 +128,40 @@ fn print_cpvc(cfg: &CpvcConfig) {
     );
 }
 
+fn verify_ovb_structure(data: &[u8]) -> Result<(), &'static str> {
+    parse_layout(data).map_err(|_| "OVB 结构无效")?;
+    // 以恢复器的解析器确认版本、算法、各密钥槽与整个密文边界。
+    credpivot_core::parse_ovb_header(data)
+        .map(|_| ())
+        .map_err(|_| "恢复器不接受此 OVB 结构")
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::verify_ovb_structure;
+
+    #[test]
+    fn accepts_complete_core_export_and_requires_the_full_envelope() {
+        let vault = credpivot_core::create_vault_config("synthetic test passphrase").unwrap();
+        let id = uuid::Uuid::parse_str(&vault.config.vault_id).unwrap();
+        let bytes = credpivot_core::build_ovb_file(
+            &vault.vmk, &id, vault.config.key_slots, b"synthetic test snapshot",
+        ).unwrap();
+        assert!(verify_ovb_structure(&bytes).is_ok());
+        assert!(verify_ovb_structure(&bytes[..bytes.len() - 1]).is_err());
+        let mut padded = bytes;
+        padded.push(0);
+        assert!(verify_ovb_structure(&padded).is_err());
+    }
+}
+
 fn cmd_verify(path: &PathBuf) -> i32 {
     if path.extension().and_then(|s| s.to_str()) == Some("ovb") {
-        let data = credpivot_core::read_ovb_file(path).expect("read");
-        parse_layout(&data).expect("structure");
-        println!("OVB1 structure OK");
+        let result = credpivot_core::read_ovb_file(path)
+            .map_err(|_| "无法读取 OVB 或文件过大")
+            .and_then(|data| verify_ovb_structure(&data));
+        if let Err(message) = result { eprintln!("{message}"); return 1; }
+        println!("OVB1 structure OK (not decrypted; use recover to verify restoration)");
         return 0;
     }
     let cfg = if path.is_dir() {

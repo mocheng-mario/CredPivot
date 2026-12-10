@@ -64,16 +64,6 @@ pub fn materialized_askpass_path() -> PathBuf {
     runtime_dir().join("credpivot-askpass")
 }
 
-#[cfg(target_os = "macos")]
-pub fn materialized_askpass_digest_path() -> PathBuf {
-    runtime_dir().join("askpass.sha256")
-}
-
-#[cfg(target_os = "macos")]
-pub fn materialized_askpass_trusted_ref_path() -> PathBuf {
-    runtime_dir().join("askpass_trusted.path")
-}
-
 /// Agent 写入浏览器验证请求标识，App 消费后唤起身份验证。
 pub fn extension_gate_pending_path() -> PathBuf {
     runtime_dir().join("extension_gate.pending")

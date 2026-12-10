@@ -511,6 +511,16 @@ class AgentBridge {
 
   static Future<String?> pickOpenFile() => _channel.invokeMethod<String>('pickOpenFile');
 
+  /// Android stages documents before Rust reads them. For OVB use the writer's own limit.
+  static Future<String?> pickOvbFile() async {
+    if (!Platform.isAndroid) return pickOpenFile();
+    final limit = payloadOf(await request({'type': 'status'}))['max_ovb_file_bytes'];
+    if (limit is! int || limit <= 0) {
+      throw AgentException('file_size', tr('common.operationFailed'));
+    }
+    return _channel.invokeMethod<String>('pickOpenFile', {'ovb_limit_bytes': limit});
+  }
+
   static Future<String?> pickSaveFile([String defaultName = 'backup.ovb']) =>
       _channel.invokeMethod<String>('pickSaveFile', defaultName);
 

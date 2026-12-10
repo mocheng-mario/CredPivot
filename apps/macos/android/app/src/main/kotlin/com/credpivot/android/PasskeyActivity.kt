@@ -159,9 +159,10 @@ class PasskeyActivity : Activity() {
         source = null
         updateBusy(true)
         showNotice(strings.get(R.string.passkey_preparing), false)
+        val requestEpoch = epoch.get()
         execute({
             val rp = if (create) options.getJSONObject("rp").getString("id") else options.getString("rpId")
-            source = PasskeyCaller.origin(info, rp, hash)
+            source = PasskeyCaller.origin(info, rp, hash) { epoch.get() == requestEpoch }
         }, stage = "source_validation") { updateBusy(false); authenticate(mode, unlockOnly = true) { load() } }
     }
 

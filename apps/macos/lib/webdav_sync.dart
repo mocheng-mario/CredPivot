@@ -60,6 +60,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool _storageBusy = false;
   int _storageRevision = 0;
   String error = '', backupPath = '', remoteBackupPath = '';
+  Map<String, dynamic>? backupUsage;
   String cleanupNotice = '';
   String settingsNotice = '';
   String templateError = '';
@@ -170,6 +171,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       error = '';
       errorRecord = null;
       backupPath = '';
+      backupUsage = null;
       remoteBackupPath = '';
       cleanupNotice = '';
       settingsNotice = '';
@@ -1228,7 +1230,11 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       if (epoch != _epoch || !unlocked) return;
       if (!automatic && _manualPreviewLocation == location) _manualPreviewLocation = null;
       preview = {};
-      backupPath = result['backup_path']?.toString() ?? backupPath;
+      if (result['backup_path'] is String) {
+        backupPath = result['backup_path'] as String;
+        final usage = result['backup_usage'];
+        backupUsage = usage is Map ? Map<String, dynamic>.from(usage) : null;
+      }
       if (result['changed'] == true) AgentBridge.notifyVaultChanged();
       if (result['no_upload'] != true) {
         final published = await _sendPublication(epoch, location, {
@@ -1370,6 +1376,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           _remote = null;
           _resetCompatibility();
           backupPath = '';
+          backupUsage = null;
           remoteBackupPath = '';
           cleanupNotice = '';
           settingsNotice = '';
@@ -3651,7 +3658,15 @@ class WebDavSyncPage extends StatelessWidget {
                             if (sync.backupPath.isNotEmpty) ...[
                               const LText('sync.backup.local'),
                               const SizedBox(height: 8),
-                              SelectableText(sync.backupPath)
+                              SelectableText(sync.backupPath),
+                              if (sync.backupUsage case final usage?) ...[
+                                LText('sync.backup.usage', args: {
+                                  'count': usage['count'],
+                                  'mib': ((usage['bytes'] as num) / (1024 * 1024)).toStringAsFixed(1),
+                                }),
+                              ],
+                              if (sync.backupUsage == null || sync.backupUsage?['cleanup_pending'] == true)
+                                const LText('sync.backup.cleanupPending')
                             ],
                             if (sync.remoteBackupPath.isNotEmpty) ...[
                               const SizedBox(height: 12),

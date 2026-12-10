@@ -2,7 +2,7 @@
 use crate::error::{AgentError, Result};
 #[cfg(target_os = "macos")]
 use crate::paths::{
-    materialized_askpass_digest_path, materialized_askpass_path, materialized_native_host_path,
+    materialized_askpass_path, materialized_native_host_path,
 };
 #[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
@@ -120,7 +120,7 @@ pub fn authorize_peer(pid: u32, cfg: &PeerAuthConfig) -> Result<()> {
                 path.display()
             )));
         }
-        verify_peer_codesign_matches_self(&path)?;
+        verify_peer_codesign_matches_self(pid, &path)?;
         return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
@@ -134,6 +134,26 @@ pub fn authorize_peer(pid: u32, cfg: &PeerAuthConfig) -> Result<()> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn askpass_distribution_copy_matches_current_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("installed");
+        let bundled = dir.path().join("bundled");
+        fs::write(&bundled, b"new release").unwrap();
+        fs::copy(&bundled, &installed).unwrap();
+        assert!(verify_askpass_copy(&installed, &bundled).is_ok());
+        fs::write(&bundled, b"next release").unwrap();
+        assert!(verify_askpass_copy(&installed, &bundled).is_err());
+        fs::remove_file(&bundled).unwrap();
+        assert!(verify_askpass_copy(&installed, &bundled).is_err());
+    }
+
+    #[test]
+    fn current_test_process_matches_its_signed_code_identity() {
+        let hashes = signed_cdhashes(&std::env::current_exe().unwrap()).unwrap();
+        process_matches_signed_identity(std::process::id(), &hashes).unwrap();
+    }
 
     #[test]
     fn peer_bypass_is_debug_only() {
@@ -197,95 +217,83 @@ fn sha256_file(path: &Path) -> Result<String> {
 
 #[cfg(target_os = "macos")]
 fn path_is_trusted_askpass(path: &Path) -> Result<bool> {
-    if paths_same_file(path, &materialized_askpass_path())? {
-        return Ok(true);
+    Ok(paths_same_file(path, &materialized_askpass_path())?
+        || paths_same_file(path, &bundled_askpass_path()?)?)
+}
+
+/// The running App's Resources directory, not a writable installation record, is the trust anchor.
+#[cfg(target_os = "macos")]
+fn bundled_askpass_path() -> Result<PathBuf> {
+    let root = macos_app_bundle_root(&std::env::current_exe()?)
+        .filter(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .ok_or_else(|| AgentError::PeerDenied("cannot locate the running App bundle".into()))?;
+    let resources = root.join("Contents/Resources");
+    let bundled = resources.join("credpivot-askpass");
+    if !fs::symlink_metadata(&bundled)?.is_file() || !fs::canonicalize(&bundled)?.starts_with(&resources) {
+        return Err(AgentError::PeerDenied("invalid bundled askpass reference".into()));
     }
-    if let Ok(trusted) = std::env::var("CREDPIVOT_TRUSTED_ASKPASS") {
-        let peer = fs::canonicalize(path).map_err(|e| AgentError::PeerDenied(e.to_string()))?;
-        let expect = fs::canonicalize(&trusted).map_err(|e| AgentError::PeerDenied(e.to_string()))?;
-        if peer == expect {
-            return Ok(true);
-        }
-    }
-    let s = path.to_string_lossy();
-    Ok(s.contains(".app/Contents/MacOS/") || s.contains("CredPivot.app"))
+    Ok(bundled)
 }
 
 #[cfg(target_os = "macos")]
-fn read_stored_askpass_digest() -> Option<String> {
-    let body = fs::read_to_string(materialized_askpass_digest_path()).ok()?;
-    let digest = body.trim().to_ascii_lowercase();
-    if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(digest)
-    } else {
-        None
+fn signed_cdhashes(binary: &Path) -> Result<Vec<String>> {
+    use std::process::Command;
+    let mut hashes = Vec::new();
+    for arch in ["arm64", "x86_64"] {
+        let output = Command::new("/usr/bin/codesign")
+            .args(["--display", "--verbose=4", "--architecture", arch])
+            .arg(binary).output()?;
+        if !output.status.success() { continue; } // A thin helper only has one slice.
+        let details = String::from_utf8_lossy(&output.stderr);
+        if let Some(hash) = details.lines().find_map(|l| l.strip_prefix("CDHash="))
+            .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            hashes.push(hash.to_owned());
+        }
     }
+    if hashes.is_empty() { return Err(AgentError::PeerDenied("no signed askpass identity".into())); }
+    Ok(hashes)
 }
 
 #[cfg(target_os = "macos")]
-fn trusted_bundle_askpass_sha256() -> Result<String> {
-    let trusted = std::env::var("CREDPIVOT_TRUSTED_ASKPASS")
-        .map(PathBuf::from)
-        .map_err(|_| AgentError::PeerDenied("trusted askpass not configured".into()))?;
-    if !trusted.exists() {
-        return Err(AgentError::PeerDenied(
-            "trusted askpass path missing; reinstall from CredPivot App".into(),
-        ));
+mod macos_signed_process;
+
+#[cfg(target_os = "macos")]
+fn process_matches_signed_identity(pid: u32, hashes: &[String]) -> Result<()> {
+    let requirement = hashes.iter().map(|h| format!("cdhash H\"{h}\""))
+        .collect::<Vec<_>>().join(" or ");
+    if !macos_signed_process::matches(pid, &requirement) {
+        return Err(AgentError::PeerDenied("running askpass identity mismatch".into()));
     }
-    if paths_same_file(&trusted, &materialized_askpass_path())? {
-        return Err(AgentError::PeerDenied(
-            "trusted reference must be App bundle binary, not ~/.credpivot copy".into(),
-        ));
-    }
-    sha256_file(&trusted)
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn verify_materialized_askpass_digest(peer_path: &Path) -> Result<()> {
-    if !paths_same_file(peer_path, &materialized_askpass_path())? {
-        return Ok(());
+fn verify_running_askpass(pid: u32, bundled: &Path) -> Result<()> {
+    use std::{process::Command, sync::OnceLock};
+    static IDENTITIES: OnceLock<Vec<String>> = OnceLock::new();
+    if let Some(trusted) = IDENTITIES.get() { return process_matches_signed_identity(pid, trusted); }
+    let app = bundled.parent().and_then(Path::parent).and_then(Path::parent)
+        .ok_or_else(|| AgentError::PeerDenied("missing askpass bundle".into()))?;
+    let trusted = signed_cdhashes(bundled)?;
+    // Verify the resource seal before pinning this release in process memory. Do not use
+    // a receipt/cache file. Refuse a bundle updated underneath this running App.
+    let seal = Command::new("/usr/bin/codesign").args(["--verify", "--strict", "--deep"])
+        .arg(app).output()?.status;
+    if !seal.success() || trusted != signed_cdhashes(bundled)? {
+        return Err(AgentError::PeerDenied("askpass distribution seal invalid; reopen the App".into()));
     }
-    let actual = sha256_file(peer_path)?;
-
-    // 安装时写入的摘要与副本一致（优先，避免开发期 bundle 与 ~/.credpivot 短暂不一致）
-    if read_stored_askpass_digest().as_deref() == Some(actual.as_str()) {
-        return Ok(());
-    }
-
-    if let Ok(expected) = trusted_bundle_askpass_sha256() {
-        if expected == actual {
-            let _ = fs::write(materialized_askpass_digest_path(), format!("{actual}\n"));
-            return Ok(());
-        }
-    }
-
-    if read_stored_askpass_digest().is_some() {
-        return Err(AgentError::PeerDenied(
-            "materialized askpass out of date; click one-click SSH again or run make macos-sync-artifacts"
-                .into(),
-        ));
-    }
-
-    Err(AgentError::PeerDenied(
-        "materialized askpass does not match trusted digest; reopen CredPivot App after build".into(),
-    ))
+    process_matches_signed_identity(std::process::id(), &signed_cdhashes(app)?)?;
+    let trusted = IDENTITIES.get_or_init(|| trusted);
+    process_matches_signed_identity(pid, trusted)
 }
 
-/// Agent 启动时补齐可信 askpass 路径（与 Swift `applyTrustedAskpassEnv` 互补）。
-pub fn bootstrap_trusted_askpass_env() {
-    #[cfg(target_os = "macos")]
-    {
-        if std::env::var_os("CREDPIVOT_TRUSTED_ASKPASS").is_some() {
-            return;
-        }
-        let path = crate::paths::materialized_askpass_trusted_ref_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            let p = raw.trim();
-            if !p.is_empty() && Path::new(p).exists() {
-                std::env::set_var("CREDPIVOT_TRUSTED_ASKPASS", p);
-            }
-        }
+#[cfg(target_os = "macos")]
+fn verify_askpass_copy(peer: &Path, bundled: &Path) -> Result<()> {
+    if sha256_file(peer)? != sha256_file(bundled)? {
+        return Err(AgentError::PeerDenied("askpass is outdated; reinstall it from this App".into()));
     }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -330,11 +338,14 @@ fn verify_materialized_native_host_digest(peer_path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_peer_codesign_matches_self(peer_path: &Path) -> Result<()> {
+fn verify_peer_codesign_matches_self(pid: u32, peer_path: &Path) -> Result<()> {
     use std::process::Command;
 
-    if paths_same_file(peer_path, &materialized_askpass_path())? {
-        return verify_materialized_askpass_digest(peer_path);
+    if peer_is_askpass_executable(peer_path) {
+        let bundled = bundled_askpass_path()?;
+        verify_askpass_copy(peer_path, &bundled)?;
+        // Bind authorization to the running peer, not only to the file at its pathname.
+        return verify_running_askpass(pid, &bundled);
     }
     if installed_native_host(peer_path)? {
         return verify_materialized_native_host_digest(peer_path);

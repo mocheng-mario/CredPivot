@@ -49,7 +49,6 @@ impl AgentRuntime {
             let settings = credpivot_core::read_app_settings()?;
             credpivot_core::write_app_settings(&settings)?;
         }
-        crate::peer_auth::bootstrap_trusted_askpass_env();
         crate::diagnostics::init();
 
         // 手机端没有 Chrome Native Host 或桌面 SSH Agent，不创建外部 socket。

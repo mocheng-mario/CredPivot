@@ -270,6 +270,7 @@ impl VaultSession {
             "sensitive_auth_active": self.sensitive_auth_active(),
             "settings_valid": credpivot_core::read_app_settings().is_ok(),
             "vault_lock_generation": crate::paths::read_vault_lock_generation(),
+            "max_ovb_file_bytes": credpivot_core::MAX_OVB_FILE_BYTES,
         });
         if self.vault_exists() {
             if let Ok(cfg) = read_vault_json(&self.vault_dir) {
@@ -1106,10 +1107,6 @@ impl VaultSession {
     pub fn security_rebuild(&mut self, password: &str, recovery_key: &str) -> Result<String> {
         if !self.unlocked {
             return Err(AgentError::Locked);
-        }
-        if let (Some(vmk), Some(db)) = (self.vmk.as_ref(), self.db.as_ref()) {
-            create_restore_point_for_risky_op(&self.vault_dir, &**vmk, db.conn())
-                .map_err(|e| AgentError::Vault(e.to_string()))?;
         }
         self.db = None;
         let new_recovery = match security_rebuild_in_dir(&self.vault_dir, password, recovery_key) {

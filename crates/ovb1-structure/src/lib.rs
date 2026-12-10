@@ -9,6 +9,9 @@ pub enum StructureError {
     TooShort,
     BadMagic,
     BadVersion,
+    UnsupportedCipher,
+    InvalidSlots,
+    InvalidCiphertextLength,
     SlotsTooLarge,
     Truncated,
 }
@@ -30,10 +33,12 @@ pub fn parse_layout(data: &[u8]) -> Result<ParsedLayout, StructureError> {
     if &data[0..4] != b"OVB1" {
         return Err(StructureError::BadMagic);
     }
-    if data[4] != 1 {
+    if data[4] != 1 || data[5] != 0 {
         return Err(StructureError::BadVersion);
     }
+    if data[54] != 1 { return Err(StructureError::UnsupportedCipher); }
     let slots_len = u32::from_be_bytes(data[67..71].try_into().unwrap()) as usize;
+    if slots_len == 0 { return Err(StructureError::InvalidSlots); }
     if slots_len > MAX_SLOTS {
         return Err(StructureError::SlotsTooLarge);
     }
@@ -42,8 +47,8 @@ pub fn parse_layout(data: &[u8]) -> Result<ParsedLayout, StructureError> {
         return Err(StructureError::Truncated);
     }
     let ct_len = u32::from_be_bytes(data[slots_end..slots_end + 4].try_into().unwrap());
-    if data.len() < slots_end + 4 + ct_len as usize {
-        return Err(StructureError::Truncated);
+    if ct_len < 16 || data.len() - (slots_end + 4) != ct_len as usize {
+        return Err(StructureError::InvalidCiphertextLength);
     }
     Ok(ParsedLayout {
         vault_id: data[6..22].try_into().unwrap(),

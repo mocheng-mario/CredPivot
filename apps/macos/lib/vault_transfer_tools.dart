@@ -77,7 +77,7 @@ Future<bool> verifyOvbBackup(
 }) async {
   if (!context.mounted || !isUnlocked()) return false;
   onStageChanged?.call('android.backup.stage.chooseFile');
-  final path = await AgentBridge.pickOpenFile();
+  final path = await AgentBridge.pickOvbFile();
   if (path == null) return false;
   try {
     if (!context.mounted || !isUnlocked()) return false;

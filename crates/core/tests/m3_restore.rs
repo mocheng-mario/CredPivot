@@ -47,7 +47,18 @@ fn security_rebuild_rotates_vmk_but_keeps_data() {
     let vmk = material.vmk;
     let db = VaultDatabase::open(dir.path(), &*vmk).expect("open");
     db.insert_login("https://z.com", "u", "pw").expect("insert");
+    let history = dir.path().join("upgrade-backups/before-upgrade/languages");
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("test.json"), b"backup fixture").unwrap();
+    let existing = create_restore_point(dir.path(), &vmk, db.conn()).unwrap();
+    for (password, key) in [("incorrect", recovery.as_str()), ("m3-pass", "invalid")] {
+        assert!(security_rebuild_in_dir(dir.path(), password, key).is_err());
+        let points = list_restore_points(dir.path()).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].path, existing);
+    }
     let new_recovery = security_rebuild_in_dir(dir.path(), "m3-pass", &recovery).expect("rebuild");
+    assert_eq!(std::fs::read(history.join("test.json")).unwrap(), b"backup fixture");
     assert!(!new_recovery.is_empty());
     assert!(VaultDatabase::open(dir.path(), &*vmk).is_err());
     let old_rec = credpivot_core::parse_recovery_display(&recovery).expect("old rec");

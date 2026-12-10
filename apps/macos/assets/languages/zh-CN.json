@@ -12607,6 +12607,20 @@
         "sync.rs"
       ]
     },
+    "sync.backup.usage": {
+      "source": "本地同步备份：{count} 份，共 {mib} MiB",
+      "translation": "本地同步备份：{count} 份，共 {mib} MiB",
+      "description": "仅统计应用管理的本地同步备份",
+      "placeholders": {"count": {"description": "份数"}, "mib": {"description": "大小（MiB）"}},
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.backup.cleanupPending": {
+      "source": "当前备份已验证；本地备份清理将在下次创建备份时重试。",
+      "translation": "当前备份已验证；本地备份清理将在下次创建备份时重试。",
+      "description": "同步备份保留策略暂未完成",
+      "placeholders": {},
+      "locations": ["webdav_sync.dart"]
+    },
     "sync.backup.remote": {
       "source": "远端原始加密快照路径（相对于同步目录）",
       "translation": "远端原始加密快照路径（相对于同步目录）",

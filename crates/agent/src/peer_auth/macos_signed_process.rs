@@ -1,0 +1,65 @@
+//! Validate the *dynamic* code for the socket PID using macOS Security.framework.
+use std::ffi::{c_char, c_void, CString};
+use std::ptr;
+
+type Ref = *const c_void;
+type Out = *mut Ref;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(value: Ref);
+    fn CFNumberCreate(allocator: Ref, kind: isize, value: Ref) -> Ref;
+    fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, count: isize,
+                          key_callbacks: Ref, value_callbacks: Ref) -> Ref;
+    fn CFStringCreateWithCString(allocator: Ref, value: *const c_char, encoding: u32) -> Ref;
+}
+
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    static kSecGuestAttributePid: Ref;
+    fn SecCodeCopyGuestWithAttributes(host: Ref, attributes: Ref, flags: u32, guest: Out) -> i32;
+    fn SecRequirementCreateWithString(text: Ref, flags: u32, result: Out) -> i32;
+    fn SecCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
+}
+
+struct Owned(Ref);
+impl Owned {
+    fn nonnull(value: Ref) -> Option<Self> { (!value.is_null()).then_some(Self(value)) }
+    fn copied(call: impl FnOnce(Out) -> i32) -> Option<Self> {
+        let mut out = ptr::null();
+        let status = call(&mut out);
+        let value = Self::nonnull(out)?;
+        (status == 0).then_some(value)
+    }
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // All instances own a +1 result of a Core Foundation Create/Copy operation.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+pub(super) fn matches(pid: u32, requirement: &str) -> bool {
+    lookup(pid, requirement).unwrap_or(false)
+}
+
+fn lookup(pid: u32, requirement: &str) -> Option<bool> {
+    let pid = i32::try_from(pid).ok()?;
+    let source = CString::new(requirement).ok()?;
+    // The array's key is an immortal CFString, and number lives longer than the
+    // non-retaining dictionary. All further lookups use the OS's dynamic SecCode.
+    unsafe {
+        let number = Owned::nonnull(CFNumberCreate(ptr::null(), 3 /* kCFNumberSInt32Type */,
+            (&pid as *const i32).cast()))?;
+        let key = kSecGuestAttributePid;
+        let attrs = Owned::nonnull(CFDictionaryCreate(ptr::null(), &key, &number.0, 1,
+            ptr::null(), ptr::null()))?;
+        let guest = Owned::copied(|out| SecCodeCopyGuestWithAttributes(ptr::null(), attrs.0, 0, out))?;
+        let text = Owned::nonnull(CFStringCreateWithCString(ptr::null(), source.as_ptr(),
+            0x08000100 /* kCFStringEncodingUTF8 */))?;
+        let req = Owned::copied(|out| SecRequirementCreateWithString(text.0, 0, out))?;
+        Some(SecCodeCheckValidity(guest.0, 0, req.0) == 0)
+    }
+}

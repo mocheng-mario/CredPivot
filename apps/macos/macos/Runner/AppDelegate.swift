@@ -60,7 +60,6 @@ class AppDelegate: FlutterAppDelegate {
 
     if let controller = mainFlutterWindow?.contentViewController as? FlutterViewController {
       ChromeHostInstaller.applyTrustedNativeHostEnv()
-      SshAskpassLauncher.applyTrustedAskpassEnv()
       platform = CredPivotPlatform(messenger: controller.engine.binaryMessenger)
       let code = CredPivotRustFFI.start()
       if code == 0 {

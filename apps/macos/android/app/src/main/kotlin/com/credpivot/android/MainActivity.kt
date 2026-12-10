@@ -48,6 +48,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var verification: VaultAuthentication
     private var documentResult: MethodChannel.Result? = null
     private var documentSource: File? = null
+    private var documentReadLimit: Long = BoundedDocumentInput.DEFAULT_BYTES
     private var qrImage = false
     private var cameraImage: File? = null
     private var clipboardToken: String? = null
@@ -255,7 +256,7 @@ class MainActivity : FlutterActivity() {
             }
             call.method == "pickOpenFile" -> pickDocument(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
-            }, result)
+            }, result, readLimit = call.argument<Number>("ovb_limit_bytes")?.toLong() ?: BoundedDocumentInput.DEFAULT_BYTES)
             call.method == "androidExportDocument" -> {
                 val args = call.arguments as Map<*, *>
                 val file = privateFile(args["path"] as String)
@@ -416,8 +417,11 @@ class MainActivity : FlutterActivity() {
         return file
     }
 
-    private fun pickDocument(intent: Intent, result: MethodChannel.Result, fallback: Intent? = null) {
+    private fun pickDocument(intent: Intent, result: MethodChannel.Result, fallback: Intent? = null,
+                             readLimit: Long = BoundedDocumentInput.DEFAULT_BYTES) {
         if (documentResult != null) { result.error("busy", "文件选择尚未完成", null); return }
+        if (readLimit <= 0) { result.error("file_size", "文件大小限制无效", null); return }
+        documentReadLimit = readLimit
         documentResult = result
         try {
             try { startActivityForResult(intent, 100) }
@@ -483,6 +487,8 @@ class MainActivity : FlutterActivity() {
         if (requestCode != 100) return
         val result = documentResult ?: return
         val source = documentSource
+        val readLimit = documentReadLimit
+        documentReadLimit = BoundedDocumentInput.DEFAULT_BYTES
         val scan = qrImage
         val captured = cameraImage
         qrImage = false; cameraImage = null
@@ -501,14 +507,10 @@ class MainActivity : FlutterActivity() {
                     val target = File(cacheDir, "import-${UUID.randomUUID()}")
                     try {
                         contentResolver.openInputStream(requireNotNull(uri))?.use { input -> target.outputStream().use { output ->
-                            val buffer = ByteArray(8192); var total = 0L
-                            while (true) {
-                                val count = input.read(buffer); if (count < 0) break
-                                total += count
-                                if (total > 64L * 1024 * 1024) throw AgentFailure("file_size", "文件超过 64 MB 限制")
-                                output.write(buffer, 0, count)
+                            try { BoundedDocumentInput.copy(input, output, readLimit) }
+                            catch (_: BoundedDocumentInput.TooLarge) {
+                                throw AgentFailure("file_size", "文件超过 ${readLimit / (1024 * 1024)} MiB 限制")
                             }
-                            buffer.fill(0)
                         } } ?: throw AgentFailure("file_read", "无法读取选定的文件")
                         target.absolutePath
                     } catch (error: Exception) { target.delete(); throw error }

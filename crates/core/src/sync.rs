@@ -2450,8 +2450,20 @@ fn store_current_contents(conn: &Connection, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+pub use crate::sync_backup_retention::BackupUsage;
+
+pub struct LocalSyncBackup {
+    pub path: String,
+    /// None means the archive was verified but usage could not be measured.
+    pub usage: Option<BackupUsage>,
+}
+
 /// 本地替换前的独立归档；保留既有数据库快照格式，现有 CLI 也能恢复。
 pub fn backup(dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<String> {
+    backup_with_retention(dir, vmk).map(|backup| backup.path)
+}
+
+pub fn backup_with_retention(dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<LocalSyncBackup> {
     let config = crate::read_vault_json(dir)?;
     config.verify_mac(vmk)?;
     let plain = Zeroizing::new(crate::snapshot::pack_snapshot_from_dir(dir, vmk)?);
@@ -2462,7 +2474,13 @@ pub fn backup(dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<String> {
     if *verified != *plain {
         return Err(CoreError::Auth);
     }
-    let path = dir.join("sync-backups").join(format!(
+    let backup_dir = dir.join("sync-backups");
+    match std::fs::symlink_metadata(&backup_dir) {
+        Ok(meta) if meta.is_dir() => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(CoreError::io("sync.errors.backup")),
+    }
+    let path = backup_dir.join(format!(
         "credpivot_{}_{}.ovb",
         archive_time(),
         Uuid::new_v4()
@@ -2473,7 +2491,9 @@ pub fn backup(dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<String> {
     {
         return Err(CoreError::Auth);
     }
-    Ok(path.to_string_lossy().into_owned())
+    // Never rotate history before the replacement has passed on-disk verification.
+    let usage = crate::sync_backup_retention::retain_verified(&path).ok();
+    Ok(LocalSyncBackup { path: path.to_string_lossy().into_owned(), usage })
 }
 
 /// WebDAV OVB 同样支持独立恢复；不可将同步对象当作数据库文件直接覆盖。

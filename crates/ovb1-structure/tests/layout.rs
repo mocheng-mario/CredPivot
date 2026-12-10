@@ -7,7 +7,7 @@ fn rejects_truncated() {
 }
 
 #[test]
-fn accepts_minimal_header_no_ciphertext() {
+fn rejects_empty_envelope() {
     let mut data = Vec::new();
     data.extend_from_slice(b"OVB1");
     data.push(1); // major
@@ -18,6 +18,5 @@ fn accepts_minimal_header_no_ciphertext() {
     data.extend_from_slice(&[0u8; 12]); // nonce
     data.extend_from_slice(&0u32.to_be_bytes()); // slots_len = 0
     data.extend_from_slice(&0u32.to_be_bytes()); // ct_len = 0
-    let parsed = parse_layout(&data).expect("layout");
-    assert_eq!(parsed.ciphertext_len, 0);
+    assert!(matches!(parse_layout(&data), Err(StructureError::InvalidSlots)));
 }

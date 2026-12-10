@@ -27,6 +27,7 @@ pub mod passkey;
 mod recovery_key;
 mod snapshot;
 pub mod sync;
+mod sync_backup_retention;
 mod vault_db;
 mod vault_init;
 mod vault_pipeline;
@@ -43,6 +44,7 @@ pub use cpvc1::{parse_config, serialize_config, CpvcConfig, FORMAT_MAJOR, MAGIC}
 pub use crypto::{derive_sqlcipher_key, VMK_LEN};
 pub use error::{CoreError, Result};
 pub use key_slot::{KeySlot, SlotType};
+pub use limits::MAX_OVB_FILE_BYTES;
 pub use ovb1::{build_ovb_file, decrypt_snapshot, parse_ovb_file, parse_ovb_header, parse_ovb_with_aad, read_ovb_file, OvbHeader};
 pub use password_change::change_master_password;
 pub use recovery_key::{format_display, generate as generate_recovery_key, parse_display as parse_recovery_display};

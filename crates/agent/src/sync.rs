@@ -407,7 +407,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 .map_err(|error| apply_error(error, "sync.errors.previewValidation"))?;
             let backup = if plan.initial || plan.lineage_confirmation_required || changes || switches {
                 Some(
-                    sync::backup(
+                    sync::backup_with_retention(
                         &vault.vault_dir,
                         vault.vmk.as_ref().ok_or(AgentError::Locked)?,
                     )
@@ -416,6 +416,11 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             } else {
                 None
             };
+            let backup_path = backup.as_ref().map(|b| &b.path);
+            let backup_usage = backup.as_ref().and_then(|b| b.usage.as_ref());
+            if backup.is_some() && backup_usage.is_none_or(|u| u.cleanup_pending) {
+                crate::diagnostics::warn("sync_apply", "local backup retention pending");
+            }
             let (head, archive) = plan.archive()
                 .map_err(|e| apply_error(e, "sync.errors.archive"))?;
             let plan = vault.sync_plan.take().ok_or(AgentError::Locked)?;
@@ -514,12 +519,12 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             let git_identity_update_pending = false;
             if plan.no_upload {
                 Ok(
-                    json!({"no_upload":true,"changed":changes || switches,"backup_path":backup,"vault_switched":switches,
+                    json!({"no_upload":true,"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"vault_switched":switches,
                         "git_identity_update_pending":git_identity_update_pending}),
                 )
             } else {
                 Ok(
-                    json!({"head":head,"ovb":STANDARD.encode(archive),"changed":changes || switches,"backup_path":backup,"vault_switched":switches,
+                    json!({"head":head,"ovb":STANDARD.encode(archive),"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"vault_switched":switches,
                         "git_identity_update_pending":git_identity_update_pending}),
                 )
             }

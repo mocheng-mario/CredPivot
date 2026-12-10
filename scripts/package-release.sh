@@ -4,9 +4,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KIND="${1:?用法: package-release.sh app|cli|chrome|firefox|extension path}"
 SOURCE="${2:?请传入构建产物路径}"
-VERSION="$(awk '/^version: / {print $2; exit}' "$ROOT/apps/macos/pubspec.yaml")"
-BUILD_NUMBER="${VERSION##*+}"
-VERSION="${VERSION%%+*}"
+if [[ "$KIND" == cli ]]; then
+  # The independent CLI follows the Rust workspace, not the Flutter app.
+  source "$ROOT/scripts/cli-release-version.sh"
+  VERSION="$(cli_workspace_version "$ROOT/Cargo.toml")"
+else
+  VERSION="$(awk '/^version: / {print $2; exit}' "$ROOT/apps/macos/pubspec.yaml")"
+  BUILD_NUMBER="${VERSION##*+}"
+  VERSION="${VERSION%%+*}"
+fi
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo "无效的发布版本" >&2; exit 1; }
 mkdir -p "$ROOT/dist"
 TEMP_DIR="$(mktemp -d -t credpivot-package)"
@@ -84,7 +90,7 @@ case "$KIND" in
     mkdir "$TEMP_DIR/$NAME"
     cp "$SOURCE" "$TEMP_DIR/$NAME/credpivot-cli"
     codesign --force --sign - "$TEMP_DIR/$NAME/credpivot-cli"
-    "$TEMP_DIR/$NAME/credpivot-cli" --version
+    cli_check_version "$VERSION" "$("$TEMP_DIR/$NAME/credpivot-cli" --version)" || exit 1
     cp "$ROOT/README.md" "$TEMP_DIR/$NAME/README.md"
     ARCHIVE="$ROOT/dist/$NAME.tar.gz"
     tar -czf "$TEMP_DIR/archive.tar.gz" -C "$TEMP_DIR" "$NAME"

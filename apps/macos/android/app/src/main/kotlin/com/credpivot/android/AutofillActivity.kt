@@ -274,6 +274,7 @@ open class AutofillActivity : Activity() {
     }
 
     private fun verifyTarget(saveTarget: SystemPasswordSave.Target?) {
+        val requestEpoch = epoch.get()
         val form = pending.form
         val fingerprint = currentFingerprint()
         if ((saveTarget != null && saveTarget.fingerprint != fingerprint) ||
@@ -287,7 +288,9 @@ open class AutofillActivity : Activity() {
         if (pending.compatibilityMode || !form.secureWebsite) return
         verifiedWebsite = PasskeyCaller.isTrustedBrowser(form.packageName, fingerprint) ||
             ((form.port == null || form.port == 443) && domain.contains('.') &&
-                runCatching { PasskeyCaller.verifyAssetLinks(domain, form.packageName, fingerprint, 3000) }.isSuccess)
+                runCatching {
+                    PasskeyCaller.verifyAssetLinks(domain, form.packageName, fingerprint, 3000) { epoch.get() == requestEpoch }
+                }.isSuccess)
     }
 
     private fun checkTarget(saveTarget: SystemPasswordSave.Target? = null) {

@@ -240,9 +240,7 @@ pub fn copy_vault_for_migration(
         write_vault_json_atomic(staging, &config)?;
         local_db::copy_database_for_migration(source, staging, vmk)?;
         local_db::verify_database(staging, vmk)?;
-        preserve_restore_points_from_backup(source, staging)?;
-        preserve_sync_backups(source, staging)?;
-        copy_backup_directories(source, staging, "upgrade-backups")?;
+        preserve_local_history(source, staging)?;
         Ok(())
     })
 }
@@ -292,6 +290,11 @@ pub fn security_rebuild_in_dir(
     let via_recovery = cfg.unlock_recovery(&old_rec_arr)?;
     if via_recovery.as_ref() != old_vmk.as_ref() {
         return Err(CoreError::Auth);
+    }
+    // 验证两种材料后才能写恢复点；失败的认证不能裁剪已有历史。
+    {
+        let db = local_db::open_database(dir, &old_vmk)?;
+        crate::create_restore_point_for_risky_op(dir, &old_vmk, &db)?;
     }
 
     let parent = dir
@@ -355,8 +358,7 @@ pub fn security_rebuild_in_dir(
     }
 
     // 本地历史全部保留；复制失败时不能切换或删除原保险库。
-    if let Err(e) = preserve_restore_points_from_backup(dir, &staging)
-        .and_then(|_| preserve_sync_backups(dir, &staging))
+    if let Err(e) = preserve_local_history(dir, &staging)
         .and_then(|_| sync_vault_directory(&staging)) {
         cleanup_failed_target(&staging);
         return Err(e);
@@ -372,6 +374,43 @@ pub fn security_rebuild_in_dir(
         let _ = fs::remove_dir_all(&staging);
     }
     Ok(new_recovery_display)
+}
+
+fn preserve_local_history(source: &Path, target: &Path) -> Result<()> {
+    preserve_restore_points_from_backup(source, target)?;
+    preserve_sync_backups(source, target)?;
+    let upgrades = source.join("upgrade-backups");
+    match fs::symlink_metadata(&upgrades) {
+        Ok(kind) if kind.is_dir() => copy_upgrade_tree(&upgrades, &target.join("upgrade-backups")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CoreError::io(e.to_string())),
+        _ => Err(CoreError::format("invalid upgrade backup directory")),
+    }
+}
+
+// CLI backups may contain nested language packs. Never follow links or discard unknown file types.
+fn copy_upgrade_tree(source: &Path, target: &Path) -> Result<()> {
+    let io = |e: std::io::Error| CoreError::io(e.to_string());
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(target).map_err(io)?;
+    for entry in fs::read_dir(source).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let kind = entry.file_type().map_err(io)?;
+        let dest = target.join(entry.file_name());
+        if kind.is_dir() {
+            copy_upgrade_tree(&entry.path(), &dest)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), dest).map_err(io)?;
+        } else {
+            return Err(CoreError::format("invalid upgrade backup entry"));
+        }
+    }
+    Ok(())
 }
 
 fn preserve_sync_backups(source: &Path, target: &Path) -> Result<()> {

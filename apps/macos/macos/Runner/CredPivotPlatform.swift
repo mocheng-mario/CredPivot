@@ -5929,15 +5929,6 @@ enum SshAskpassLauncher {
     credPivotDir.appendingPathComponent(installedName)
   }
 
-  /// Agent 校验 askpass 副本时读取包内二进制路径。
-  static func applyTrustedAskpassEnv() {
-    guard let bundled = Bundle.main.path(forResource: installedName, ofType: nil),
-          !bundled.isEmpty else {
-      return
-    }
-    setenv("CREDPIVOT_TRUSTED_ASKPASS", bundled, 1)
-  }
-
   private static func resolveSourceBinary() -> String? {
     if let bundled = Bundle.main.path(forResource: installedName, ofType: nil) {
       return bundled
@@ -5970,23 +5961,7 @@ enum SshAskpassLauncher {
     }
     try FileManager.default.copyItem(atPath: src, toPath: installedURL.path)
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installedURL.path)
-    try writeAskpassTrustArtifacts(sourcePath: src)
     return installedURL.path
-  }
-
-  private static func writeAskpassTrustArtifacts(sourcePath: String) throws {
-    let data = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
-    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    try digest.write(
-      to: credPivotDir.appendingPathComponent("askpass.sha256"),
-      atomically: true,
-      encoding: .utf8
-    )
-    try sourcePath.write(
-      to: credPivotDir.appendingPathComponent("askpass_trusted.path"),
-      atomically: true,
-      encoding: .utf8
-    )
   }
 
   private static let expectScriptName = "ssh-expect-pass.exp"

@@ -259,7 +259,7 @@ class _AndroidHomeState extends State<_AndroidHome> {
 
   Future<void> _restore() => _backupOperation('android.backup.restore', () async {
     _backupStage('android.backup.stage.chooseFile');
-    final file = await AgentBridge.pickOpenFile();
+    final file = await AgentBridge.pickOvbFile();
     if (file == null) return;
     try {
       if (!mounted) return;

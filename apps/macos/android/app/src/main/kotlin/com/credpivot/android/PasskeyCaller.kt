@@ -62,7 +62,7 @@ internal object PasskeyCaller {
         return if (rootPath) value.removeSuffix("/") else value
     }
 
-    fun origin(info: CallingAppInfo, rp: String, clientHash: ByteArray?): Source {
+    fun origin(info: CallingAppInfo, rp: String, clientHash: ByteArray?, current: () -> Boolean): Source {
         val host = IDN.toASCII(rp, IDN.USE_STD3_ASCII_RULES).lowercase()
         if (rp != host || host.length > 253 || !host.contains('.') || host.contains('/') || host.contains(':')) throw AgentFailure("rp_invalid", "网站标识无效")
         val browserOrigin = browserOrigin(info, allowRootPath = true)
@@ -80,7 +80,7 @@ internal object PasskeyCaller {
             // 父域是否可注册由 Rust 核心用 PSL 判断。其他域名须由 RP 的公开声明授权。
             if (originHost == host || originHost.endsWith(".$host")) return Source(browserOrigin)
             val declaration = try {
-                fetchRelatedOrigins(host)
+                fetchRelatedOrigins(host, current)
             } catch (_: TimeoutException) {
                 throw AgentFailure("related_origins_timeout", "读取通行密钥关联来源声明超时", details)
             } catch (_: Exception) {
@@ -92,30 +92,29 @@ internal object PasskeyCaller {
         val certificates = info.signingInfo.apkContentsSigners
         if (certificates.size != 1) throw AgentFailure("caller_signature", "无法确认应用发布签名")
         val digest = MessageDigest.getInstance("SHA-256").digest(certificates[0].toByteArray())
-        verifyAssetLinks(host, info.packageName, fingerprint(digest))
+        verifyAssetLinks(host, info.packageName, fingerprint(digest), current = current)
         return Source("android:apk-key-hash:" + Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING))
     }
 
-    private fun fetchRelatedOrigins(host: String): String? {
+    private fun fetchRelatedOrigins(host: String, current: () -> Boolean): String? {
         if (host.substringAfterLast('.').firstOrNull()?.let { it in 'a'..'z' } != true) return null
-        val deadline = SystemClock.elapsedRealtime() + RELATED_ORIGIN_TIMEOUT_MS
-        val activeConnection = AtomicReference<HttpsURLConnection>()
-        // 连接和读取的 socket 超时各自计时，调用方还需要整个查询的截止时间。
-        val task = relatedOriginWorkers.submit<String?> {
-            readRelatedOrigins(host, deadline, activeConnection)
+        return boundedLookup(RELATED_ORIGIN_TIMEOUT_MS, current) { deadline, active ->
+            readRelatedOrigins(host, deadline, active)
         }
-        try {
-            val result = task.get((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
-            if (SystemClock.elapsedRealtime() >= deadline) throw TimeoutException()
-            return result
-        } catch (error: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw error
-        } finally {
-            if (task.cancel(true)) {
-                activeConnection.getAndSet(null)?.let { connection ->
-                    relatedOriginCleanup.execute { connection.disconnect() }
-                }
+    }
+
+    private fun <T> boundedLookup(timeoutMs: Long, current: () -> Boolean,
+                                  lookup: (Long, AtomicReference<HttpsURLConnection>) -> T): T {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        val active = AtomicReference<HttpsURLConnection>()
+        if (!current()) throw java.util.concurrent.CancellationException()
+        val task = relatedOriginWorkers.submit<T> {
+            if (!current() || SystemClock.elapsedRealtime() >= deadline) throw TimeoutException()
+            lookup(deadline, active)
+        }
+        return LookupDeadline.await(task, deadline, { SystemClock.elapsedRealtime() }, { current() }) {
+            active.getAndSet(null)?.let { connection ->
+                relatedOriginCleanup.execute { connection.disconnect() }
             }
         }
     }
@@ -172,15 +171,28 @@ internal object PasskeyCaller {
 
     fun isTrustedBrowser(packageName: String, fingerprint: String): Boolean = browsers[packageName] == fingerprint
 
-    fun verifyAssetLinks(host: String, packageName: String, fingerprint: String, timeoutMs: Int = 8000) {
+    fun verifyAssetLinks(host: String, packageName: String, fingerprint: String, timeoutMs: Int = 8000,
+                         current: () -> Boolean) {
+        boundedLookup(timeoutMs.toLong(), current) { deadline, active ->
+            readAssetLinks(host, packageName, fingerprint, deadline, active, current)
+        }
+    }
+
+    private fun readAssetLinks(host: String, packageName: String, fingerprint: String, deadline: Long,
+                               active: AtomicReference<HttpsURLConnection>, current: () -> Boolean) {
         val connection = URL("https://$host/.well-known/assetlinks.json").openConnection() as HttpsURLConnection
-        connection.instanceFollowRedirects = false; connection.connectTimeout = timeoutMs; connection.readTimeout = timeoutMs
+        active.set(connection)
         try {
+            val remaining = (deadline - SystemClock.elapsedRealtime()).toInt()
+            if (remaining <= 0 || !current() || Thread.currentThread().isInterrupted) throw TimeoutException()
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = remaining; connection.readTimeout = remaining
             if (connection.responseCode != 200) throw AgentFailure("asset_links", "该网站未授权此 Android 应用使用其通行密钥")
             val bytes = connection.inputStream.use { input ->
                 val buffer = java.io.ByteArrayOutputStream()
                 val block = ByteArray(4096)
                 while (true) {
+                    if (!current() || Thread.currentThread().isInterrupted || SystemClock.elapsedRealtime() >= deadline) throw TimeoutException()
                     val count = input.read(block); if (count < 0) break
                     if (buffer.size() + count > 256 * 1024) throw AgentFailure("asset_links", "网站关联文件过大")
                     buffer.write(block, 0, count)
@@ -198,7 +210,9 @@ internal object PasskeyCaller {
                     (0 until signatures.length()).any { signatures.optString(it).equals(fingerprint, true) }
             }
             if (!valid) throw AgentFailure("asset_links", "网站未同时授权此应用的包名和发布签名")
-        } finally { connection.disconnect() }
-
+        } finally {
+            active.compareAndSet(connection, null)
+            connection.disconnect()
+        }
     }
 }

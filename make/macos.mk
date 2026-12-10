@@ -58,8 +58,6 @@ ifeq ($(INSTALL_DEV_ARTIFACTS),1)
 	@echo "$(RUST_ASKPASS_BIN)" > $(HOME)/.credpivot/askpass_binary.path
 	cp $(RUST_ASKPASS_BIN) $(HOME)/.credpivot/credpivot-askpass
 	chmod 755 $(HOME)/.credpivot/credpivot-askpass
-	shasum -a 256 $(HOME)/.credpivot/credpivot-askpass | awk '{print $$1}' > $(HOME)/.credpivot/askpass.sha256
-	@echo "$(RUST_ASKPASS_BIN)" > $(HOME)/.credpivot/askpass_trusted.path
 	cp $(ROOT)/assets/ssh-expect-pass.exp $(HOME)/.credpivot/ssh-expect-pass.exp
 	chmod 755 $(HOME)/.credpivot/ssh-expect-pass.exp
 	@echo "$(ROOT)/assets/ssh-expect-pass.exp" > $(HOME)/.credpivot/expect_script.source.path
