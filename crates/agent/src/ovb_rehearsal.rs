@@ -2,7 +2,7 @@
 use crate::{AgentResponse, IpcState, OvbRehearsalCredential};
 use credpivot_core::{parse_ovb_header, read_vault_json, recover_ovb_to_dir_checked, RecoveryUnlock};
 use serde_json::json;
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -70,7 +70,7 @@ fn anonymous_input(fd: i32) -> Result<Vec<u8>, &'static str> {
     use std::os::unix::fs::MetadataExt;
     let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicate < 0 { return Err(SOURCE); }
-    let mut file = unsafe { fs::File::from_raw_fd(duplicate) };
+    let mut file = unsafe { std::fs::File::from_raw_fd(duplicate) };
     let meta = file.metadata().map_err(|_| SOURCE)?;
     if !meta.is_file() || meta.nlink() != 0 || meta.uid() != unsafe { libc::geteuid() } { return Err(SOURCE); }
     file.seek(SeekFrom::Start(0)).map_err(|_| SOURCE)?;
@@ -126,7 +126,7 @@ mod tests {
     use super::*;
     use credpivot_core::{bootstrap_vault_dir, export_ovb_from_dir, insert_login_credential, open_database};
     use sha2::{Digest, Sha256};
-    use std::{collections::BTreeMap, path::PathBuf};
+    use std::{collections::BTreeMap, fs, path::PathBuf};
 
     const PASSWORD: &str = "synthetic migration test only";
 
