@@ -50,6 +50,10 @@ impl AgentRuntime {
             credpivot_core::write_app_settings(&settings)?;
         }
         crate::diagnostics::init();
+        // Reclaim only receipted rehearsal copies. An active process holds the namespace lock.
+        if crate::rehearsal_scratch::sweep(&std::env::temp_dir(), &crate::paths::vault_data_dir()).is_err() {
+            crate::diagnostics::warn("backup", "temporary rehearsal cleanup incomplete; will retry");
+        }
 
         // 手机端没有 Chrome Native Host 或桌面 SSH Agent，不创建外部 socket。
         #[cfg(not(target_os = "android"))]

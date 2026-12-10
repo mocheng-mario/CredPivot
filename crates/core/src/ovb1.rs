@@ -13,6 +13,11 @@ pub const OVB_MAGIC: &[u8; 4] = b"OVB1";
 /// 文件读取阶段即限制大小，不能等整文件载入内存后才检查归档上限。
 pub fn read_ovb_file(path: &Path) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path).map_err(|e| CoreError::io(e.to_string()))?;
+    read_ovb_handle(file)
+}
+
+/// Same regular-file and byte limits for an already-owned, read-only Android rehearsal input.
+pub fn read_ovb_handle(file: std::fs::File) -> Result<Vec<u8>> {
     if !file.metadata().map_err(|e| CoreError::io(e.to_string()))?.is_file() {
         return Err(CoreError::format("请选择普通 OVB 文件"));
     }

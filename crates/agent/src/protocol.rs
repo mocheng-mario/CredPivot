@@ -450,7 +450,7 @@ pub enum AgentRequest {
         ovb_path: String,
         password: String,
     },
-    VaultRehearseOvb { ovb_path: String, credential: OvbRehearsalCredential },
+    VaultRehearseOvb { ovb_path: String, vault_lock_generation: u64, credential: OvbRehearsalCredential },
     VaultVerifyRecoveryKey { recovery_key: String },
     VaultResetRecoveryKey { password: String, recovery_key: String },
     VaultExportBundle { output_path: String, password: String },
@@ -483,6 +483,13 @@ impl AgentRequest {
 
     pub(crate) fn is_sync_compatibility_request(&self) -> bool {
         matches!(self, Self::SyncCompatibilityAccess { .. } | Self::SyncCheckCompatibility { .. })
+    }
+
+    /// Only standalone App requests whose worker releases the active vault and rechecks its session.
+    pub fn uses_concurrent_app_worker(&self) -> bool {
+        #[cfg(not(target_os = "android"))]
+        if self.is_ssh_auth_log() { return true; }
+        matches!(self, Self::VaultRehearseOvb { .. })
     }
 
     #[cfg(not(target_os = "android"))]

@@ -121,6 +121,16 @@ pub extern "C" fn credpivot_agent_stop() -> i32 {
     .unwrap_or(-1)
 }
 
+/// Clone only the runtime handle and state, not the process-wide mutex guard.
+fn with_app_worker<R>(job: impl FnOnce(tokio::runtime::Handle, std::sync::Arc<tokio::sync::Mutex<credpivot_agent::IpcState>>) -> R)
+    -> Result<R, String> {
+    let (runtime, state) = with_state(|st| {
+        let agent = st.agent.as_ref().ok_or_else(|| "agent_not_started".to_string())?;
+        Ok((st.runtime.handle().clone(), agent.state.clone()))
+    })?;
+    Ok(job(runtime, state))
+}
+
 #[no_mangle]
 pub extern "C" fn credpivot_agent_request_json(request_json: *const c_char) -> *mut c_char {
     let req_str = unsafe {
@@ -135,14 +145,9 @@ pub extern "C" fn credpivot_agent_request_json(request_json: *const c_char) -> *
                 credpivot_agent::diagnostics::warn("ffi", "invalid request JSON");
                 "bad json: invalid request".to_string()
             })?;
-        #[cfg(not(target_os = "android"))]
-        if req.is_ssh_auth_log() {
-            // 日志扫描期间允许其他 FFI 调用继续，Agent 会在返回前复查保险库状态。
-            let (runtime, state) = with_state(|st| {
-                let agent = st.agent.as_ref().ok_or_else(|| "agent_not_started".to_string())?;
-                Ok((st.runtime.handle().clone(), agent.state.clone()))
-            })?;
-            let response = runtime.block_on(call_in_process(&state, req));
+        if req.uses_concurrent_app_worker() {
+            // Never keep STATE across a full rehearsal. Lock and shutdown must reach the actual vault.
+            let response = with_app_worker(|runtime, state| runtime.block_on(call_in_process(&state, req)))?;
             return serde_json::to_string(&response).map_err(|e| e.to_string());
         }
         with_state(|st| {
@@ -172,6 +177,10 @@ fn json_err(message: &str) -> *mut c_char {
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())
 }
+
+#[cfg(test)]
+#[path = "rehearsal_lock_test.rs"]
+mod rehearsal_lock_test;
 
 #[no_mangle]
 pub extern "C" fn credpivot_string_free(ptr: *mut c_char) {

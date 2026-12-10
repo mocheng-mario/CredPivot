@@ -33,8 +33,8 @@ pub async fn call_in_process(
         expire_idle_session(state).await;
     }
     // Run the temporary recovery without holding the IPC or active vault mutex.
-    if let AgentRequest::VaultRehearseOvb { ovb_path, credential } = req {
-        return crate::ovb_rehearsal::respond(state, ovb_path, credential).await;
+    if let AgentRequest::VaultRehearseOvb { ovb_path, vault_lock_generation, credential } = req {
+        return crate::ovb_rehearsal::respond(state, ovb_path, vault_lock_generation, credential).await;
     }
     // 日志扫描不能占着进程内 IPC 锁，否则验证、状态和授权确认都要排队。
     #[cfg(not(target_os = "android"))]

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'agent_bridge.dart';
 import 'app_ui.dart';
 import 'google_password_import.dart';
@@ -105,8 +106,7 @@ Future<bool> verifyOvbBackup(
   }
 }
 
-/// Returns a message key for this single trial only. A picked Android cache copy is ours;
-/// the macOS picker returns the user's original, which must never be deleted.
+/// Return only a message key. Android supplies an opaque read ticket; macOS supplies the original path.
 Future<String?> rehearseOvbBackup(
   BuildContext context, {
   required bool Function() isUnlocked,
@@ -118,9 +118,12 @@ Future<String?> rehearseOvbBackup(
     throw AgentException('ovb_rehearsal', 'vaultTransfer.rehearseSource');
   }
   onStageChanged?.call('android.backup.stage.chooseFile');
-  final path = await AgentBridge.pickOvbFile(androidLimit: androidLimit);
-  if (path == null) return null;
+  String? picked;
   try {
+    picked = Platform.isAndroid ? await AgentBridge.pickAndroidRehearsalInput(androidLimit!)
+        : await AgentBridge.pickOpenFile();
+    final path = picked;
+    if (path == null) return null;
     if (!context.mounted || !isUnlocked()) return null;
     onStageChanged?.call('android.backup.stage.password');
     final credential = await _askOvbCredential(context, _OvbPurpose.rehearse);
@@ -130,17 +133,16 @@ Future<String?> rehearseOvbBackup(
     if (!context.mounted || !isUnlocked()) return null;
     return credential.$1 ? 'vaultTransfer.rehearseKeyOK' : 'vaultTransfer.rehearsePasswordOK';
   } on AgentException catch (e) {
+    if (e.code == 'locked' || e.code == 'rehearsal_cancelled' || !context.mounted || !isUnlocked()) return null;
+    rethrow;
+  } on PlatformException catch (e) {
     if (e.code == 'locked' || !context.mounted || !isUnlocked()) return null;
     rethrow;
   } finally {
-    if (Platform.isAndroid) {
-      try {
-        await File(path).delete();
-      } on PathNotFoundException {
-        // The native lock path may already have cleared this staged file.
-      } on FileSystemException {
-        throw AgentException('ovb_rehearsal', 'vaultTransfer.rehearseCleanup');
-      }
+    if (Platform.isAndroid && picked != null) {
+      // This is a native ticket for an anonymous file, never a pathname or the selected document.
+      try { await AgentBridge.releaseRehearsalInput(picked); }
+      on PlatformException { throw AgentException('ovb_rehearsal', 'vaultTransfer.rehearseCleanup'); }
     }
   }
 }

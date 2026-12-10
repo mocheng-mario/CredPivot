@@ -79,6 +79,15 @@ internal object NativeAgent {
         return owner
     }
 
+    // This is the only unlocked JNI exchange. Never route a general or wrapped request here.
+    fun rehearse(body: JSONObject): String {
+        require(body.optString("type") == "vault_rehearse_ovb" && body.has("vault_lock_generation"))
+        val owner = synchronized(this) { authorizedOwner() }
+        val response = exchange(body.toString())
+        if (!isActive(owner)) throw uiSessionEnded()
+        return response
+    }
+
     @Synchronized fun raw(body: String): String {
         val owner = authorizedOwner()
         val response = exchange(body)

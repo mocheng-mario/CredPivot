@@ -46,6 +46,7 @@ impl std::fmt::Debug for LocalUnlockMaterial {
 /// 进程内 Vault 会话：M1 控制面 + M2 SQLCipher 业务库。
 #[derive(Debug)]
 pub struct VaultSession {
+    pub(crate) rehearsal_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) bootstrap_plan: Option<credpivot_core::sync::BootstrapPlan>,
     pub(crate) sync_plan: Option<credpivot_core::sync::Plan>,
     pub vault_dir: PathBuf,
@@ -99,6 +100,7 @@ impl VaultSession {
     pub fn new_at(vault_dir: PathBuf) -> Self {
         let settings = credpivot_core::effective_app_settings();
         Self {
+            rehearsal_epoch: Default::default(),
             bootstrap_plan: None,
             sync_plan: None,
             vault_dir,
@@ -150,6 +152,7 @@ impl VaultSession {
     }
 
     fn abort_partial_unlock(&mut self) {
+        self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();
         self.app_operations_foreground = false;
         self.terminal_connections.clear();
@@ -315,6 +318,7 @@ impl VaultSession {
 
     /// 丢掉内存中的密钥，不写恢复点。重置前使用，避免把即将删除的库再备份一份。
     pub fn discard_secrets(&mut self) {
+        self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();
         self.app_operations_foreground = false;
         self.terminal_connections.clear();
@@ -335,6 +339,7 @@ impl VaultSession {
     }
 
     pub fn lock(&mut self) {
+        self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();
         self.app_operations_foreground = false;
         self.terminal_connections.clear();

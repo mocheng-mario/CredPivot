@@ -27,6 +27,7 @@ mod terminal_connect;
 mod vault_session;
 mod vault_bundle;
 mod ovb_rehearsal;
+mod rehearsal_scratch;
 mod sync;
 
 pub use client::{call_agent, call_in_process};

@@ -41,6 +41,12 @@ class MainActivity : FlutterActivity() {
     private val uiOwner = UUID.randomUUID().toString()
     private val worker = Executors.newSingleThreadExecutor()
     private val remoteVersionWorker = Executors.newSingleThreadExecutor()
+    private val rehearsalWorker = Executors.newSingleThreadExecutor()
+    private val rehearsalCloser = Executors.newCachedThreadPool()
+    // Main-thread ownership: pickerPending ends when the external picker returns, not after copying.
+    private var rehearsalInput: RehearsalInput? = null
+    private var rehearsalPicker: RehearsalInput? = null
+    private var rehearsalPickerEpoch = 0L
     private val main = Handler(Looper.getMainLooper())
     private val epoch = AtomicLong()
     private lateinit var channel: MethodChannel
@@ -71,6 +77,7 @@ class MainActivity : FlutterActivity() {
         check(NativeAgent.initialize(filesDir.absolutePath, cacheDir.absolutePath) == 0)
         NativeAgent.activateUiSession(uiOwner)
         worker.execute { try { NativeAgent.claimUiSession(uiOwner); clearTransferCache() } catch (_: AgentFailure) {} }
+        rehearsalWorker.execute { RehearsalInput.cleanAbandonedStubs(cacheDir) }
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "credpivot/agent")
         channel.setMethodCallHandler(::handle)
     }
@@ -182,8 +189,27 @@ class MainActivity : FlutterActivity() {
                 if (started) verification.restorePolicy()
                 started
             }
+            call.method == "rehearseOvb" -> {
+                val stage = rehearsalInput
+                if (stage == null) { result.error("locked", "恢复演练已取消", null); return }
+                work(result, rehearsalWorker) {
+                    val request = JSONObject(call.arguments as String)
+                    stage.borrow(request.getString("ovb_path")).use { fd ->
+                        // The duplicate stays open throughout FFI: its number cannot be recycled.
+                        request.put("ovb_path", "credpivot-anonymous-fd:${fd.fd}")
+                        NativeAgent.rehearse(request)
+                    }
+                }
+            }
+            call.method == "releaseRehearsalInput" -> {
+                val stage = rehearsalInput?.takeIf { it.ticket == call.arguments }
+                dropRehearsalInput(stage) { error ->
+                    if (error == null) result.success(null) else failure(result, error)
+                }
+            }
             call.method == "agentRequest" -> work(result) {
                 val request = JSONObject(call.arguments as String)
+                require(request.optString("type") != "vault_rehearse_ovb") { "Use the isolated rehearsal worker" }
                 val raw = NativeAgent.raw(request.toString())
                 val response = JSONObject(raw)
                 if (response.optString("type") == "ok") {
@@ -221,6 +247,7 @@ class MainActivity : FlutterActivity() {
                 epoch.incrementAndGet()
                 verification.cancelAuthentication()
                 work(result) { NativeAgent.call("lock"); null }
+                dropRehearsalInput(rehearsalInput)
             }
             // Android 没有 SSH/Git/浏览器清单等系统配置需要撤销。
             call.method == "captureAppIntegrations" || call.method == "discardAppIntegrationCapture" || call.method == "undoAppIntegrations" -> result.success(null)
@@ -253,6 +280,15 @@ class MainActivity : FlutterActivity() {
                 names.put(status().getString("vault_id"), (call.arguments as String).trim())
                 settings.put("sync_host_names", names)
                 NativeAgent.call("app_settings_set", "settings" to settings); null
+            }
+            call.method == "pickRehearsalOvb" -> {
+                val limit = call.argument<Number>("ovb_limit_bytes")?.toLong()
+                if (limit == null || limit <= 0) { result.error("file_size", "文件大小限制无效", null); return }
+                if (documentResult != null || rehearsalInput != null) { result.error("busy", "已有文件选择或恢复演练", null); return }
+                val stage = RehearsalInput()
+                rehearsalInput = stage; rehearsalPicker = stage; rehearsalPickerEpoch = epoch.get()
+                pickDocument(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" },
+                    result, readLimit = limit)
             }
             call.method == "pickOpenFile" -> pickDocument(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
@@ -434,6 +470,7 @@ class MainActivity : FlutterActivity() {
         }
         catch (error: Exception) {
             documentResult = null; documentSource = null; qrImage = false
+            rehearsalPicker?.let { rehearsalPicker = null; dropRehearsalInput(it) }
             cameraImage?.delete(); cameraImage = null
             failure(result, error)
         }
@@ -493,6 +530,38 @@ class MainActivity : FlutterActivity() {
         val captured = cameraImage
         qrImage = false; cameraImage = null
         documentSource = null
+        val trial = rehearsalPicker
+        if (trial != null) {
+            // Only the actual picker may exempt onStop. Provider reads can be arbitrarily slow.
+            rehearsalPicker = null; documentResult = null
+            val generation = rehearsalPickerEpoch
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null || trial !== rehearsalInput || generation != epoch.get()) {
+                dropRehearsalInput(trial); result.success(null); return
+            }
+            main.post {
+                if (!bridgeDestroyed && trial === rehearsalInput && !isChangingConfigurations &&
+                    !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) lockBecauseBackgrounded()
+            }
+            rehearsalWorker.execute {
+                try {
+                    trial.copyFrom(contentResolver, uri, cacheDir, readLimit)
+                    main.post {
+                        if (bridgeDestroyed || generation != epoch.get() || trial !== rehearsalInput) {
+                            dropRehearsalInput(trial); result.error("locked", "恢复演练已取消", null)
+                        } else result.success(trial.ticket)
+                    }
+                } catch (e: Exception) {
+                    main.post {
+                        val ended = bridgeDestroyed || generation != epoch.get() || trial !== rehearsalInput
+                        dropRehearsalInput(trial) {
+                            if (ended) result.error("locked", "恢复演练已取消", null) else failure(result, e)
+                        }
+                    }
+                }
+            }
+            return
+        }
         if (resultCode != RESULT_OK || (data?.data == null && captured == null)) {
             captured?.delete(); documentResult = null; result.success(if (scan) emptyList<String>() else null); return
         }
@@ -653,7 +722,18 @@ class MainActivity : FlutterActivity() {
         epoch.incrementAndGet(); verification.cancelAuthentication()
         channel.invokeMethod("onVaultLocked", null)
         worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        dropRehearsalInput(rehearsalInput)
         worker.execute { clearTransferCache() }
+    }
+
+    private fun dropRehearsalInput(stage: RehearsalInput?, done: (Exception?) -> Unit = {}) {
+        if (stage == null) { done(null); return }
+        if (stage === rehearsalInput) rehearsalInput = null
+        if (!stage.invalidate()) { done(null); return }
+        rehearsalCloser.execute {
+            val error = try { stage.close(); null } catch (e: Exception) { e }
+            main.post { done(error) }
+        }
     }
 
     private fun clearTransferCache() {
@@ -670,6 +750,9 @@ class MainActivity : FlutterActivity() {
         }
         verification.cancelAuthentication()
         if (::channel.isInitialized) channel.setMethodCallHandler(null)
+        dropRehearsalInput(rehearsalInput)
+        rehearsalCloser.shutdown()
+        rehearsalWorker.shutdown()
         remoteVersionWorker.shutdownNow()
         worker.shutdown()
         super.onDestroy()

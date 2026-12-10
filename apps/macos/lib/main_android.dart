@@ -109,7 +109,10 @@ class _AndroidHomeState extends State<_AndroidHome> {
     password.clear();
     partitions.setUnlocked(false);
     WebDavSync.instance.setUnlocked(false);
-    if (mounted) setState(() { status = {...status, 'unlocked': false}; page = 0; });
+    if (mounted) setState(() {
+      status = {...status, 'unlocked': false}; page = 0;
+      if (transferTitle == 'vaultTransfer.rehearseOvb') { busy = false; transferTitle = ''; transferStage = ''; }
+    });
     refresh();
   }
 
@@ -180,15 +183,18 @@ class _AndroidHomeState extends State<_AndroidHome> {
   Future<void> _backupOperation(String title, Future<void> Function() action) async {
     // 从文件选择开始占用操作，防止重复点击打开多个选择器或恢复流程。
     if (busy || !mounted) return;
+    final started = generation;
+    bool mayUpdate() => mounted && (title != 'vaultTransfer.rehearseOvb' || started == generation);
     setState(() { busy = true; message = ''; transferTitle = title; transferStage = 'android.backup.stage.prepare'; });
     try { await action(); }
     catch (error) {
+      if (!mayUpdate()) return;
       final detail = error is AgentException ? tr(error.message) : error is PlatformException
           ? error.message ?? tr('common.operationFailed') : tr('common.operationFailed');
       if (mounted) await _notice(tr('android.backup.failed'), tr('android.backup.failureDetail',
         args: {'operation': tr(title), 'stage': tr(transferStage), 'detail': detail}));
     } finally {
-      if (mounted) setState(() { busy = false; transferTitle = ''; transferStage = ''; });
+      if (mayUpdate()) setState(() { busy = false; transferTitle = ''; transferStage = ''; });
     }
   }
 
@@ -462,8 +468,9 @@ class _AndroidHomeState extends State<_AndroidHome> {
           appBar: AppBar(title: const LText('android.partitions.manage')),
           body: const SafeArea(child: PartitionManagementPage()),
         )))),
-      if (unlocked) IconButton(tooltip: tr('android.vault.lock'), icon: const Icon(Icons.lock_outline), onPressed: busy ? null : () async {
-        notifyVaultLocked(); await AgentBridge.lockVault();
+      if (unlocked) IconButton(tooltip: tr('android.vault.lock'), icon: const Icon(Icons.lock_outline), onPressed: busy && transferTitle != 'vaultTransfer.rehearseOvb' ? null : () async {
+        final locking = AgentBridge.lockVault();
+        notifyVaultLocked(); await locking;
       }),
     ]),
     body: Stack(children: [Positioned.fill(child: SafeArea(child: initializing ? const Center(child: CircularProgressIndicator()) : !exists ?

@@ -45,7 +45,7 @@ pub use crypto::{derive_sqlcipher_key, VMK_LEN};
 pub use error::{CoreError, Result};
 pub use key_slot::{KeySlot, SlotType};
 pub use limits::MAX_OVB_FILE_BYTES;
-pub use ovb1::{build_ovb_file, decrypt_snapshot, parse_ovb_file, parse_ovb_header, parse_ovb_with_aad, read_ovb_file, OvbHeader};
+pub use ovb1::{build_ovb_file, decrypt_snapshot, parse_ovb_file, parse_ovb_header, parse_ovb_with_aad, read_ovb_file, read_ovb_handle, OvbHeader};
 pub use password_change::change_master_password;
 pub use recovery_key::{format_display, generate as generate_recovery_key, parse_display as parse_recovery_display};
 pub use local_db::{open_database, sqlcipher_sidecar_paths, verify_database, verify_restore_point_database, DB_FILENAME, SQLCIPHER_M1_LABEL};
@@ -87,7 +87,7 @@ pub use vault_db::VaultDatabase;
 pub use vault_init::{create_vault_config, validate_new_master_password, NewVaultMaterial};
 pub use vault_pipeline::{
     bootstrap_app_vault_dir, bootstrap_vault_dir, change_master_password_in_dir, clone_vault_to_empty_dir,
-    copy_vault_for_migration, ensure_empty_target, export_ovb_from_dir, recover_ovb_to_dir,
+    copy_vault_for_migration, ensure_empty_target, export_ovb_from_dir, recover_ovb_to_dir, recover_ovb_to_dir_checked,
     recover_restore_point_to_dir,
     seal_ovb_settings, open_ovb_settings,
     security_rebuild_in_dir, reset_recovery_key_in_dir, RecoveryUnlock,

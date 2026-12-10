@@ -186,14 +186,27 @@ fn unlock_vmk_from_ovb_slots(
 
 /// 解密和校验成功后才将完整保险库发布到目标目录。
 pub fn recover_ovb_to_dir(ovb_bytes: &[u8], target_dir: &Path, unlock: RecoveryUnlock) -> Result<()> {
+    recover_ovb_to_dir_checked(ovb_bytes, target_dir, unlock, || Ok(()))
+}
+
+/// Allows the App to stop an isolated rehearsal between costly stages. Regular recovery uses
+/// the exact same authenticated pipeline. A single Argon2/AEAD/SQLCipher call is not preempted.
+pub fn recover_ovb_to_dir_checked(ovb_bytes: &[u8], target_dir: &Path, unlock: RecoveryUnlock,
+    check: impl Fn() -> Result<()>) -> Result<()> {
+    check()?;
     publish_vault_to_empty_dir(target_dir, |staging| {
         let (header, aad, ciphertext) = parse_ovb_with_aad(ovb_bytes)?;
+        check()?;
         let vmk = unlock_vmk_from_ovb_slots(&header.slots, &header.vault_id, &unlock)?;
+        check()?;
         let plain = Zeroizing::new(decrypt_snapshot(&*vmk, &header, &aad, &ciphertext)?);
+        check()?;
         unpack_snapshot_to_dir(&plain, staging, &vmk)?;
+        check()?;
         let cfg = read_vault_json(staging)?;
         cfg.verify_mac(&*vmk)?;
-        local_db::verify_database(staging, &*vmk)
+        local_db::verify_database(staging, &*vmk)?;
+        check()
     })
 }
 

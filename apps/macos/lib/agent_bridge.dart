@@ -172,14 +172,15 @@ class AgentBridge {
         (body['type'] == 'vault_manage' && action is Map &&
             {'item_search', 'trash_list', 'note_create', 'ssh_import'}.contains(action['action'])));
     final wire = scoped ? {'type': 'partition_request', 'partition_id': partitionId ?? activePartitionId, 'request': body} : body;
-    final raw = await _channel.invokeMethod<String>('agentRequest', jsonEncode(wire));
+    final rehearsal = body['type'] == 'vault_rehearse_ovb';
+    final raw = await _channel.invokeMethod<String>(rehearsal && Platform.isAndroid ? 'rehearseOvb' : 'agentRequest', jsonEncode(wire));
     if (raw == null) {
       throw StateError('empty agent response');
     }
     final decoded = jsonDecode(raw) as Map<String, dynamic>;
     if (decoded['type'] == 'err') {
       final code = decoded['code'] as String? ?? 'error';
-      if (code == 'locked') {
+      if (code == 'locked' && !rehearsal) {
         _onVaultLocked?.call();
       }
       throw AgentException(
@@ -521,6 +522,13 @@ class AgentBridge {
     }
     return _channel.invokeMethod<String>('pickOpenFile', {'ovb_limit_bytes': limit});
   }
+
+  static Future<String?> pickAndroidRehearsalInput(int limit) {
+    if (limit <= 0) throw AgentException('file_size', tr('common.operationFailed'));
+    return _channel.invokeMethod<String>('pickRehearsalOvb', {'ovb_limit_bytes': limit});
+  }
+
+  static Future<void> releaseRehearsalInput(String ticket) => _channel.invokeMethod<void>('releaseRehearsalInput', ticket);
 
   static Future<String?> pickSaveFile([String defaultName = 'backup.ovb']) =>
       _channel.invokeMethod<String>('pickSaveFile', defaultName);
@@ -986,9 +994,15 @@ class AgentBridge {
   /// The App cannot specify a target, switch the active vault, or receive restored records.
   static Future<void> rehearseOvb(String ovbPath, String secret, {required bool useRecovery}) async {
     final method = useRecovery ? 'recovery_key' : 'master_password';
+    final epoch = _vaultOperationEpoch, generation = _vaultOperationGeneration;
+    if (generation == null) throw AgentException('rehearsal_cancelled', tr('common.unlockFirst'));
     final reply = payloadOf(await request({
       'type': 'vault_rehearse_ovb', 'ovb_path': ovbPath, 'credential': {method: secret},
+      'vault_lock_generation': generation,
     }));
+    if (epoch != _vaultOperationEpoch || generation != _vaultOperationGeneration) {
+      throw AgentException('rehearsal_cancelled', tr('common.unlockFirst'));
+    }
     if (reply['restored'] != true || reply['method'] != method) {
       throw AgentException('ovb_rehearsal', 'vaultTransfer.rehearseFailed');
     }
