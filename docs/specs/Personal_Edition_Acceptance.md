@@ -1,6 +1,20 @@
-# Beta 发布验收（Mac + Chrome）
+# Beta 发布验收（macOS、Android 和浏览器）
 
-适用：macOS 15+ Apple Silicon、本地/ad-hoc 签名、Chrome 开发者模式。此清单是待执行标准，不代表已全部通过。
+适用：macOS 15+ Apple Silicon（包括本地/ad-hoc 签名）、Android 9+ 签名 APK 及浏览器扩展。此清单是待执行标准，不代表已全部通过。
+
+## 本地发布门禁（源码，不生成发布包）
+
+在 macOS 仓库根目录执行 `make release-check`。使用已安装的 Rust、Xcode 命令行工具、JDK 21 和本地 Cargo 缓存；缺少工具或离线依赖会报错，不会安装。第一次可能需要编译 Debug 测试依赖，可用 `CARGO_TARGET_DIR` 复用自己的构建缓存。
+
+- 自动：离线锁定解析根 Cargo 清单（Apple Silicon）和 Android 独立清单（arm64、x86_64）；以实际 Debug CLI 的 `--version` 复用发布版本核对；运行 OVB 双凭据恢复、演练中实际锁库/异常清理、AskPass 副本匹配、Android 输入大小/慢读取取消与查询时限的合成回归。每项打印 PASS，首个 FAIL 即停止。
+- 不包括：Android 交叉编译、Flutter UI、最终签名、公证、打包、安装或联网。已准备好 Flutter SDK 引擎和本工作树包缓存时，可另跑 `(cd apps/macos && flutter --no-version-check --suppress-analytics test --no-pub test/ovb_rehearsal_test.dart)`；它不替代真机。
+- 这是发版前的快速检查，不等于下文完整验收。正式版本仍须对**同一批签名产物**完成以下抽查，仅用专用测试库和测试账号：
+
+| 产物 | 手工通过标准 |
+| --- | --- |
+| macOS 签名 App / SSH | 在无旧辅助程序的测试账户从 DMG 安装；`codesign --verify --deep --strict /Applications/CredPivot.app` 通过后，使用 App 里配置的**密码登录**连接已授权的测试 SSH 服务，不用公钥或缓存跳过密码。批准后连通，退出后重试并取消，不能连通。不要直接运行 AskPass 或记录口令。 |
+| 独立 CLI | 校验下载包的 SHA-256，解压后运行 `./credpivot-cli --version`，须显示 `credpivot-cli <版本>`，版本取自根 `Cargo.toml` 的 `[workspace.package].version`，不是 App 版本。 |
+| Android 签名 APK / 大 OVB | 用测试库导出的**有效加密** OVB（例如 65–80 MiB，不要给文件补字节），先记下源文件 SHA-256。选“用这份备份演练恢复”，用正确凭据完成一次；再选同一文件，在复制或演练中立即切后台。返回须重新解锁且不得显示旧成功结果。演练中强行停止 App 再启动，原备份哈希及测试库记录不变、可再演练。此项不能仅用随机大文件或桌面测试代替。 |
 
 ## 自动检查
 

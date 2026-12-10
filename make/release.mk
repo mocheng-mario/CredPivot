@@ -1,4 +1,8 @@
-.PHONY: sbom release-cli release-app release-extension release
+.PHONY: sbom release-cli release-app release-extension release release-check
+
+## 离线源码门禁，不编译正式产物、不安装、不发布
+release-check:
+	@CARGO="$(CARGO)" CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" bash "$(ROOT)/scripts/release-check.sh"
 
 ## 生成 Rust SBOM 到 dist/sbom（需 cargo-cyclonedx）
 sbom:

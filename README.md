@@ -56,6 +56,7 @@ WebDAV 接入应先测试，再选择远端、本地或合并策略并核对预�
 需要 Rust stable、Flutter macOS SDK 与 Xcode，依赖由开发者预先安装。
 
 ```bash
+make release-check  # 离线源码门禁；签名产物和真机检查另做
 make macos-build-debug
 make release-app
 make release-cli
