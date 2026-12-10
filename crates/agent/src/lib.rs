@@ -26,6 +26,7 @@ mod ssh_session;
 mod terminal_connect;
 mod vault_session;
 mod vault_bundle;
+mod ovb_rehearsal;
 mod sync;
 
 pub use client::{call_agent, call_in_process};
@@ -39,7 +40,7 @@ pub use paths::{
     runtime_dir, ssh_agent_socket_path, single_writer_lock_path, touch_extension_gate_pending,
     touch_extension_gate_pending_if_absent,
 };
-pub use protocol::{AgentRequest, AgentResponse, BrowserKind, BrowserSession, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
+pub use protocol::{AgentRequest, AgentResponse, OvbRehearsalCredential, BrowserKind, BrowserSession, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION};
 pub use runtime::AgentRuntime;
 pub use ssh_session::{classify_askpass_prompt, AskpassKind, SSH_SESSION_TTL_MS};
 pub use single_writer::SingleWriterLock;

@@ -13,13 +13,16 @@ enum VaultTransferTool {
   String get label => 'vaultTools.maintenance.$name';
 }
 
+enum _OvbPurpose { restore, verify, rehearse }
+
 Future<(bool, String)?> askOvbRecoveryCredential(BuildContext context) =>
-    _askOvbCredential(context, verifying: false);
+    _askOvbCredential(context, _OvbPurpose.restore);
 
 Future<(bool, String)?> _askOvbCredential(
-  BuildContext context, {
-  required bool verifying,
-}) async {
+  BuildContext context, _OvbPurpose purpose,
+) async {
+  final verifying = purpose == _OvbPurpose.verify;
+  final rehearsing = purpose == _OvbPurpose.rehearse;
   final input = TextEditingController();
   final form = GlobalKey<FormState>();
   ModalRoute<(bool, String)>? route;
@@ -34,11 +37,11 @@ Future<(bool, String)?> _askOvbCredential(
         }
 
         return AlertDialog(
-          title: LText(verifying ? 'vaultTransfer.verifyOvb' : 'vaultTransfer.restoreOvb'),
-          scrollable: verifying,
+          title: LText(rehearsing ? 'vaultTransfer.rehearseOvb' : verifying ? 'vaultTransfer.verifyOvb' : 'vaultTransfer.restoreOvb'),
+          scrollable: verifying || rehearsing,
           content: SizedBox(width: appEditDialogWidth(context), child: Form(key: form,
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              AppNotice(verifying ? 'vaultTransfer.verifyOvbHelp' : 'vaultTransfer.restoreOvbHelp'),
+              AppNotice(rehearsing ? 'vaultTransfer.rehearseHelp' : verifying ? 'vaultTransfer.verifyOvbHelp' : 'vaultTransfer.restoreOvbHelp'),
               if (!verifying)
                 CheckboxListTile(contentPadding: EdgeInsets.zero, value: useRecovery,
                   title: const LText('bundle.useRecovery'), onChanged: (value) => update(() {
@@ -59,7 +62,7 @@ Future<(bool, String)?> _askOvbCredential(
           )),
           actions: [
             TextButton(onPressed: () => Navigator.pop(context), child: const LText('common.cancel')),
-            FilledButton(onPressed: submit, child: LText(verifying ? 'auth.verify' : 'common.restore')),
+            FilledButton(onPressed: submit, child: LText(rehearsing ? 'vaultTransfer.rehearseRun' : verifying ? 'auth.verify' : 'common.restore')),
           ],
         );
       });
@@ -82,7 +85,7 @@ Future<bool> verifyOvbBackup(
   try {
     if (!context.mounted || !isUnlocked()) return false;
     onStageChanged?.call('android.backup.stage.password');
-    final credentials = await _askOvbCredential(context, verifying: true);
+    final credentials = await _askOvbCredential(context, _OvbPurpose.verify);
     if (credentials == null || !context.mounted || !isUnlocked()) return false;
     onStageChanged?.call('vaultTransfer.verifyOvbChecking');
     await AgentBridge.verifyOvb(path, credentials.$2);
@@ -97,6 +100,46 @@ Future<bool> verifyOvbBackup(
         await File(path).delete();
       } on PathNotFoundException {
         // 锁库时原生端可能已经清理了副本。
+      }
+    }
+  }
+}
+
+/// Returns a message key for this single trial only. A picked Android cache copy is ours;
+/// the macOS picker returns the user's original, which must never be deleted.
+Future<String?> rehearseOvbBackup(
+  BuildContext context, {
+  required bool Function() isUnlocked,
+  int? androidLimit,
+  void Function(String)? onStageChanged,
+}) async {
+  if (!context.mounted || !isUnlocked()) return null;
+  if (Platform.isAndroid && (androidLimit == null || androidLimit <= 0)) {
+    throw AgentException('ovb_rehearsal', 'vaultTransfer.rehearseSource');
+  }
+  onStageChanged?.call('android.backup.stage.chooseFile');
+  final path = await AgentBridge.pickOvbFile(androidLimit: androidLimit);
+  if (path == null) return null;
+  try {
+    if (!context.mounted || !isUnlocked()) return null;
+    onStageChanged?.call('android.backup.stage.password');
+    final credential = await _askOvbCredential(context, _OvbPurpose.rehearse);
+    if (credential == null || !context.mounted || !isUnlocked()) return null;
+    onStageChanged?.call('vaultTransfer.rehearseWorking');
+    await AgentBridge.rehearseOvb(path, credential.$2, useRecovery: credential.$1);
+    if (!context.mounted || !isUnlocked()) return null;
+    return credential.$1 ? 'vaultTransfer.rehearseKeyOK' : 'vaultTransfer.rehearsePasswordOK';
+  } on AgentException catch (e) {
+    if (e.code == 'locked' || !context.mounted || !isUnlocked()) return null;
+    rethrow;
+  } finally {
+    if (Platform.isAndroid) {
+      try {
+        await File(path).delete();
+      } on PathNotFoundException {
+        // The native lock path may already have cleared this staged file.
+      } on FileSystemException {
+        throw AgentException('ovb_rehearsal', 'vaultTransfer.rehearseCleanup');
       }
     }
   }
@@ -360,6 +403,13 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
     }
   }
 
+  Future<void> _rehearseOvb() async {
+    final generation = ++_verifyGeneration;
+    bool current() => mounted && widget.unlocked && generation == _verifyGeneration;
+    final result = await rehearseOvbBackup(context, isUnlocked: current);
+    if (result != null && current()) setState(() => _log = tr(result));
+  }
+
   Future<void> _transferJson(VaultTransferTool tool) async {
     await showVaultTransferTool(context, tool, onRecoveryKey: widget.onRecoveryKey);
     if (mounted) await widget.onChanged();
@@ -451,6 +501,7 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
                 if (mounted) await _loadAll();
               }),
               _action('vaultTransfer.verifyOvb', Icons.verified_user_outlined, _verifyOvb),
+              _action('vaultTransfer.rehearseOvb', Icons.fact_check_outlined, _rehearseOvb),
             ],
             _action('vaultTransfer.restoreBundle', Icons.restore_outlined, () => _bundle(importing: true)),
             _action('vaultTransfer.restoreOvb', Icons.restore_outlined, widget.onRecoverOvb),

@@ -310,6 +310,7 @@ class AgentBridge {
       case 'vault_target_not_empty':
         return tr('vault.errors.chooseEmptyDirectory');
       case 'restore_point_verify':
+      case 'ovb_rehearsal':
         return tr(e.message);
       default:
         return tr('agent.diagnosticMessage.text.item8');
@@ -512,9 +513,9 @@ class AgentBridge {
   static Future<String?> pickOpenFile() => _channel.invokeMethod<String>('pickOpenFile');
 
   /// Android stages documents before Rust reads them. For OVB use the writer's own limit.
-  static Future<String?> pickOvbFile() async {
+  static Future<String?> pickOvbFile({int? androidLimit}) async {
     if (!Platform.isAndroid) return pickOpenFile();
-    final limit = payloadOf(await request({'type': 'status'}))['max_ovb_file_bytes'];
+    final limit = androidLimit ?? payloadOf(await request({'type': 'status'}))['max_ovb_file_bytes'];
     if (limit is! int || limit <= 0) {
       throw AgentException('file_size', tr('common.operationFailed'));
     }
@@ -980,6 +981,17 @@ class AgentBridge {
       'recovery_key': recoveryKey,
     });
     return payloadOf(resp);
+  }
+
+  /// The App cannot specify a target, switch the active vault, or receive restored records.
+  static Future<void> rehearseOvb(String ovbPath, String secret, {required bool useRecovery}) async {
+    final method = useRecovery ? 'recovery_key' : 'master_password';
+    final reply = payloadOf(await request({
+      'type': 'vault_rehearse_ovb', 'ovb_path': ovbPath, 'credential': {method: secret},
+    }));
+    if (reply['restored'] != true || reply['method'] != method) {
+      throw AgentException('ovb_rehearsal', 'vaultTransfer.rehearseFailed');
+    }
   }
 
   static Future<void> verifyOvb(String ovbPath, String password) async {

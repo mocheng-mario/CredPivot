@@ -350,6 +350,90 @@
         "vault_transfer_tools.dart"
       ]
     },
+    "vaultTransfer.rehearseOvb": {
+      "source": "用这份备份演练恢复",
+      "translation": "用这份备份演练恢复",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseRun": {
+      "source": "开始演练",
+      "translation": "开始演练",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseHelp": {
+      "source": "输入这份 OVB 导出时的主密码，或选择恢复密钥。只在私有临时目录试恢复，不切换或修改当前保险库。",
+      "translation": "输入这份 OVB 导出时的主密码，或选择恢复密钥。只在私有临时目录试恢复，不切换或修改当前保险库。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseWorking": {
+      "source": "正在临时恢复并检查数据库",
+      "translation": "正在临时恢复并检查数据库",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearsePasswordOK": {
+      "source": "所选备份已用主密码恢复，数据库完整性检查通过。未验证恢复密钥，也不代表备份包含最近的修改。",
+      "translation": "所选备份已用主密码恢复，数据库完整性检查通过。未验证恢复密钥，也不代表备份包含最近的修改。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseKeyOK": {
+      "source": "所选备份已用恢复密钥恢复，数据库完整性检查通过。未验证主密码，也不代表备份包含最近的修改。",
+      "translation": "所选备份已用恢复密钥恢复，数据库完整性检查通过。未验证主密码，也不代表备份包含最近的修改。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseSource": {
+      "source": "无法读取有效的 OVB 备份，请重新选择文件。",
+      "translation": "无法读取有效的 OVB 备份，请重新选择文件。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseForeign": {
+      "source": "所选备份不属于当前保险库。",
+      "translation": "所选备份不属于当前保险库。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseFailed": {
+      "source": "未能用所选凭据恢复并打开数据库。请确认输入的是这份备份的凭据，或选择另一份备份。",
+      "translation": "未能用所选凭据恢复并打开数据库。请确认输入的是这份备份的凭据，或选择另一份备份。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseScratch": {
+      "source": "无法创建独立的私有临时目录，演练未完成。",
+      "translation": "无法创建独立的私有临时目录，演练未完成。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseCleanup": {
+      "source": "临时材料未能确认清除，演练未记为通过。请检查应用的临时存储。",
+      "translation": "临时材料未能确认清除，演练未记为通过。请检查应用的临时存储。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
+    "vaultTransfer.rehearseBusy": {
+      "source": "已有恢复演练正在进行，请稍后再试。",
+      "translation": "已有恢复演练正在进行，请稍后再试。",
+      "description": "所选 OVB 的隔离恢复演练",
+      "placeholders": {},
+      "locations": ["vault_transfer_tools.dart", "main_android.dart", "ovb_rehearsal.rs"]
+    },
     "vaultTransfer.verifyOvb": {
       "source": "验证 OVB 解密",
       "translation": "验证 OVB 解密",

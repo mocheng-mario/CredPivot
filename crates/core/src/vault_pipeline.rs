@@ -11,7 +11,7 @@ use crate::vault_init::{create_vault_config, NewVaultMaterial};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// M1-7：目标目录须为空（或不存在）。
 pub fn ensure_empty_target(dir: &Path) -> Result<()> {
@@ -126,6 +126,15 @@ pub enum RecoveryUnlock {
     RecoverySecret([u8; 32]),
 }
 
+impl Drop for RecoveryUnlock {
+    fn drop(&mut self) {
+        match self {
+            Self::MasterPassword(value) => value.zeroize(),
+            Self::RecoverySecret(value) => value.zeroize(),
+        }
+    }
+}
+
 /// 配置和 OVB 独立保存，使用专用派生密钥绑定到本次输出的确切 OVB。
 pub fn seal_ovb_settings(vmk: &[u8; 32], ovb: &[u8], settings: &[u8]) -> Result<Vec<u8>> {
     use crate::crypto::{aes_gcm_encrypt, hkdf_sha256, random_bytes, NONCE_LEN};
@@ -180,7 +189,7 @@ pub fn recover_ovb_to_dir(ovb_bytes: &[u8], target_dir: &Path, unlock: RecoveryU
     publish_vault_to_empty_dir(target_dir, |staging| {
         let (header, aad, ciphertext) = parse_ovb_with_aad(ovb_bytes)?;
         let vmk = unlock_vmk_from_ovb_slots(&header.slots, &header.vault_id, &unlock)?;
-        let plain = decrypt_snapshot(&*vmk, &header, &aad, &ciphertext)?;
+        let plain = Zeroizing::new(decrypt_snapshot(&*vmk, &header, &aad, &ciphertext)?);
         unpack_snapshot_to_dir(&plain, staging, &vmk)?;
         let cfg = read_vault_json(staging)?;
         cfg.verify_mac(&*vmk)?;

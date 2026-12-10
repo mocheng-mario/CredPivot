@@ -38,6 +38,29 @@ pub enum AppOperationAction {
     End,
 }
 
+/// A rehearsal must use exactly one credential. Never include its value in a debug message.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OvbRehearsalCredential {
+    MasterPassword(String),
+    RecoveryKey(String),
+}
+
+impl std::fmt::Debug for OvbRehearsalCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OvbRehearsalCredential([REDACTED])")
+    }
+}
+
+impl Drop for OvbRehearsalCredential {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::MasterPassword(value) | Self::RecoveryKey(value) => value.zeroize(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentRequest {
@@ -427,6 +450,7 @@ pub enum AgentRequest {
         ovb_path: String,
         password: String,
     },
+    VaultRehearseOvb { ovb_path: String, credential: OvbRehearsalCredential },
     VaultVerifyRecoveryKey { recovery_key: String },
     VaultResetRecoveryKey { password: String, recovery_key: String },
     VaultExportBundle { output_path: String, password: String },
@@ -454,7 +478,7 @@ pub enum AgentRequest {
 impl AgentRequest {
     pub(crate) fn is_read_only_vault_check(&self) -> bool {
         self.is_sync_compatibility_request() || matches!(self, Self::RestorePointsList | Self::RestorePointVerify { .. }
-            | Self::AppPasskey { validate_only: true, complete: false, .. })
+            | Self::VaultRehearseOvb { .. } | Self::AppPasskey { validate_only: true, complete: false, .. })
     }
 
     pub(crate) fn is_sync_compatibility_request(&self) -> bool {
@@ -594,6 +618,7 @@ impl AgentRequest {
             Self::VaultSecurityRebuild { .. } => "vault_security_rebuild",
             Self::BackupStatus => "backup_status",
             Self::VaultVerifyOvb { .. } => "vault_verify_ovb",
+            Self::VaultRehearseOvb { .. } => "vault_rehearse_ovb",
             Self::VaultVerifyRecoveryKey { .. } => "vault_verify_recovery_key",
             Self::VaultResetRecoveryKey { .. } => "vault_reset_recovery_key",
             Self::VaultExportBundle { .. } => "vault_export_bundle",

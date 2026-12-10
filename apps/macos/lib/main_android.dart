@@ -314,6 +314,14 @@ class _AndroidHomeState extends State<_AndroidHome> {
     }
   });
 
+  Future<void> _rehearseOvb() => _backupOperation('vaultTransfer.rehearseOvb', () async {
+    final started = generation;
+    bool current() => mounted && unlocked && generation == started;
+    final result = await rehearseOvbBackup(context, isUnlocked: current,
+      androidLimit: status['max_ovb_file_bytes'] as int?, onStageChanged: _backupStage);
+    if (result != null && current()) await _notice(tr('vaultTransfer.rehearseOvb'), tr(result));
+  });
+
   Future<void> _changePassword() async {
     if (busy || !unlocked) return;
     final startedGeneration = generation;
@@ -534,6 +542,8 @@ class _AndroidHomeState extends State<_AndroidHome> {
           icon: const Icon(Icons.verified_user_outlined),
           label: const LText('vaultTransfer.verifyOvb'),
         ),
+        const SizedBox(height: 12), OutlinedButton.icon(onPressed: busy || !unlocked ? null : _rehearseOvb,
+          icon: const Icon(Icons.fact_check_outlined), label: const LText('vaultTransfer.rehearseOvb')),
         const SizedBox(height: 12), OutlinedButton.icon(onPressed: busy ? null : _restore, icon: const Icon(Icons.restore), label: const LText('android.backup.restore')),
         const SizedBox(height: 12), OutlinedButton.icon(onPressed: busy ? null : _restorePoint, icon: const Icon(Icons.history), label: const LText('android.restore.points')),
         const SizedBox(height: 12), OutlinedButton.icon(onPressed: busy ? null : _changePassword, icon: const Icon(Icons.password), label: const LText('android.password.change')),

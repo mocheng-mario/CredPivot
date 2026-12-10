@@ -2499,6 +2499,8 @@ async fn handle_request_inner(
                 Err(e) => AgentResponse::err("vault", e.to_string()),
             }
         }
+        // The only supported entry is the direct in-process App request, never a socket or a wrapped request.
+        AgentRequest::VaultRehearseOvb { .. } => AgentResponse::err("forbidden", "App-only rehearsal"),
         AgentRequest::VaultVerifyOvb { ovb_path, password } => {
             let v = st.vault.lock().await;
             if !v.unlocked {
