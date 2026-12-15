@@ -124,6 +124,7 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
       }
     }
     if (!context.mounted) return false;
+    final allowNoWebsite = isEdit && websiteRules.isEmpty;
     var validating = false;
     var closing = false;
     var formError = '';
@@ -248,11 +249,11 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
             if (validating || closing) return;
             setLocal(() { validating = true; formError = ''; });
             try {
-              final validationError = await websiteRulesError(websiteRules);
+              final validationError = await websiteRulesError(websiteRules, allowEmpty: allowNoWebsite);
               if (!ctx.mounted) return;
               if (validationError == null) {
                 if (isEdit && !await requireTouchId(ctx, reason: tr('credentials.cancel.reason'))) return;
-                final origin = websiteRules.first['uri'].toString().trim();
+                final origin = websiteRules.isEmpty ? '' : websiteRules.first['uri'].toString().trim();
                 final user = userCtl.text.trim();
                 final displayName = nameCtl.text.trim();
                 final Map<String, dynamic> saved;

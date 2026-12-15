@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use url::Url;
 
-fn website_url(value: &str) -> Result<Url> {
+pub(crate) fn website_url(value: &str) -> Result<Url> {
     let value = value.trim();
     if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
         return Err(CoreError::format("请输入有效网站，长度不能超过 4096 字节"));
@@ -127,6 +127,68 @@ pub fn validate_website_rules(rules: &[UriRule]) -> Result<()> {
     Ok(())
 }
 
+/// Keep legacy/imported values without enabling unsupported matching. Oversized rules are
+/// archived in encrypted, hidden custom fields instead of being truncated. This deliberately
+/// does not repair user-authored regex/wildcard expressions or expand any matching scope.
+pub(crate) fn preserve_invalid_import_rules(
+    details: &mut crate::credential_management::ItemDetails,
+) -> Result<usize> {
+    let mut kept = Vec::new();
+    let mut archived = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut changed = 0;
+    // Build the replacement first: a capacity error must leave the caller's object intact.
+    for mut rule in details.uris.iter().cloned() {
+        if kept.len() >= 100 || rule.uri.len() > 4096 || rule.match_mode.len() > 100
+            || rule.id.is_empty() || rule.id.len() > 100 || !ids.insert(rule.id.clone())
+        {
+            archived.push(rule);
+            changed += 1;
+            continue;
+        }
+        if matches!(rule.match_mode.as_str(), "exact_origin" | "bitwarden_default")
+            && website_url(&rule.uri).is_err()
+        {
+            rule.match_mode = format!("inactive_{}", rule.match_mode);
+            changed += 1;
+        }
+        kept.push(rule);
+    }
+    if !archived.is_empty() {
+        let raw = serde_json::to_string(&archived)
+            .map_err(|_| CoreError::format("原始网站规则无法保存"))?;
+        preserve_hidden_import_value(details, "原始网站规则 JSON", &raw)?;
+    }
+    details.uris = kept;
+    Ok(changed)
+}
+
+/// Existing custom fields keep this representation compatible with older schema-14 readers.
+/// If it cannot fit without losing data, reject the transaction rather than silently discard it.
+pub(crate) fn preserve_hidden_import_value(
+    details: &mut crate::credential_management::ItemDetails, name: &str, value: &str,
+) -> Result<()> {
+    let mut parts = Vec::new();
+    let mut remaining = value;
+    while !remaining.is_empty() {
+        let mut end = remaining.len().min(65536);
+        while !remaining.is_char_boundary(end) { end -= 1; }
+        parts.push(&remaining[..end]);
+        remaining = &remaining[end..];
+    }
+    if details.custom_fields.len() + parts.len() > 100 {
+        return Err(CoreError::limit("原始导入数据超出隐藏字段容量，未写入任何改动；请保留源文件并拆分条目"));
+    }
+    let total = parts.len();
+    for (index, part) in parts.into_iter().enumerate() {
+        details.custom_fields.push(crate::credential_management::CustomField {
+            name: if total == 1 { name.into() } else { format!("{name}（{}/{total}）", index + 1) },
+            value: part.into(), secret: true,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn rule_matches(rule: &UriRule, page: &Url) -> Result<bool> {
     if rule.uri.len() > 4096 || rule.match_mode.len() > 100 {
         return Err(CoreError::limit("网站匹配规则超出长度限制"));
@@ -167,7 +229,7 @@ pub fn test_website_rules(rules: &[UriRule], target: &str) -> Result<Value> {
 pub fn credential_website_rules(conn: &Connection, credential: &str) -> Result<Vec<UriRule>> {
     let row = crate::repo_m2::get_login_row(conn, credential)?;
     let details = details_for(conn, &row.item_id)?;
-    if details.uris.is_empty() {
+    if details.uris.is_empty() && !row.origin.trim().is_empty() {
         return Ok(vec![UriRule {
             id: uuid::Uuid::new_v4().to_string(),
             uri: row.origin,

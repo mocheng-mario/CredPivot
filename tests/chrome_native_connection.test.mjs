@@ -11,7 +11,8 @@ function event() {
 }
 async function setup(onPost) {
   const ports = [], timers = new Map(), intervals = [], actionCalls = [];
-  let timerId = 0;
+  let timerId = 0, now = 1_000_000;
+  class Clock extends Date { static now() { return now; } }
   const storage = {};
   const chrome = {
     action: {
@@ -37,12 +38,12 @@ async function setup(onPost) {
       remove: async keys => { for (const key of Array.isArray(keys) ? keys : [keys]) delete storage[key]; },
     }},
   };
-  const context = vm.createContext({chrome, crypto: {randomUUID}, URL, console,
+  const context = vm.createContext({chrome, crypto: {randomUUID}, URL, console, Date: Clock,
     setTimeout: fn => { const id = ++timerId; timers.set(id, fn); return id; },
     clearTimeout: id => timers.delete(id), setInterval: fn => { intervals.push(fn); return intervals.length; }});
   const entry = new URL('../apps/chrome-extension/background.js', import.meta.url);
   const source = await readFile(entry, 'utf8');
-  const module = new vm.SourceTextModule(source + '\nexport {sendNative, sendNativeOnce, inflight};', {context, identifier: entry.href});
+  const module = new vm.SourceTextModule(source + '\nexport {sendNative, sendNativeOnce, inflight, disconnectIdleNativePort};', {context, identifier: entry.href});
   const imports = new Map();
   await module.link((specifier, parent) => {
     const url = new URL(specifier, parent.identifier);
@@ -54,12 +55,44 @@ async function setup(onPost) {
   });
   await module.evaluate();
   return {api: module.namespace, ports, timers, intervals, chrome, actionCalls,
+    advance(ms) { now += ms; },
     timeout() { const [id, fn] = timers.entries().next().value; timers.delete(id); fn(); }};
 }
 async function settle() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
 function respond(port, payload = {ok: true}) {
   port.onMessage.emit({...payload, request_id: port.sent.at(-1).request_id});
 }
+
+test('minute-by-minute maintenance cannot keep an idle connection alive', async () => {
+  const h = await setup((port, message) => queueMicrotask(() => port.onMessage.emit({ok:true, request_id:message.request_id})));
+  await h.api.sendNative({action:'status'});
+  const first = h.ports[0];
+  for (let minute = 1; minute <= 5; minute++) {
+    h.advance(60_000);
+    await h.api.sendNative({action:'browser.settings_sync'});
+    await h.api.sendNative({action:'passkey.sites_report'});
+    h.api.disconnectIdleNativePort();
+    assert.equal(first.disconnected, minute === 5);
+  }
+  await h.api.sendNative({action:'status'});
+  assert.equal(h.ports.length, 2);
+});
+
+test('idle expiry never interrupts an in-flight user request', async () => {
+  const h = await setup();
+  const pending = h.api.sendNative({action:'status'});
+  await settle();
+  h.advance(6 * 60_000);
+  h.api.disconnectIdleNativePort();
+  assert.equal(h.ports[0].disconnected, false);
+  respond(h.ports[0]);
+  await pending;
+  h.api.disconnectIdleNativePort();
+  assert.equal(h.ports[0].disconnected, false);
+  h.advance(5 * 60_000);
+  h.api.disconnectIdleNativePort();
+  assert.equal(h.ports[0].disconnected, true);
+});
 
 test('a timed-out read reconnects once and late disconnect cannot erase the new connection', async () => {
   const h = await setup();

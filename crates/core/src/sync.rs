@@ -367,6 +367,7 @@ pub struct Plan {
     pub independent_password_confirmed: bool,
     pub lineage_confirmation_required: bool,
     pub legacy_empty_head: bool,
+    discarded_bitwarden_rules: BTreeMap<String, usize>,
     local_sequence: Option<u64>,
     generation: String,
 }
@@ -1425,6 +1426,26 @@ fn compare_lineage(known: &Head, remote: &Head) -> LineageRelation {
     }
 }
 
+// Repair only records selected from local data, without modifying the source snapshot.
+// Old "keep copy" imports have no source mapping, so provenance cannot be a prerequisite.
+fn preserve_legacy_website_rules(record: &mut Record) -> Result<usize> {
+    let Some(item) = record.tables.get_mut("items").and_then(|rows| rows.first_mut()) else { return Ok(0); };
+    if item["kind"] != "login" && item["kind"] != "totp" { return Ok(0); }
+    let Some(text) = item["details_json"].as_str() else { return Ok(0); };
+    let Ok(mut details) = serde_json::from_str::<crate::credential_management::ItemDetails>(text) else { return Ok(0); };
+    let changed = crate::website_rules::preserve_invalid_import_rules(&mut details)?;
+    if changed != 0 {
+        item["details_json"] = Value::String(serde_json::to_string(&details).map_err(|_| invalid())?);
+        if let Some(login) = record.tables.get_mut("login_credentials").and_then(|rows| rows.first_mut()) {
+            // Never re-enable matching through the legacy origin fallback after archiving rules.
+            login["origin"] = json!(details.uris.iter().find(|r|
+                matches!(r.match_mode.as_str(), "exact_origin" | "bitwarden_default"))
+                .map(|r| crate::bitwarden_import::normalize_login_origin(&r.uri)).unwrap_or_default());
+        }
+    }
+    Ok(changed)
+}
+
 pub fn prepare(
     conn: &Connection,
     config: &CpvcConfig,
@@ -1575,7 +1596,7 @@ pub fn prepare(
                 && compare_lineage(&pending.head, remote) == LineageRelation::Confirmed
         })
     });
-    let (result, mut conflicts) = match strategy {
+    let (mut result, mut conflicts) = match strategy {
         "remote" if remote.is_none() => return Err(CoreError::format("sync.errors.remoteEmpty")),
         "remote" => (remote_doc.clone(), vec![]),
         "local" => (local.clone(), vec![]),
@@ -1657,7 +1678,15 @@ pub fn prepare(
             .or_else(|| head.as_ref().map(|h| h.generation.clone()))
             .unwrap_or_else(|| Uuid::new_v4().to_string())
     };
+    let mut discarded_bitwarden_rules = BTreeMap::new();
+    for (key, record) in &mut result.records {
+        if strategy != "remote" && local.records.get(key) == Some(&*record) {
+            let count = preserve_legacy_website_rules(record)?;
+            if count > 0 { discarded_bitwarden_rules.insert(key.clone(), count); }
+        }
+    }
     Ok(Plan {
+        discarded_bitwarden_rules,
         id: Uuid::new_v4().to_string(),
         location: location.into(),
         initial,
@@ -1721,6 +1750,7 @@ impl Plan {
             // 两端都不存在并不是“删除”；记录的存在变化由增删标签表达。
             fields.remove("deletion");
             json!({"key":key,"pending":pending,"conflict":conflict,
+                "discarded_bitwarden_rules":if pending { None } else { self.discarded_bitwarden_rules.get(key) },
                 "local":document_metadata(&self.local,key),
                 "remote":document_metadata(&self.remote,key),
                 "result":if pending { Value::Null } else { document_metadata(&self.result,key) },
@@ -1742,6 +1772,7 @@ impl Plan {
         }).collect();
         let page = self.preview_changes(0, 20);
         json!({"plan_id":self.id,"initial":self.initial,"strategy":self.strategy,"local_count":self.local.records.len(),
+            "bitwarden_cleanup_count":self.discarded_bitwarden_rules.len(),
             "remote_credentials_changed":self.initial && self.remote_head.is_some()
                 && !matches!(self.strategy.as_str(), "remote" | "merge_remote")
                 && control_hash(&self.target_config).ok().as_deref() != self.remote_control_hash.as_deref(),
@@ -1790,13 +1821,19 @@ impl Plan {
         }
         self.decisions = decisions;
         for (key, side) in &self.decisions {
+            self.discarded_bitwarden_rules.remove(key);
             let source = if side == "local" {
                 &self.local
             } else {
                 &self.remote
             };
             if let Some(record) = source.records.get(key) {
-                self.result.records.insert(key.clone(), record.clone());
+                let mut selected = record.clone();
+                if side == "local" {
+                    let count = preserve_legacy_website_rules(&mut selected)?;
+                    if count > 0 { self.discarded_bitwarden_rules.insert(key.clone(), count); }
+                }
+                self.result.records.insert(key.clone(), selected);
                 self.result.tombstones.remove(key);
             } else {
                 self.result.records.remove(key);
@@ -1818,6 +1855,10 @@ impl Plan {
                 .decisions
                 .get(key)
                 .ok_or_else(|| CoreError::format("sync.errors.unresolved"))?;
+            // 选择本地后沿用预览里已清理的版本，避免原始记录重新带入无效规则。
+            if side == "local" && self.discarded_bitwarden_rules.contains_key(key) {
+                continue;
+            }
             let source = if side == "local" {
                 &self.local
             } else {

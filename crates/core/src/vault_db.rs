@@ -117,6 +117,12 @@ impl VaultDatabase {
         get_login_secret(&self.conn, credential_id)
     }
 
+    /// Association-table metadata only; never read the account password to choose an MFA.
+    pub fn login_mfa_ids(&self, credential_id: &str) -> Result<Vec<String>> {
+        let row = crate::repo_m2::get_login_row(&self.conn, credential_id)?;
+        crate::associations::mfa_credential_ids(&self.conn, &row.item_id)
+    }
+
     pub fn login_count(&self) -> Result<u64> {
         count_login_credentials(&self.conn)
     }

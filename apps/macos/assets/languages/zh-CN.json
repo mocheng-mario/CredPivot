@@ -5474,6 +5474,13 @@
         "vault_tools.dart"
       ]
     },
+    "import.incomplete": {
+      "source": "有 {count} 条记录的信息可能不完整，已优先列出。",
+      "translation": "有 {count} 条记录的信息可能不完整，已优先列出。",
+      "description": "Bitwarden 导入结果中的遗漏提示。",
+      "placeholders": { "count": "带有警告的记录数" },
+      "locations": ["vault_tools.dart"]
+    },
     "import.summary": {
       "source": "新增 {created} · 更新 {updated} · 副本 {copied} · 跳过 {skipped} · 不支持 {unsupported}",
       "translation": "新增 {created} · 更新 {updated} · 副本 {copied} · 跳过 {skipped} · 不支持 {unsupported}",
@@ -11006,8 +11013,8 @@
       ]
     },
     "vaultTools.importBitwardenWithPreview.text.item8": {
-      "source": "密码启用时间未知；自定义字段、备注、收藏、文件夹、URI、TOTP 及历史将迁入。附件和 Passkey 不迁入。",
-      "translation": "密码启用时间未知；自定义字段、备注、收藏、文件夹、URI、TOTP 及历史将迁入。附件和 Passkey 不迁入。",
+      "source": "只导入可用的 HTTP / HTTPS 网站，默认规则按精确来源匹配。请核对各条目的遗漏提示。附件和 Passkey 不迁入，密码启用时间未知。",
+      "translation": "只导入可用的 HTTP / HTTPS 网站，默认规则按精确来源匹配。请核对各条目的遗漏提示。附件和 Passkey 不迁入，密码启用时间未知。",
       "description": "vaultTools: importBitwardenWithPreview; text.",
       "placeholders": {},
       "locations": [
@@ -13304,6 +13311,20 @@
       "locations": [
         "webdav_sync.dart"
       ]
+    },
+    "sync.preview.bitwardenDiscard": {
+      "source": "有 {count} 条记录包含异常网站规则。同步时仅停用自动匹配或归档到隐藏字段，原值保留；请先核对下方差异。",
+      "translation": "有 {count} 条记录包含异常网站规则。同步时仅停用自动匹配或归档到隐藏字段，原值保留；请先核对下方差异。",
+      "description": "旧版 Bitwarden 导入记录的同步清理提示。",
+      "placeholders": { "count": "受影响的记录数" },
+      "locations": ["webdav_sync.dart"]
+    },
+    "sync.diff.bitwardenDiscard": {
+      "source": "将停用或归档 {count} 条网站规则（保留原值）",
+      "translation": "将停用或归档 {count} 条网站规则（保留原值）",
+      "description": "当前记录中不可用的 Bitwarden 网站规则数量。",
+      "placeholders": { "count": "规则数" },
+      "locations": ["webdav_sync.dart"]
     },
     "sync.preview.lineageConfirmation": {
       "source": "无法确认远端包含本机已同步的版本（本机 {local}，远端 {remote}）。请核对差异并确认后再同步。",

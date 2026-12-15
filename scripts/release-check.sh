@@ -73,6 +73,10 @@ for abi in aarch64-linux-android x86_64-linux-android; do
 done
 step "CLI 发布版本规则及 Debug CLI --version" cli_version
 step "macOS AskPass 副本匹配" rust_tests -p credpivot-agent --lib askpass_distribution_copy_matches_current_bundle
+step "IPC 权限矩阵与 SSH 连接边界" rust_tests -p credpivot-agent --lib connection_tests
+step "同步备份票据与会话一致性" rust_tests -p credpivot-agent --lib sync_backup_stage
+step "同步空闲检测与只读行为" rust_tests -p credpivot-agent --lib sync_idle
+step "运行中代码签名一致性" rust_tests -p credpivot-agent --lib current_test_process_matches_its_signed_code_identity
 step "OVB 导出和双凭据恢复" rust_tests -p credpivot-core --test ovb_export_import_e2e
 step "OVB 隔离演练、取消和清理" rust_tests -p credpivot-agent --lib rehearsal
 step "演练期间的实际锁库" rust_tests -p credpivot-ffi --lib lock_reaches_the_vault_while_a_rehearsal_owns_a_worker

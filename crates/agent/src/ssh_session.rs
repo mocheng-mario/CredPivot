@@ -220,13 +220,48 @@ pub fn consume_askpass_secret(
 }
 
 fn cred_totp_id(vault: &VaultSession, login_id: &str) -> Result<Option<String>> {
-    let cred = vault.get_credential(login_id)?;
-    Ok(cred.linked_totp_id.filter(|s| !s.is_empty()))
+    if !vault.unlocked { return Err(AgentError::Locked); }
+    let ids = vault.db.as_ref().ok_or(AgentError::Locked)?.login_mfa_ids(login_id)
+        .map_err(|_| AgentError::Protocol("MFA associations unavailable".into()))?;
+    match ids.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(id.clone())),
+        // No implicit choice among multiple factors. Password-only connections still work;
+        // an OTP can be selected explicitly through the existing server profile/UI.
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_mfa_uses_associations_without_guessing_among_multiple_factors() {
+        let dir = tempfile::tempdir().unwrap();
+        let material = credpivot_core::bootstrap_vault_dir(dir.path(), "synthetic-mfa-password").unwrap();
+        let db = credpivot_core::VaultDatabase::open(dir.path(), &material.vmk).unwrap();
+        let login = db.insert_login("https://example.invalid", "fixture", "synthetic-only").unwrap();
+        let mut vault = VaultSession::new_at(dir.path().into());
+        vault.db = Some(db);
+        vault.unlocked = true;
+        assert_eq!(cred_totp_id(&vault, &login.id).unwrap(), None);
+        let db = vault.db.as_ref().unwrap();
+        let a = db.add_totp("A", "fixture", "JBSWY3DPEHPK3PXP", None).unwrap();
+        db.conn().execute("INSERT INTO credential_links(account_item_id,target_item_id,kind,created_at_ms) VALUES(?1,?2,'mfa',0)",
+            [&login.item_id, &a.item_id]).unwrap();
+        assert_eq!(cred_totp_id(&vault, &login.id).unwrap().as_deref(), Some(a.id.as_str()));
+        let b = db.add_totp("B", "fixture", "GEZDGNBVGY3TQOJQ", None).unwrap();
+        db.conn().execute("INSERT INTO credential_links(account_item_id,target_item_id,kind,created_at_ms) VALUES(?1,?2,'mfa',0)",
+            [&login.item_id, &b.item_id]).unwrap();
+        assert_eq!(cred_totp_id(&vault, &login.id).unwrap(), None);
+        let mut grants = HashMap::new();
+        let session = prepare_session(&mut grants, "ssh.example.invalid", 22, "fixture", &login.id, None, "");
+        assert_eq!(consume_askpass_secret(&mut grants, &mut vault, &session, "Password:", None).unwrap(), "synthetic-only",
+            "ambiguous OTP must not break a password-only session");
+        vault.unlocked = false;
+        assert!(matches!(cred_totp_id(&vault, &login.id), Err(AgentError::Locked)));
+    }
 
     #[test]
     fn deny_host_key() {

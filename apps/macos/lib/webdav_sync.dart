@@ -835,6 +835,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
             await _prepare(epoch);
             final planId = preview['plan_id'];
             if (!manualCloud && epoch == _epoch && planId is String && conflicts.isEmpty &&
+                (preview['bitwarden_cleanup_count'] ?? 0) == 0 &&
                 preview['lineage_confirmation_required'] != true &&
                 (!_usesNutstoreWebDav || (_canApplyAutomatically(preview) &&
                     (!_manualConfirmationPending || preview['download_only'] == true)))) {
@@ -1221,6 +1222,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool _canApplyAutomatically(Map<String, dynamic> plan) {
     final conflicts = plan['conflicts'];
     return (conflicts is! List || conflicts.isEmpty) &&
+        (plan['bitwarden_cleanup_count'] ?? 0) == 0 &&
         plan['initial'] != true &&
         plan['password_updated'] != true &&
         plan['independent_password_confirmed'] != true &&
@@ -3653,6 +3655,8 @@ class WebDavSyncPage extends StatelessWidget {
                     Text((local['title'] ?? remote['title'] ?? tr('sync.conflict.untitled')).toString(),
                         maxLines: 2, overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontWeight: FontWeight.w600)),
+                    if (change['discarded_bitwarden_rules'] != null)
+                      LText('sync.diff.bitwardenDiscard', args: {'count': change['discarded_bitwarden_rules']}),
                     if (fields.isNotEmpty) ...[
                       const SizedBox(height: 8),
                       Text(fields, maxLines: 3, overflow: TextOverflow.ellipsis,
@@ -3717,6 +3721,10 @@ class WebDavSyncPage extends StatelessWidget {
                           if (sync.hasPreview) ...[
                             AppNotice(unresolved.isEmpty ? tr('sync.result.needsReview')
                                 : tr('sync.diff.actionRequired', args: {'count': unresolved.length}), icon: Icons.compare_arrows),
+                            if ((sync.preview['bitwarden_cleanup_count'] ?? 0) != 0)
+                              AppNotice(tr('sync.preview.bitwardenDiscard', args: {
+                                'count': sync.preview['bitwarden_cleanup_count'],
+                              })),
                             Wrap(spacing: 12, runSpacing: 8, children: [
                               if(Platform.isMacOS && !sync.manualCloud) OutlinedButton(
                                 onPressed: !sync.canApplyPreview ? null : () => sync.interact(() async {

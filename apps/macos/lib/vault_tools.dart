@@ -1106,6 +1106,8 @@ Future<void> _importBitwardenWithPreview(BuildContext context) async {
         ],
       )));
     if (report == null || !context.mounted) return;
+    final items = (report['items'] as List).cast<Map>();
+    bool hasWarnings(Map item) => (item['warnings'] as List?)?.isNotEmpty == true;
     await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -1119,12 +1121,15 @@ Future<void> _importBitwardenWithPreview(BuildContext context) async {
                             children: [
                           LText(
                               'import.summary', args: {'created': report['imported'], 'updated': report['updated'], 'copied': report['copied'], 'skipped': report['skipped'], 'unsupported': report['skipped_invalid']}),
-                          for (final item
-                              in (report['items'] as List).cast<Map>())
+                          if ((report['skipped_unsupported_fields'] ?? 0) != 0)
+                            LText('import.incomplete', args: {'count': report['skipped_unsupported_fields']}),
+                          for (final item in items.where(hasWarnings).followedBy(items.where((item) => !hasWarnings(item))))
                             Padding(
                                 padding: const EdgeInsets.only(top: 10),
-                                child: LText(
-                                    '${item['title']}：${item['result']}\n${(item['warnings'] as List? ?? []).join('\n')}'))
+                                child: Text([
+                                  '${item['title']}：${item['result']}',
+                                  ...? (item['warnings'] as List?),
+                                ].join('\n')))
                         ]))),
                 actions: [
                   TextButton(

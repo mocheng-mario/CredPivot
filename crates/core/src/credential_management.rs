@@ -991,7 +991,9 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             let mut details = details_for(&tx, &item_id)?;
             if details.uris.is_empty() {
                 let origin: Option<String> = tx.query_row("SELECT origin FROM login_credentials WHERE item_id=?1", [&item_id], |row| row.get(0)).optional()?;
-                if let Some(uri) = origin { details.uris.push(UriRule { id: id(), uri, match_mode: "exact_origin".into() }); }
+                if let Some(uri) = origin.filter(|uri| !uri.trim().is_empty()) {
+                    details.uris.push(UriRule { id: id(), uri, match_mode: "exact_origin".into() });
+                }
             }
             let since: Option<i64> = tx.query_row("SELECT password_active_since_ms FROM login_credentials WHERE item_id=?1", [&item_id], |r|r.get(0)).optional()?;
             let (group, kind, partition, title): (Option<String>, String, String, String) = tx.query_row(

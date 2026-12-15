@@ -30,6 +30,7 @@ impl Owned {
     fn copied(call: impl FnOnce(Out) -> i32) -> Option<Self> {
         let mut out = ptr::null();
         let status = call(&mut out);
+        #[cfg(test)] if status != 0 { eprintln!("Security.framework Create/Copy status: {status}"); }
         let value = Self::nonnull(out)?;
         (status == 0).then_some(value)
     }
@@ -63,7 +64,9 @@ fn lookup_audit(token: &[u8; 32], requirement: &str) -> Option<bool> {
         let text = Owned::nonnull(CFStringCreateWithCString(ptr::null(), source.as_ptr(),
             0x08000100))?;
         let req = Owned::copied(|out| SecRequirementCreateWithString(text.0, 0, out))?;
-        Some(SecCodeCheckValidity(guest.0, 0, req.0) == 0)
+        let status = SecCodeCheckValidity(guest.0, 0, req.0);
+        #[cfg(test)] if status != 0 { eprintln!("Security.framework validity status: {status}"); }
+        Some(status == 0)
     }
 }
 
@@ -82,6 +85,8 @@ fn lookup(pid: u32, requirement: &str) -> Option<bool> {
         let text = Owned::nonnull(CFStringCreateWithCString(ptr::null(), source.as_ptr(),
             0x08000100 /* kCFStringEncodingUTF8 */))?;
         let req = Owned::copied(|out| SecRequirementCreateWithString(text.0, 0, out))?;
-        Some(SecCodeCheckValidity(guest.0, 0, req.0) == 0)
+        let status = SecCodeCheckValidity(guest.0, 0, req.0);
+        #[cfg(test)] if status != 0 { eprintln!("Security.framework validity status: {status}"); }
+        Some(status == 0)
     }
 }

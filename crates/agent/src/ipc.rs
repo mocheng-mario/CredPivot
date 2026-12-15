@@ -467,6 +467,12 @@ pub async fn handle_request(
     let (req, partition, save_vault) = match req {
         AgentRequest::PartitionRequest { partition_id, request } => {
             if !peer.is_app() { return AgentResponse::err("forbidden","partition scope is App-only"); }
+            // These operations bind the whole vault/session, never a partition. Reject them
+            // here as well: unwrapping must not bypass the outer session-work gate above.
+            if matches!(&*request, AgentRequest::SyncSessionWork { .. }
+                | AgentRequest::SyncBackupForPlan { .. } | AgentRequest::SyncApplyPrepared { .. }) {
+                return AgentResponse::err("forbidden", "session-bound sync cannot be partition-wrapped");
+            }
             (*request, Some(partition_id), None)
         }
         AgentRequest::AndroidPasswordSave { vault, partition_id, request } => {
@@ -2909,6 +2915,50 @@ fn socket_identity(_stream: &tokio::net::UnixStream) -> Result<(u32, [u8; 32])> 
 #[cfg(all(test, not(target_os = "android")))]
 mod connection_tests {
     use super::*;
+
+    fn locked_state(path: &std::path::Path) -> IpcState {
+        IpcState { vault: Arc::new(Mutex::new(VaultSession::new_at(path.into()))),
+            pending_fills: HashMap::new(), pending_ssh_sessions: HashMap::new(),
+            peer_auth: PeerAuthConfig::default(), extension_gates: HashMap::new(),
+            extension_gate_pending_session: None, shutting_down: false }
+    }
+
+    #[tokio::test]
+    async fn askpass_denies_sensitive_requests_and_wrappers_before_any_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = locked_state(dir.path());
+        let peer = RequestPeerContext { kind: PeerKind::Askpass, browser_session: None };
+        let cases = [
+            json!({"type":"status"}), json!({"type":"credential_list","query":""}),
+            json!({"type":"credential_get","credential_id":"fixture"}),
+            json!({"type":"import_bitwarden","json":"{}"}),
+            json!({"type":"partition_request","partition_id":"personal","request":{"type":"ssh_askpass","session_id":"fixture","prompt":"Password:"}}),
+            json!({"type":"sync_session_work","generation":0,"request":{"type":"sync_backup_for_plan","plan_id":"fixture","host_name":""}}),
+        ];
+        for value in cases {
+            let req: AgentRequest = serde_json::from_value(value).unwrap();
+            assert!(matches!(handle_request(&mut st, req, peer).await,
+                AgentResponse::Err { code, .. } if code == "forbidden"));
+        }
+        let req = AgentRequest::SshAskpass {session_id:"fixture".into(),prompt:"Password:".into(),force_kind:None};
+        assert!(matches!(handle_request(&mut st, req, peer).await,
+            AgentResponse::Err {code, ..} if code == "locked"));
+    }
+
+    #[tokio::test]
+    async fn partition_wrapper_cannot_bypass_session_bound_sync_requirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = locked_state(dir.path());
+        for request in [
+            json!({"type":"sync_backup_for_plan","plan_id":"fixture","host_name":""}),
+            json!({"type":"sync_apply_prepared","plan_id":"fixture","host_name":"","backup_ticket":"fixture"}),
+            json!({"type":"sync_session_work","generation":0,"request":{"type":"sync_backup_for_plan","plan_id":"fixture","host_name":""}}),
+        ] {
+            let req = serde_json::from_value(json!({"type":"partition_request","partition_id":"personal","request":request})).unwrap();
+            assert!(matches!(handle_request(&mut st, req, RequestPeerContext::app()).await,
+                AgentResponse::Err {code, ..} if code == "forbidden"));
+        }
+    }
 
     #[tokio::test]
     async fn authentication_does_not_wait_for_business_lock_or_parse_request() {
