@@ -25,6 +25,8 @@ pub struct AgentRuntime {
     ssh_auth_log_task: JoinHandle<()>,
     #[cfg(target_os = "macos")]
     ssh_broker: Option<crate::ssh_broker::Server>,
+    #[cfg(target_os = "macos")]
+    trusted_ipc: Option<crate::trusted_ipc::Server>,
     restore_task: JoinHandle<()>,
     idle_task: JoinHandle<()>,
 }
@@ -106,6 +108,12 @@ impl AgentRuntime {
             Err(_) => {crate::diagnostics::error("ssh", "secure connection channel unavailable; automatic login disabled"); None}
         };
 
+        #[cfg(target_os = "macos")]
+        let trusted_ipc = match crate::trusted_ipc::Server::start(state.clone(), PeerAuthConfig::default()) {
+            Ok(server) => Some(server),
+            Err(_) => { crate::diagnostics::error("ipc", "secure channel unavailable; browser and Git integration disabled"); None }
+        };
+
         #[cfg(not(target_os = "android"))]
         let (ipc_task, ssh_task) = {
             let ipc_state = state.clone();
@@ -177,6 +185,8 @@ impl AgentRuntime {
             ssh_auth_log_task,
             #[cfg(target_os = "macos")]
             ssh_broker,
+            #[cfg(target_os = "macos")]
+            trusted_ipc,
             restore_task,
             idle_task,
         })
@@ -198,7 +208,10 @@ impl AgentRuntime {
             let _ = tokio::join!(self.ipc_task, self.ssh_task, self.ssh_auth_log_task);
         }
         #[cfg(target_os = "macos")]
-        drop(self.ssh_broker);
+        {
+            drop(self.trusted_ipc);
+            drop(self.ssh_broker);
+        }
         self.restore_task.abort();
         self.idle_task.abort();
         let _ = tokio::join!(self.restore_task, self.idle_task);

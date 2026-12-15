@@ -52,14 +52,6 @@ pub enum PeerKind {
     TerminalConnect,
 }
 
-/// 连接开始时固定下来的对端。audit token 用于代码身份，PID 只用于读取可执行路径。
-#[cfg(not(target_os = "android"))]
-#[derive(Clone, Copy)]
-pub(crate) struct ConnectedPeer {
-    pub pid: u32,
-    pub audit_token: [u8; 32],
-}
-
 /// 一次完成路径、摘要和运行中签名校验，并直接返回身份。
 /// `audit_token` 必须是接受连接时读到的那一份。运行中代码校验不再按 PID 重新查找进程。
 #[cfg(not(target_os = "android"))]
@@ -149,6 +141,16 @@ pub(crate) fn verify_ssh_broker_app(audit: &[u8;32]) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn verify_ipc_app(audit: &[u8; 32]) -> Result<()> {
+    let id = if crate::MACOS_DEBUG_BUILD { "com.credpivot.macos.debug" } else { "com.credpivot.macos" };
+    if u32::from_ne_bytes(audit[4..8].try_into().unwrap()) != unsafe { libc::geteuid() }
+        || !macos_signed_process::matches_audit_with_own_signer(audit, id) {
+        return Err(AgentError::PeerDenied("IPC App identity mismatch; App and helper require the same signing certificate".into()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn signature_checks_skipped(cfg: &PeerAuthConfig) -> bool {
     cfg!(debug_assertions) && cfg.dev_skip_peer_check
 }
@@ -175,13 +177,9 @@ fn classify_peer(path: &Path, cfg: &PeerAuthConfig) -> Option<PeerKind> {
     }
 }
 
-/// 接受连接后立刻确认同一用户，并读取 audit token。
-///
-/// XNU 的 `LOCAL_PEERTOKEN` 仍会按套接字上的 `last_pid` 查找当前进程，
-/// 因此这次读取不能证明内核里的进程复用窗口已经消失。返回的 token 固定的是
-/// 这一次查询看到的进程世代；后面的耗时校验必须继续使用它，不能再按 PID 查找。
+/// Ordinary SSH requires the same user, but gains no Native Host/Git helper identity.
 #[cfg(target_os = "macos")]
-pub(crate) fn connected_peer(fd: std::os::unix::io::RawFd) -> Result<ConnectedPeer> {
+pub(crate) fn same_socket_user(fd: std::os::unix::io::RawFd) -> Result<()> {
     let mut uid = 0u32;
     let mut gid = 0u32;
     let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
@@ -191,38 +189,7 @@ pub(crate) fn connected_peer(fd: std::os::unix::io::RawFd) -> Result<ConnectedPe
     if uid != unsafe { libc::getuid() } {
         return Err(AgentError::PeerDenied("peer user does not match the agent".into()));
     }
-    // audit_token_t 是 8 个 uint32。先取 token，再取只用于路径策略的 PID。
-    let mut audit_token = [0u8; 32];
-    let mut token_len = audit_token.len() as u32;
-    const LOCAL_PEERTOKEN: i32 = 0x006;
-    let token_rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_LOCAL,
-            LOCAL_PEERTOKEN,
-            audit_token.as_mut_ptr().cast(),
-            &mut token_len,
-        )
-    };
-    if token_rc != 0 || token_len != audit_token.len() as u32 {
-        return Err(AgentError::PeerDenied("could not read peer audit token".into()));
-    }
-    let mut pid = 0i32;
-    let mut len = std::mem::size_of::<i32>() as u32;
-    const LOCAL_PEERPID: i32 = 0x002;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_LOCAL,
-            LOCAL_PEERPID,
-            &mut pid as *mut _ as *mut _,
-            &mut len,
-        )
-    };
-    if rc != 0 || pid <= 0 {
-        return Err(AgentError::PeerDenied("could not read peer pid".into()));
-    }
-    Ok(ConnectedPeer { pid: pid as u32, audit_token })
+    Ok(())
 }
 
 /// 只能由本模块完成认证后构造。Git 控制处理器接收此凭据，不再重复验签。
@@ -238,28 +205,24 @@ impl AuthenticatedGitHelper {
     }
 }
 
-/// 文件名是 Git 适配程序时，在读取业务消息前完成完整认证。其他进程返回 None。
-#[cfg(not(target_os = "android"))]
-pub(crate) fn authenticated_git_helper(peer: &ConnectedPeer) -> Result<Option<AuthenticatedGitHelper>> {
-    #[cfg(target_os = "macos")]
-    {
-        let path = match peer_executable_path(peer.pid) {
-            Ok(path) => path,
-            Err(_) => return Ok(None),
-        };
-        let cfg = PeerAuthConfig::default();
-        if classify_peer(&path, &cfg) != Some(PeerKind::GitSsh) {
-            return Ok(None);
-        }
-        match authenticate_peer_token(peer.pid, Some(&peer.audit_token), &cfg)? {
-            PeerKind::GitSsh => Ok(Some(AuthenticatedGitHelper { pid: peer.pid })),
-            _ => Err(AgentError::PeerDenied("Git SSH helper is outdated or untrusted".into())),
-        }
+#[cfg(target_os = "macos")]
+pub(crate) enum MachPeer {
+    NativeHost,
+    Git(AuthenticatedGitHelper),
+}
+
+/// Only the Mach receive trailer may supply this token; no PID from a request body.
+#[cfg(target_os = "macos")]
+pub(crate) fn authenticate_mach_peer(audit: &[u8; 32], cfg: &PeerAuthConfig) -> Result<MachPeer> {
+    let uid = u32::from_ne_bytes(audit[4..8].try_into().unwrap());
+    let pid = u32::from_ne_bytes(audit[20..24].try_into().unwrap());
+    if uid != unsafe { libc::geteuid() } || pid == 0 {
+        return Err(AgentError::PeerDenied("Mach sender user mismatch".into()));
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = peer;
-        Ok(None)
+    match authenticate_peer_token(pid, Some(audit), cfg)? {
+        PeerKind::NativeHost => Ok(MachPeer::NativeHost),
+        PeerKind::GitSsh => Ok(MachPeer::Git(AuthenticatedGitHelper { pid })),
+        _ => Err(AgentError::PeerDenied("identity is not allowed on this channel".into())),
     }
 }
 

@@ -215,7 +215,6 @@ pub(crate) async fn serve(
 pub(crate) fn run_checkout_hook() {
     use std::{
         io::{Read, Write},
-        os::unix::net::UnixStream,
         process::{Command, Stdio},
     };
 
@@ -249,7 +248,11 @@ pub(crate) fn run_checkout_hook() {
     let Ok(workspace) = String::from_utf8(output.stdout) else {
         return;
     };
-    let Ok(mut control) = UnixStream::connect(runtime.join("ssh.sock")) else {
+    #[cfg(target_os = "macos")]
+    let connection = crate::trusted_ipc::connect();
+    #[cfg(not(target_os = "macos"))]
+    let connection = std::os::unix::net::UnixStream::connect(runtime.join("ssh.sock"));
+    let Ok(mut control) = connection else {
         return;
     };
     let timeout = Some(IDENTITY_ACK_TIMEOUT);

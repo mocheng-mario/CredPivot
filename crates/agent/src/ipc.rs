@@ -3,11 +3,7 @@ use crate::error::AgentError;
 #[cfg(not(target_os = "android"))]
 use crate::error::Result;
 use crate::passkey::OriginWarning;
-#[cfg(not(target_os = "android"))]
-use crate::peer_auth::authenticate_peer_token;
 use crate::peer_auth::{PeerAuthConfig, PeerKind};
-#[cfg(target_os = "macos")]
-use crate::peer_auth::connected_peer;
 use crate::ssh_session::SshSessionGrant;
 #[cfg(not(target_os = "android"))]
 use crate::session_guard::expire_idle_session;
@@ -209,13 +205,12 @@ fn req_requires_extension_gate(req: &AgentRequest) -> bool {
 
 #[cfg(not(target_os = "android"))]
 pub async fn serve_ipc(listener: UnixListener, state: Arc<Mutex<IpcState>>) -> Result<()> {
-    // 认证配置在运行期间不变；只在监听循环开始前读取，不能让业务锁延迟身份采样。
-    let cfg = Arc::new(state.lock().await.peer_auth.clone());
+    // The named socket is retained only to reject old clients with bounded framing.
+    let cfg = Arc::new(PeerAuthConfig::default());
     let limit = Arc::new(Semaphore::new(IPC_MAX_CONNECTIONS));
     loop {
         let mut stream = crate::runtime::accept_connection(&listener, "ipc").await;
-        // accept 后同步固定身份，在此之前不得 spawn、await 或等待业务锁。
-        let identity = socket_identity(&stream);
+        let identity = Err(AgentError::PeerDenied("private transport required".into()));
         let permit = match limit.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
@@ -238,26 +233,21 @@ pub async fn serve_ipc(listener: UnixListener, state: Arc<Mutex<IpcState>>) -> R
 #[cfg(not(target_os = "android"))]
 async fn handle_ipc_connection(
     stream: &mut tokio::net::UnixStream,
-    state: Arc<Mutex<IpcState>>,
-    cfg: &PeerAuthConfig,
-    identity: Result<(u32, [u8; 32])>,
+    _state: Arc<Mutex<IpcState>>,
+    _cfg: &PeerAuthConfig,
+    _identity: Result<(u32, [u8; 32])>,
 ) -> Result<()> {
-    // 只使用 accept 后固定的身份；身份未确认前不读取业务状态或解析请求。
-    let (peer_pid, audit_token) = match identity {
-        Ok(identity) => identity,
-        Err(error) => return reject_unauthenticated(stream, "peer_denied", error.to_string()).await,
-    };
-    let kind = match authenticate_peer_token(peer_pid, Some(&audit_token), cfg) {
-        Ok(kind) => kind,
-        Err(error) => {
-            let code = if matches!(&error, AgentError::PeerDenied(reason) if reason == "native-host is outdated; reconnect to the installed version") {
-                "host_outdated"
-            } else {
-                "peer_denied"
-            };
-            return reject_unauthenticated(stream, code, error.to_string()).await;
-        }
-    };
+    // A PID sampled from a public Unix socket cannot grant Native Host authority.
+    reject_unauthenticated(stream, "peer_denied",
+        "private transport required; update the App and Native Host".into()).await
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn handle_authenticated_ipc(
+    stream: &mut tokio::net::UnixStream,
+    state: Arc<Mutex<IpcState>>,
+    kind: PeerKind,
+) -> Result<()> {
     let buf = read_ipc_body(stream).await?;
     let req: AgentRequest = serde_json::from_slice(&buf)
         .map_err(|e| AgentError::Protocol(e.to_string()))?;
@@ -2806,19 +2796,6 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
-}
-
-#[cfg(target_os = "macos")]
-fn socket_identity(stream: &tokio::net::UnixStream) -> Result<(u32, [u8; 32])> {
-    use std::os::unix::io::AsRawFd;
-    let peer = connected_peer(stream.as_raw_fd())?;
-    Ok((peer.pid, peer.audit_token))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "android")))]
-fn socket_identity(_stream: &tokio::net::UnixStream) -> Result<(u32, [u8; 32])> {
-    // Android 仅允许进程内调用，不能把缺少桌面进程身份校验解释为授权成功。
-    Err(AgentError::PeerDenied("external IPC is unavailable on this platform".into()))
 }
 
 #[cfg(all(test, not(target_os = "android")))]

@@ -104,7 +104,8 @@ async fn forward_to_agent(envelope: Value, browser: BrowserKind) -> Result<Value
         diagnostics::browser_auth_event("native received verification command", queued_ms);
     }
     let socket = agent_socket_path();
-    // 文件存在也可能是崩溃遗留的 socket；以实际可连接性判断。
+    // macOS authenticates the App over Mach; do not probe or fall back to the old socket.
+    #[cfg(not(target_os = "macos"))]
     if !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), tokio::net::UnixStream::connect(&socket)).await, Ok(Ok(_))) {
         return Ok(error_envelope("app_unreachable", "请先打开 CredPivot", request_id));
     }
@@ -123,6 +124,8 @@ async fn forward_to_agent(envelope: Value, browser: BrowserKind) -> Result<Value
     }
     let resp = match response {
         Ok(Ok(response)) => response,
+        Ok(Err(credpivot_agent::AgentError::Io(error))) if error.kind() == io::ErrorKind::NotFound =>
+            return Ok(error_envelope("app_unreachable", "请先打开 CredPivot", request_id)),
         Ok(Err(_)) => return Ok(error_envelope("agent_unavailable", "本机 Agent 连接已中断，请重试", request_id)),
         Err(_) => return Ok(error_envelope("agent_timeout", "本机 Agent 响应超时；写入和签名不会自动重复，请检查后重试", request_id)),
     };

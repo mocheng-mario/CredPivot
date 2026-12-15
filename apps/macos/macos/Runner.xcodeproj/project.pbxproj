@@ -344,8 +344,8 @@
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = ();
-			inputPaths = ("$(PROJECT_DIR)/../../../scripts/sign-macos-connect.sh", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/credpivot-connect");
-			name = "Sign SSH Connection Helper";
+			inputPaths = ("$(PROJECT_DIR)/../../../scripts/sign-macos-connect.sh", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/credpivot-connect", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/credpivot-native-host", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/credpivot-git-ssh");
+			name = "Sign IPC Helpers";
 			outputPaths = ();
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;

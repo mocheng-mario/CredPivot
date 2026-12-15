@@ -216,10 +216,11 @@ Future<void> showGitSshSettings(BuildContext context) async {
       height: MediaQuery.sizeOf(ctx).height * .6, child: ListView(children: [
         AppPanel(title: 'ssh.git.integrationSection', subtitle: 'ssh.git.integrationHelp', icon: Icons.settings_ethernet,
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        LText(status['enabled'] == true ? 'ssh.git.enabled' : 'ssh.git.disabled'),
+        LText(status['enabled'] != true ? 'ssh.git.disabled'
+            : status['helper_available'] == false ? 'ssh.git.helperUnavailable' : 'ssh.git.enabled'),
         if (status['current'] is String && (status['current'] as String).isNotEmpty) SelectableText(tr('ssh.git.current', args: {'command': status['current']})),
         if (status['backup'] is String && (status['backup'] as String).isNotEmpty) SelectableText(tr('ssh.git.backup', args: {'path': status['backup']})),
-        const SizedBox(height: 12), FilledButton(onPressed: busy ? null : () async {
+        const SizedBox(height: 12), FilledButton(onPressed: busy || (status['helper_available'] == false && status['enabled'] != true) ? null : () async {
           update(() { busy = true; error = ''; });
           try {
             final enable = status['enabled'] != true;
@@ -234,7 +235,7 @@ Future<void> showGitSshSettings(BuildContext context) async {
           title: const LText('ssh.git.identity.automatic'),
           subtitle: const LText('ssh.git.identity.automaticHelp'),
           value: status['automatic_identity'] == true,
-          onChanged: busy || (status['enabled'] != true && status['automatic_identity'] != true)
+          onChanged: busy || ((status['enabled'] != true || status['helper_available'] == false) && status['automatic_identity'] != true)
               ? null
               : (enabled) async {
                   update(() { busy = true; error = ''; });

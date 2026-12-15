@@ -13,9 +13,21 @@ chrome-info:
 	@echo "Native Host 名: com.credpivot.chrome.m0"
 	@echo "清单模板: $(CHROME_EXT_DIR)/native-messaging-host-m0.json"
 
-## 将 native-host 路径写入用户 Chrome NativeMessagingHosts（需已 make rust-host）
-chrome-host-manifest: rust-host
-	@HOST="$(RUST_HOST_BIN)"; \
+## 复用 Release App 安装的签名副本，不能直接注册 Cargo 产物。
+chrome-host-manifest:
+	@set -eu; \
+	APP="$(MACOS_INSTALL_DIR)/CredPivot.app"; \
+	SOURCE="$$APP/Contents/Resources/credpivot-native-host"; \
+	/usr/bin/codesign --verify --deep --strict "$$APP"; \
+	/usr/bin/codesign --verify --strict "$$SOURCE"; \
+	CERTS=$$(mktemp -d); \
+	trap 'rm -f "$$CERTS"/app[0-9]* "$$CERTS"/host[0-9]*; rmdir "$$CERTS"' EXIT; \
+	/usr/bin/codesign -d --extract-certificates="$$CERTS/app" "$$APP"; \
+	/usr/bin/codesign -d --extract-certificates="$$CERTS/host" "$$SOURCE"; \
+	cmp -s "$$CERTS/app0" "$$CERTS/host0" || { echo "请使用同一证书签名的 Release App 和 Native Host" >&2; exit 1; }; \
+	DIGEST=$$(shasum -a 256 "$$SOURCE" | awk '{print $$1}'); \
+	HOST="$$HOME/.credpivot/native-host/$$DIGEST/credpivot-native-host"; \
+	[ -x "$$HOST" ] && cmp -s "$$SOURCE" "$$HOST" || { echo "请先启动已安装的 Release App 完成 Native Host 安装" >&2; exit 1; }; \
 	DIR="$$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"; \
 	mkdir -p "$$DIR"; \
 	printf '%s\n' '{' \

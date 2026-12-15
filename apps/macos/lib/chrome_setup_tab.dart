@@ -244,6 +244,7 @@ class _BrowserExtensionsPageState extends State<_BrowserExtensionsPage> {
             trailing: AppStatusBadge(configured ? tr('browser.build.text') : tr('browser.build.text.item2'),
                 color: configured ? AppColors.green : AppColors.muted),
             child: Column(children: [
+              if ((_host['signing_error'] ?? '') != '') AppNotice(_host['signing_error'] as String),
               _StepTile(
                 step: 1,
                 title: tr('browser.build.title.item2'),

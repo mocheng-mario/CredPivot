@@ -4,6 +4,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fileport.h>
+#include <sys/socket.h>
+#include <sys/resource.h>
+#include <libproc.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 static void cp_zero(void *ptr, size_t length) {
     volatile unsigned char *p = ptr;
@@ -108,4 +114,80 @@ int cp_mach_receive(uint32_t port, uint32_t timeout_ms, unsigned char *out, uint
     cp_zero(m, capacity_wire);
     free(m);
     return valid ? 0 : 2;
+}
+
+/* Separate reply format: one private socket right, never an arbitrary descriptor list.
+   The original SSH message decoder continues to reject ALL complex messages. */
+#define CP_STREAM_MAGIC 0x43504631
+struct cp_stream_message {
+    mach_msg_header_t h;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t stream;
+};
+int cp_mach_send_stream(uint32_t destination, int fd) {
+    fileport_t port = FILEPORT_NULL;
+    if (fileport_makeport(fd, &port)) return KERN_INVALID_ARGUMENT;
+    struct cp_stream_message m = {0};
+    m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+    m.h.msgh_size = sizeof(m);
+    m.h.msgh_remote_port = destination;
+    m.h.msgh_id = CP_STREAM_MAGIC;
+    m.body.msgh_descriptor_count = 1;
+    m.stream.name = port;
+    m.stream.disposition = MACH_MSG_TYPE_COPY_SEND;
+    m.stream.type = MACH_MSG_PORT_DESCRIPTOR;
+    int r = mach_msg(&m.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(m), 0, 0, 2000, 0);
+    if (r == MACH_SEND_TIMED_OUT || r == MACH_SEND_INVALID_DEST || r == MACH_SEND_INTERRUPTED)
+        mach_msg_destroy(&m.h);
+    cp_mach_release(port); /* COPY_SEND leaves our original right owned here. */
+    return r;
+}
+int cp_mach_receive_stream(uint32_t port, uint32_t timeout_ms, int *fd, unsigned char *audit) {
+    union {
+        mach_msg_header_t alignment;
+        unsigned char bytes[sizeof(struct cp_stream_message) + sizeof(mach_msg_max_trailer_t)];
+    } wire = {0};
+    struct cp_stream_message *m = (void *)wire.bytes;
+    *fd = -1;
+    int r = mach_msg(&m->h, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
+        MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
+        0, sizeof(wire), port, timeout_ms, 0);
+    if (r == MACH_RCV_TIMED_OUT) return 1;
+    if (r) return r == MACH_RCV_TOO_LARGE ? 2 : r;
+    size_t end = round_msg(m->h.msgh_size);
+    int valid = m->h.msgh_id == CP_STREAM_MAGIC && m->h.msgh_size == sizeof(*m) &&
+        (m->h.msgh_bits & MACH_MSGH_BITS_COMPLEX) && !m->h.msgh_remote_port &&
+        m->body.msgh_descriptor_count == 1 && m->stream.type == MACH_MSG_PORT_DESCRIPTOR &&
+        m->stream.disposition == MACH_MSG_TYPE_PORT_SEND &&
+        end + sizeof(mach_msg_audit_trailer_t) <= sizeof(wire);
+    mach_msg_audit_trailer_t *tr = (void *)(wire.bytes + end);
+    if (valid) valid = tr->msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0 &&
+        tr->msgh_trailer_size >= sizeof(*tr) && end + tr->msgh_trailer_size <= sizeof(wire);
+    if (valid) {
+        int received = fileport_makefd(m->stream.name);
+        if (received >= 0) {
+            struct sockaddr address = {0};
+            socklen_t length = sizeof(address), type_length = sizeof(int);
+            int type = 0, one = 1;
+            valid = getsockname(received, &address, &length) == 0 && address.sa_family == AF_UNIX &&
+                getsockopt(received, SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_STREAM &&
+                fcntl(received, F_SETFD, FD_CLOEXEC) == 0 &&
+                setsockopt(received, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0;
+            if (valid) {
+                *fd = received;
+                memcpy(audit, &tr->msgh_audit, sizeof(tr->msgh_audit));
+            } else close(received);
+        } else valid = 0;
+    }
+    mach_msg_destroy(&m->h);
+    cp_zero(&wire, sizeof(wire));
+    return valid ? 0 : 2;
+}
+
+/* Unlike executable identity / wall-clock birth time, this stays fixed across exec
+   and is not reused when the PID is allocated to a later process. */
+uint64_t cp_process_start(uint32_t pid) {
+    struct rusage_info_v0 usage = {0};
+    if (!pid || pid > INT32_MAX || proc_pid_rusage((int)pid, RUSAGE_INFO_V0, (rusage_info_t *)&usage)) return 0;
+    return usage.ri_proc_start_abstime;
 }

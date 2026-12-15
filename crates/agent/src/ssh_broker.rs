@@ -48,9 +48,9 @@ fn service() -> CString {
     ))
     .unwrap()
 }
-struct ReceivePort(u32);
+pub(crate) struct ReceivePort(pub(crate) u32);
 impl ReceivePort {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let mut p = 0;
         let r = unsafe { cp_mach_allocate(&mut p) };
         if r == 0 {
@@ -62,7 +62,7 @@ impl ReceivePort {
     fn receive(&self, timeout: u32) -> Result<Option<Message>, String> {
         self.receive_bounded(timeout, MAX)
     }
-    fn receive_bounded(&self, timeout: u32, capacity: usize) -> Result<Option<Message>, String> {
+    pub(crate) fn receive_bounded(&self, timeout: u32, capacity: usize) -> Result<Option<Message>, String> {
         let mut data = Zeroizing::new(vec![0; capacity]);
         let (mut length, mut reply) = (0, 0);
         let mut audit = [0; 32];
@@ -100,9 +100,9 @@ impl Drop for ReceivePort {
         unsafe { cp_mach_destroy(self.0) }
     }
 }
-struct SendPort(u32);
+pub(crate) struct SendPort(pub(crate) u32);
 impl SendPort {
-    fn send(&self, reply: u32, data: &[u8]) -> Result<(), String> {
+    pub(crate) fn send(&self, reply: u32, data: &[u8]) -> Result<(), String> {
         if data.len() > MAX {
             return Err("SSH response exceeds the transport limit".into());
         }
@@ -122,10 +122,10 @@ impl Drop for SendPort {
         unsafe { cp_mach_release(self.0) }
     }
 }
-struct Message {
-    data: Zeroizing<Vec<u8>>,
-    audit: [u8; 32],
-    reply: Option<SendPort>,
+pub(crate) struct Message {
+    pub(crate) data: Zeroizing<Vec<u8>>,
+    pub(crate) audit: [u8; 32],
+    pub(crate) reply: Option<SendPort>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]

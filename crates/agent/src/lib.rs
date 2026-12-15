@@ -16,6 +16,8 @@ mod session_guard;
 mod git_identity;
 #[cfg(not(target_os = "android"))]
 mod git_checkout;
+#[cfg(target_os = "macos")]
+mod git_child;
 mod single_writer;
 mod ssh_agent;
 #[cfg(not(target_os = "android"))]
@@ -26,6 +28,8 @@ mod ssh_session;
 mod terminal_connect;
 #[cfg(target_os = "macos")]
 pub mod ssh_broker;
+#[cfg(target_os = "macos")]
+mod trusted_ipc;
 mod vault_session;
 mod vault_bundle;
 mod ovb_rehearsal;

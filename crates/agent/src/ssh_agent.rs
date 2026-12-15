@@ -349,7 +349,7 @@ pub async fn serve_ssh_agent(listener: UnixListener, vault: Arc<Mutex<VaultSessi
 }
 
 #[cfg(not(target_os = "android"))]
-async fn handle_ssh_connection(stream: &mut tokio::net::UnixStream, vault: Arc<Mutex<VaultSession>>, peer: Result<crate::peer_auth::ConnectedPeer>) -> Result<()> {
+async fn handle_ssh_connection(stream: &mut tokio::net::UnixStream, vault: Arc<Mutex<VaultSession>>, peer: Result<()>) -> Result<()> {
     // 身份已在 accept 后同步采样；其他用户或无法确认的进程在读取协议前拒绝。
     let peer = match peer {
         Ok(peer) => peer,
@@ -358,9 +358,18 @@ async fn handle_ssh_connection(stream: &mut tokio::net::UnixStream, vault: Arc<M
             return Ok(());
         }
     };
-    // Git 控制消息在读取前完成签名认证，后续处理器只接收已认证的凭据。
-    let git_helper = crate::peer_auth::authenticated_git_helper(&peer);
-    dispatch_ssh_connection(stream, vault, git_helper).await
+    let _ = peer;
+    // The public agent socket serves ordinary SSH only, never trusted Git control.
+    dispatch_ssh_connection(stream, vault, Ok(None)).await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn serve_trusted_git(
+    stream: &mut tokio::net::UnixStream,
+    vault: Arc<Mutex<VaultSession>>,
+    peer: crate::peer_auth::AuthenticatedGitHelper,
+) -> Result<()> {
+    dispatch_ssh_connection(stream, vault, Ok(Some(peer))).await
 }
 
 #[cfg(not(target_os = "android"))]
@@ -389,7 +398,7 @@ async fn dispatch_ssh_connection(
     if let Some(body) = first.strip_prefix(crate::git_ssh::SELECT_PREFIX) {
         let Some(peer) = git_helper else {
             crate::diagnostics::warn("ssh", "git helper rejected");
-            return Ok(());
+            return crate::git_ssh::helper_outdated_reply(stream).await;
         };
         return crate::git_ssh::serve_selection(stream, vault, peer, body).await;
     }
@@ -400,17 +409,20 @@ async fn dispatch_ssh_connection(
         };
         return crate::git_checkout::serve(stream, vault, peer, body).await;
     }
+    if git_helper.is_some() {
+        return Err(AgentError::Protocol("invalid Git control request".into()));
+    }
     normal_connection(stream, vault, None, Some(first)).await
 }
 
 #[cfg(target_os = "macos")]
-fn same_user_peer(stream: &tokio::net::UnixStream) -> Result<crate::peer_auth::ConnectedPeer> {
+fn same_user_peer(stream: &tokio::net::UnixStream) -> Result<()> {
     use std::os::unix::io::AsRawFd;
-    crate::peer_auth::connected_peer(stream.as_raw_fd())
+    crate::peer_auth::same_socket_user(stream.as_raw_fd())
 }
 
 #[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
-fn same_user_peer(_stream: &tokio::net::UnixStream) -> Result<crate::peer_auth::ConnectedPeer> {
+fn same_user_peer(_stream: &tokio::net::UnixStream) -> Result<()> {
     Err(AgentError::PeerDenied("peer identity cannot be confirmed on this platform".into()))
 }
 
@@ -750,6 +762,11 @@ mod connection_tests {
                 Duration::from_secs(1),
                 dispatch_ssh_connection(&mut server, vault.clone(), authentication),
             ).await.unwrap().unwrap();
+            if request.starts_with(crate::git_ssh::SELECT_PREFIX) {
+                let response = read_message(&mut client, Duration::from_secs(1)).await.unwrap().unwrap();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&response).unwrap(),
+                    serde_json::json!({"error": "helper_outdated"}));
+            }
             drop(server);
             let mut response = [0; 1];
             assert_eq!(client.read(&mut response).await.unwrap(), 0);

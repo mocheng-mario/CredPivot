@@ -3868,7 +3868,7 @@ final class CredPivotPlatform: NSObject {
           DispatchQueue.main.async { result(value) }
         } catch {
           let key = configureAutomaticIdentity ? "ssh.git.identity.automaticFailed" : "ssh.git.configureFailed"
-          let message = (error as NSError).domain == "SSHConfig" ? error.localizedDescription : NativePresentation.tr(key)
+          let message = ["SSHConfig", "IPCHelper"].contains((error as NSError).domain) ? error.localizedDescription : NativePresentation.tr(key)
           DispatchQueue.main.async { result(FlutterError(code: "git_ssh", message: message, details: nil)) }
         }
       }
@@ -4997,6 +4997,35 @@ enum LoginItemRegistrar {
   }
 }
 
+// 安装前检查与 Mach 客户端相同的签名证书条件。运行时仍由 Agent 和助手双向验证。
+private enum IPCHelper {
+  static var signingError: NSError {
+    NSError(domain: "IPCHelper", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: NativePresentation.tr("native.ipc.signingRequired")])
+  }
+
+  static func available(_ name: String) -> Bool {
+    func signer(_ code: SecStaticCode) -> Data? {
+      var info: CFDictionary?
+      guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+            let chain = (info as? [String: Any])?[kSecCodeInfoCertificates as String] as? [SecCertificate],
+            let leaf = chain.first else { return nil }
+      return SecCertificateCopyData(leaf) as Data
+    }
+    var running: SecCode?
+    var app: SecStaticCode?
+    var helper: SecStaticCode?
+    guard Bundle.main.bundleIdentifier == "com.credpivot.macos",
+          let url = Bundle.main.url(forResource: name, withExtension: nil),
+          SecCodeCopySelf([], &running) == errSecSuccess, let running,
+          SecCodeCopyStaticCode(running, [], &app) == errSecSuccess, let app,
+          let certificate = signer(app),
+          SecStaticCodeCreateWithPath(url as CFURL, [], &helper) == errSecSuccess, let helper,
+          SecStaticCodeCheckValidity(helper, [], nil) == errSecSuccess else { return false }
+    return signer(helper) == certificate
+  }
+}
+
 enum ChromeHostInstaller {
   private static let hostName = "com.credpivot.chrome.m0"
   private static var credPivotDir: URL { AppDelegate.dataDirectory }
@@ -5043,6 +5072,7 @@ enum ChromeHostInstaller {
     let extensionDir = extensionDirectoryPath()
     let firefoxId = firefoxExtensionId() ?? ""
     let bundledHost = resolveSourceHostBinary()
+    let signedHost = IPCHelper.available("credpivot-native-host")
     var trustedHostConfigured = false
     var installedHostCurrent = false
     var installedHostDigest = ""
@@ -5063,8 +5093,9 @@ enum ChromeHostInstaller {
       "manifest_exists": FileManager.default.fileExists(atPath: manifestURL.path),
       "installed_host_path": installedHostPath.path,
       "installed_host_exists": FileManager.default.fileExists(atPath: installedHostPath.path),
-      "trusted_host_configured": trustedHostConfigured,
-      "installed_host_current": installedHostCurrent,
+      "trusted_host_configured": signedHost && trustedHostConfigured,
+      "installed_host_current": signedHost && installedHostCurrent,
+      "signing_error": signedHost ? "" : IPCHelper.signingError.localizedDescription,
       "installed_host_sha256": installedHostDigest,
       "manifest_host_matches_installed": false,
       "stored_extension_id": stored,
@@ -5213,6 +5244,7 @@ enum ChromeHostInstaller {
   }
 
   private static func materializeHostBinary() throws -> String {
+    guard IPCHelper.available("credpivot-native-host") else { throw IPCHelper.signingError }
     guard let src = resolveSourceHostBinary() else {
       throw NSError(
         domain: "CredPivot",
@@ -5273,6 +5305,9 @@ enum ChromeHostInstaller {
     let extId = normalizeExtensionId(input)
     guard input.isEmpty || extId.range(of: "^[a-p]{32}$", options: .regularExpression) != nil else {
       return ["ok": false, "message": NativePresentation.tr("native.install.text")]
+    }
+    if !extId.isEmpty && !IPCHelper.available("credpivot-native-host") {
+      return ["ok": false, "message": IPCHelper.signingError.localizedDescription]
     }
     guard LocalVaultUnlock.request(["type": "browser_extension_id", "update": extId]) != nil else {
       return ["ok": false, "message": NativePresentation.tr("native.install.text.item2")]
@@ -5405,6 +5440,24 @@ enum CredPivotGitSsh {
     guard let data = try? Data(contentsOf: record) else { return nil }
     return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
   }
+  private static func helperURL(for binary: Data) -> URL {
+    let digest = SHA256.hash(data: binary).map { String(format: "%02x", $0) }.joined()
+    return directory.appendingPathComponent("git-ssh/" + digest + "/credpivot-git-ssh")
+  }
+  private static func helperCommand(_ path: String) -> String {
+    "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+  private static func installedHelper(_ stored: [String: Any]?, command: String?) -> String? {
+    guard let path = stored?["helper"] as? String, command == (stored?["current"] as? String),
+          command == helperCommand(path),
+          let bundled = Bundle.main.url(forResource: "credpivot-git-ssh", withExtension: nil),
+          let binary = try? Data(contentsOf: bundled) else { return nil }
+    let expected = helperURL(for: binary)
+    guard path == expected.path, expected.resolvingSymlinksInPath().path == path,
+          FileManager.default.isExecutableFile(atPath: path),
+          (try? Data(contentsOf: expected)) == binary else { return nil }
+    return path
+  }
   private static func automaticIdentityRegistered() throws -> Bool {
     let (code, _) = try run(["--fixed-value", "--get-all", "include.path", automaticHookConfig.path])
     guard code == 0 || code == 1 else { throw NSError(domain: "GitSSH", code: 9) }
@@ -5431,9 +5484,8 @@ enum CredPivotGitSsh {
     guard !AppDelegate.isDebugBuild else { throw NSError(domain: "GitSSH", code: 8) }
     lock.lock(); defer { lock.unlock() }
     if enabled {
-      guard let stored = saved(), let helper = stored["helper"] as? String,
-            let effective = try current(), effective == (stored["current"] as? String),
-            FileManager.default.isExecutableFile(atPath: helper) else {
+      guard IPCHelper.available("credpivot-git-ssh") else { throw IPCHelper.signingError }
+      guard let helper = installedHelper(saved(), command: try current()) else {
         throw NSError(domain: "GitSSH", code: 9)
       }
       try writeAutomaticHook(helper: helper)
@@ -5494,10 +5546,13 @@ enum CredPivotGitSsh {
     lock.lock(); defer { lock.unlock() }
     do {
       let value = try current(), stored = saved()
+      // 即使安装副本失效，仍允许撤销托管配置和在启动时刷新助手。
       let enabled = value != nil && value == (stored?["current"] as? String)
+      let signed = IPCHelper.available("credpivot-git-ssh")
+      let available = signed && (!enabled || installedHelper(stored, command: value) != nil)
       return ["enabled": enabled, "current": value ?? "", "backup": stored == nil ? "" : record.path,
               "automatic_identity": try automaticIdentityRegistered(),
-              "helper_available": Bundle.main.path(forResource: "credpivot-git-ssh", ofType: nil) != nil]
+              "helper_available": available, "error": signed ? "" : IPCHelper.signingError.localizedDescription]
     } catch { return ["enabled": false, "error": NativePresentation.tr("ssh.git.configureFailed")] }
   }
   static func configure(enabled: Bool) throws -> [String: Any] {
@@ -5513,15 +5568,17 @@ enum CredPivotGitSsh {
       try FileManager.default.removeItem(at: record)
       return status()
     }
+    guard IPCHelper.available("credpivot-git-ssh") else { throw IPCHelper.signingError }
     guard let bundled = Bundle.main.url(forResource: "credpivot-git-ssh", withExtension: nil) else { throw NSError(domain: "GitSSH", code: 5) }
     try SshIdentityAgentHelper.updateExistingSnippet()
-    let binary = try Data(contentsOf: bundled), digest = SHA256.hash(data: binary).map { String(format: "%02x", $0) }.joined()
-    let destination = directory.appendingPathComponent("git-ssh/" + digest, isDirectory: true)
+    let binary = try Data(contentsOf: bundled)
+    let helper = helperURL(for: binary)
+    let destination = helper.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let helper = destination.appendingPathComponent("credpivot-git-ssh")
+    guard helper.resolvingSymlinksInPath().path == helper.path else { throw NSError(domain: "GitSSH", code: 5) }
     if (try? Data(contentsOf: helper)) != binary { try binary.write(to: helper, options: .atomic) }
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
-    let command = "'" + helper.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    let command = helperCommand(helper.path)
     let managed = actual != nil && actual == (stored?["current"] as? String)
     var next: [String: Any] = ["current": command, "helper": helper.path]
     if let previous = managed ? stored?["previous"] as? String : actual { next["previous"] = previous }

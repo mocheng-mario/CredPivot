@@ -9,7 +9,7 @@ use sha2::{Digest,Sha256};
 use std::os::unix::fs::MetadataExt;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::OsString, path::{Path, PathBuf}};
 use std::{process::{Command, Stdio},sync::Arc,time::{Duration,Instant,SystemTime}};
-use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{UnixListener,UnixStream},sync::{Mutex,oneshot}};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::UnixStream,sync::{Mutex,oneshot}};
 
 pub(crate) const SELECT_PREFIX: &[u8]=b"\x1bcredpivot-git-select\0";
 const KEY_MISSING: &str = "key_missing";
@@ -1314,7 +1314,8 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
     let nonce=uuid::Uuid::new_v4().simple().to_string();
     let path=directory.join(&nonce[..12]);
     if path.as_os_str().len()>=104 { return Err(failure()); }
-    let listener=UnixListener::bind(&path)?;
+    #[cfg(not(target_os = "macos"))]
+    let listener=tokio::net::UnixListener::bind(&path)?;
     let result=async {
         let (public, binding, enforced)={
             let mut v=vault.lock().await;
@@ -1367,6 +1368,16 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
         tokio::time::timeout(Duration::from_secs(10),stream.read_exact(&mut child)).await.map_err(|_|failure())??;
         let child=u32::from_be_bytes(child);
         if child==0 { return Err(failure()); }
+        #[cfg(target_os = "macos")]
+        let lease = {
+            let mut started = [0; 8];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut started)).await.map_err(|_|failure())??;
+            let lease = crate::git_child::Lease::bind(&path, child, u64::from_be_bytes(started))?;
+            tokio::time::timeout(Duration::from_secs(10), stream.write_all(&[1])).await.map_err(|_|failure())??;
+            lease
+        };
+        #[cfg(target_os = "macos")]
+        let listener = &lease.listener;
         let mut connections=tokio::task::JoinSet::new();
         let succeeded = {
             let completion = async {
@@ -1377,8 +1388,10 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
             loop { tokio::select! {
                 completed=&mut completion=>break completed.unwrap_or(false),
                 accepted=listener.accept()=>{ let (socket,_)=accepted?;
-                    let cred = socket.peer_cred().ok();
-                    let same_child = cred.as_ref().is_some_and(|cred|
+                    #[cfg(target_os = "macos")]
+                    let same_child = lease.accepts(&socket);
+                    #[cfg(not(target_os = "macos"))]
+                    let same_child = socket.peer_cred().is_ok_and(|cred|
                         cred.uid() == unsafe { libc::getuid() } && cred.pid().map(|pid| pid as u32) == Some(child));
                     if !same_child { continue; }
                     let vault=vault.clone(); let key=key_id.clone(); let scope=nonce.clone(); let git=git.clone();
@@ -1507,11 +1520,17 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
         }
         Ok(())
     }.await;
-    drop(listener); let _=std::fs::remove_file(path); result
+    #[cfg(not(target_os = "macos"))]
+    { drop(listener); let _=std::fs::remove_file(path); }
+    result
 }
 
 /// 独立的 Git SSH 适配程序入口；只转交参数与公钥引用，不导出私钥。
 pub fn run_adapter() -> std::result::Result<i32,String> {
+    #[cfg(target_os = "macos")]
+    if let Some(result) = crate::git_child::run_if_requested() {
+        return result.map(|_| 0).map_err(|_| "CredPivot SSH 启动未获确认或已取消。".into());
+    }
     if std::env::args_os().nth(1).is_some_and(|argument| argument == "--post-checkout") {
         git_checkout::run_checkout_hook();
         return Ok(0);
@@ -2047,6 +2066,11 @@ fn ssh_auth_arguments(agent: &str) -> Result<Vec<OsString>> {
     Ok(options.into_iter().flat_map(|option| [OsString::from("-o"), option.into()]).collect())
 }
 
+#[cfg(target_os = "macos")]
+type SshChild = crate::git_child::GatedChild;
+#[cfg(not(target_os = "macos"))]
+type SshChild = std::process::Child;
+
 /// 配置解析、身份来源检查和临时文件校验全部在申请 Agent 授权之前完成。
 struct PreparedSshTransport {
     _session: tempfile::TempDir,
@@ -2170,7 +2194,7 @@ impl PreparedSshTransport {
         Ok(Self { _session: session, identity_file, configured_key, arguments: connection_args })
     }
 
-    fn spawn(&self, key_id: uuid::Uuid, public: &str, lease: &str) -> std::result::Result<std::process::Child, Box<dyn std::error::Error>> {
+    fn spawn(&self, key_id: uuid::Uuid, public: &str, lease: &str) -> std::result::Result<SshChild, Box<dyn std::error::Error>> {
         if self.configured_key.is_some_and(|configured| configured != key_id) { return Err(failure().into()); }
         ssh_agent::public_blob(public)?;
         std::fs::write(&self.identity_file, public)?;
@@ -2180,7 +2204,9 @@ impl PreparedSshTransport {
         let mut ssh = {
             // sandbox-exec 以 exec 启动 SSH，PID 保持不变；只有该 PID 能使用本次 lease。
             let lease = Path::new(lease);
-            let canonical = lease.canonicalize()?;
+            // The socket must not exist until this child has registered its lifetime.
+            let canonical = lease.parent().ok_or_else(failure)?.canonicalize()?
+                .join(lease.file_name().ok_or_else(failure)?);
             let mut ssh = sandboxed_command(Path::new("/usr/bin/ssh"), &[lease, &canonical]);
             ssh.env(SYSTEM_SSH_ENV, "1");
             if std::env::var_os("SSH_AUTH_SOCK").is_some_and(|path| is_credpivot_socket(Path::new(&path))) {
@@ -2188,7 +2214,11 @@ impl PreparedSshTransport {
             }
             ssh
         };
-        let child = ssh.args(ssh_auth_arguments(lease)?).args(&self.arguments).spawn()?;
+        ssh.args(ssh_auth_arguments(lease)?).args(&self.arguments);
+        #[cfg(target_os = "macos")]
+        let child = crate::git_child::GatedChild::spawn(&ssh)?;
+        #[cfg(not(target_os = "macos"))]
+        let child = ssh.spawn()?;
         Ok(child)
     }
 }
@@ -2324,8 +2354,11 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
         _ => return Err("unsupported Git operation".into()),
     };
     let transport = PreparedSshTransport::prepare(&original_args, &args, index, &config, &target, &runtime)?;
-    let socket = runtime.join("ssh.sock");
-    let Ok(mut control) = std::os::unix::net::UnixStream::connect(&socket) else {
+    #[cfg(target_os = "macos")]
+    let connection = crate::trusted_ipc::connect();
+    #[cfg(not(target_os = "macos"))]
+    let connection = std::os::unix::net::UnixStream::connect(runtime.join("ssh.sock"));
+    let Ok(mut control) = connection else {
         eprintln!("请先打开 CredPivot 后重试");
         return Ok(1);
     };
@@ -2382,7 +2415,19 @@ fn adapter() -> std::result::Result<i32,Box<dyn std::error::Error>> {
     let public = response["public"].as_str().ok_or("public key missing")?;
     let lease = response["socket"].as_str().ok_or("socket missing")?;
     let mut child = transport.spawn(key_id, public, lease)?;
-    if let Err(error)=control.write_all(&child.id().to_be_bytes()) { let _=child.kill(); let _=child.wait(); return Err(error.into()); }
+    let registered = (|| -> std::io::Result<()> {
+        control.write_all(&child.id().to_be_bytes())?;
+        #[cfg(target_os = "macos")]
+        {
+            control.write_all(&child.started().to_be_bytes())?;
+            let mut ready = [0];
+            control.read_exact(&mut ready)?;
+            if ready != [1] { return Err(std::io::Error::other("SSH lease rejected")); }
+            child.release()?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = registered { let _=child.kill(); let _=child.wait(); return Err(error.into()); }
     let status=child.wait()?;
     let code = status.code().unwrap_or(1);
     let sent = control.write_all(&(code as u32).to_be_bytes());

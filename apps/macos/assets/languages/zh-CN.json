@@ -6237,6 +6237,13 @@
         "CredPivotPlatform.swift"
       ]
     },
+    "native.ipc.signingRequired": {
+      "source": "当前构建无法启用此接入。请使用同一证书签名的 Release 版 App 和配套助手。",
+      "translation": "当前构建无法启用此接入。请使用同一证书签名的 Release 版 App 和配套助手。",
+      "description": "浏览器或 Git SSH 助手签名检查失败时的提示。",
+      "placeholders": {},
+      "locations": ["CredPivotPlatform.swift"]
+    },
     "native.debug.sharedIntegration": {
       "source": "请在 Release 版配置浏览器扩展、Git SSH 和系统 SSH Agent 接入。",
       "translation": "请在 Release 版配置浏览器扩展、Git SSH 和系统 SSH Agent 接入。",
@@ -21080,6 +21087,13 @@
         "git_ssh.rs",
         "CredPivotPlatform.swift"
       ]
+    },
+    "ssh.git.helperUnavailable": {
+      "source": "Git 仍由 CredPivot 管理，但当前助手不可用。请检查应用签名，或关闭后重新启用 Git 接入。",
+      "translation": "Git 仍由 CredPivot 管理，但当前助手不可用。请检查应用签名，或关闭后重新启用 Git 接入。",
+      "description": "Git 仍指向失效的助手，可关闭接入恢复原配置",
+      "placeholders": {},
+      "locations": ["ssh_git_ui.dart"]
     },
     "ssh.git.enabled": {
       "source": "Git 接入已启用",
