@@ -280,7 +280,10 @@ class PasskeyActivity : Activity() {
                                 }
                             }
                             .setNegativeButton(android.R.string.cancel, null)
-                            .show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                            .create().apply {
+                                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                                show()
+                            }
                     }
                 }, 8))
             }
@@ -405,7 +408,10 @@ class PasskeyActivity : Activity() {
                 if (selectionGeneration == generation && selectedPartition == partition) {
                     authenticate { finishSelection("", linkedLoginId, selectedPartition, selectionGeneration) }
                 }
-            }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }.create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                show()
+            }
     }
 
     private fun finishSelection(credential: String, linkedLoginId: String, selectedPartition: String, selectionGeneration: Int) {

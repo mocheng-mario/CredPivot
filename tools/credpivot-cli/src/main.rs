@@ -217,10 +217,8 @@ fn cmd_export_ovb(vault_dir: &PathBuf, output: &PathBuf) -> i32 {
 fn cmd_recover(ovb: &PathBuf, target_dir: &PathBuf, recovery: bool) -> i32 {
     let data = credpivot_core::read_ovb_file(ovb).expect("read ovb");
     if recovery {
-        let display = rpassword::prompt_password("恢复密钥: ").expect("tty");
-        let bytes = parse_recovery_display(display.trim()).expect("recovery key");
-        let mut secret = [0u8; 32];
-        secret.copy_from_slice(&bytes);
+        let display = zeroize::Zeroizing::new(rpassword::prompt_password("恢复密钥: ").expect("tty"));
+        let secret = parse_recovery_display(&display).expect("recovery key");
         recover_ovb_to_dir(&data, target_dir, RecoveryUnlock::RecoverySecret(secret)).expect("recover");
     } else {
         let pw = rpassword::prompt_password("主密码: ").expect("tty");

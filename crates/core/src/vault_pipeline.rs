@@ -1,6 +1,5 @@
 use crate::atomic_config::{read_vault_json, write_vault_json_atomic};
 use crate::cpvc1::CpvcConfig;
-use crate::crypto::VMK_LEN;
 use crate::error::{CoreError, Result};
 use crate::key_slot::{KeySlot, SlotType};
 use crate::local_db;
@@ -123,7 +122,7 @@ pub fn export_ovb_from_dir(dir: &Path, master_password: &str) -> Result<Vec<u8>>
 
 pub enum RecoveryUnlock {
     MasterPassword(String),
-    RecoverySecret([u8; 32]),
+    RecoverySecret(Zeroizing<[u8; 32]>),
 }
 
 impl Drop for RecoveryUnlock {
@@ -140,7 +139,7 @@ pub fn seal_ovb_settings(vmk: &[u8; 32], ovb: &[u8], settings: &[u8]) -> Result<
     use crate::crypto::{aes_gcm_encrypt, hkdf_sha256, random_bytes, NONCE_LEN};
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(ovb);
-    let key = Zeroizing::new(hkdf_sha256(&digest, vmk, b"credpivot/bundle-settings/v2")?);
+    let key = hkdf_sha256(&digest, vmk, b"credpivot/bundle-settings/v2")?;
     let nonce: [u8; NONCE_LEN] = random_bytes(NONCE_LEN).try_into().unwrap();
     let mut sealed = nonce.to_vec();
     sealed.extend_from_slice(&aes_gcm_encrypt(&key, &nonce, &digest, settings)?);
@@ -154,7 +153,7 @@ pub fn open_ovb_settings(ovb: &[u8], unlock: &RecoveryUnlock, sealed: &[u8]) -> 
     let header = crate::parse_ovb_header(ovb)?;
     let vmk = unlock_vmk_from_ovb_slots(&header.slots, &header.vault_id, unlock)?;
     let digest = Sha256::digest(ovb);
-    let key = Zeroizing::new(hkdf_sha256(&digest, &*vmk, b"credpivot/bundle-settings/v2")?);
+    let key = hkdf_sha256(&digest, &*vmk, b"credpivot/bundle-settings/v2")?;
     let (nonce, data) = sealed.split_at(NONCE_LEN);
     Ok(Zeroizing::new(aes_gcm_decrypt(&key, nonce.try_into().unwrap(), &digest, data)?))
 }
@@ -179,7 +178,7 @@ fn unlock_vmk_from_ovb_slots(
                 .iter()
                 .find(|s| s.slot_type == SlotType::RecoveryKey)
                 .ok_or_else(|| CoreError::format("no recovery slot in ovb"))?;
-            slot.unwrap_vmk(&vault_id_str, format_major, secret)
+            slot.unwrap_vmk(&vault_id_str, format_major, secret.as_ref())
         }
     }
 }
@@ -306,11 +305,9 @@ pub fn security_rebuild_in_dir(
     let cfg = read_vault_json(dir)?;
     let old_vmk = cfg.unlock_master(master_password)?;
     cfg.verify_mac(&*old_vmk)?;
-    let recovery_secret = crate::recovery_key::parse_display(recovery_key_display.trim())?;
-    let mut old_rec_arr = [0u8; VMK_LEN];
-    old_rec_arr.copy_from_slice(&recovery_secret);
+    let old_rec_arr = crate::recovery_key::parse_display(recovery_key_display)?;
     let via_recovery = cfg.unlock_recovery(&old_rec_arr)?;
-    if via_recovery.as_ref() != old_vmk.as_ref() {
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(via_recovery.as_ref(), old_vmk.as_ref())) {
         return Err(CoreError::Auth);
     }
     // 验证两种材料后才能写恢复点；失败的认证不能裁剪已有历史。
@@ -327,12 +324,9 @@ pub fn security_rebuild_in_dir(
     ensure_empty_target(&staging)?;
     clone_vault_to_empty_dir(dir, &staging, &old_vmk)?;
 
-    let mut new_vmk_arr = [0u8; VMK_LEN];
-    new_vmk_arr.copy_from_slice(&crate::crypto::random_bytes(VMK_LEN));
-    let new_vmk = Zeroizing::new(new_vmk_arr);
-    let (new_recovery_secret, new_recovery_display) = crate::recovery_key::generate();
-    let mut new_rec_arr = [0u8; VMK_LEN];
-    new_rec_arr.copy_from_slice(&new_recovery_secret);
+    let new_vmk = crate::crypto::random_secret();
+    let (new_rec_arr, new_recovery_display) = crate::recovery_key::generate();
+    let mut new_recovery_display = Zeroizing::new(new_recovery_display);
 
     let vault_uuid = Uuid::parse_str(&cfg.vault_id).map_err(|_| CoreError::format("vault_id"))?;
     local_db::rekey_database(&staging, &old_vmk, &new_vmk, &vault_uuid)?;
@@ -395,7 +389,7 @@ pub fn security_rebuild_in_dir(
     if fs::File::open(parent).and_then(|file| file.sync_all()).is_ok() {
         let _ = fs::remove_dir_all(&staging);
     }
-    Ok(new_recovery_display)
+    Ok(std::mem::take(&mut *new_recovery_display))
 }
 
 fn preserve_local_history(source: &Path, target: &Path) -> Result<()> {
@@ -548,8 +542,7 @@ pub fn reset_recovery_key_in_dir(dir: &Path, password: &str, old_key: &str) -> R
     let vmk = config.unlock_master(password)?;
     config.verify_mac(&vmk)?;
     let old_secret = crate::parse_recovery_display(old_key.trim())?;
-    let old_secret: [u8; VMK_LEN] = old_secret.try_into().map_err(|_| CoreError::BadSecret)?;
-    if config.unlock_recovery(&old_secret)?.as_ref() != vmk.as_ref() { return Err(CoreError::Auth); }
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(config.unlock_recovery(&old_secret)?.as_ref(), vmk.as_ref())) { return Err(CoreError::Auth); }
     let conn = local_db::open_database(dir, &vmk)?;
     // 当前同步协议只允许主密码槽变化，不能静默替换已绑定远端的恢复槽。
     if crate::sync::binding(&conn)?.is_some() {
@@ -557,14 +550,14 @@ pub fn reset_recovery_key_in_dir(dir: &Path, password: &str, old_key: &str) -> R
     }
     crate::create_restore_point_for_risky_op(dir, &vmk, &conn)?;
     let (secret, display) = crate::generate_recovery_key();
-    let secret: [u8; VMK_LEN] = secret.try_into().map_err(|_| CoreError::BadSecret)?;
+    let mut display = Zeroizing::new(display);
     let slot = KeySlot::create_recovery(&config.vault_id, config.format_major, &secret, &vmk)?;
     config.key_slots.retain(|s| s.slot_type != SlotType::RecoveryKey);
     config.key_slots.push(slot);
     config.control_id = Uuid::new_v4().to_string();
     config.control_revision = config.control_revision.checked_add(1).ok_or_else(|| CoreError::format("control revision overflow"))?;
     config.sign(&vmk)?;
-    if config.unlock_recovery(&secret)?.as_ref() != vmk.as_ref() { return Err(CoreError::Auth); }
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(config.unlock_recovery(&secret)?.as_ref(), vmk.as_ref())) { return Err(CoreError::Auth); }
     // 写入失败时只会丢失验证时间，不会误报旧码仍可恢复新配置。
     conn.execute("DELETE FROM vault_settings WHERE key IN (?1,?2,?3)", rusqlite::params![
         crate::backup_status::KEY_RECOVERY_KEY_OK,
@@ -586,5 +579,5 @@ pub fn reset_recovery_key_in_dir(dir: &Path, password: &str, old_key: &str) -> R
             return Err(error);
         }
     }
-    Ok(display)
+    Ok(std::mem::take(&mut *display))
 }

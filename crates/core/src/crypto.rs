@@ -37,32 +37,42 @@ pub fn derive_master_kek(password: &[u8], salt: &[u8], memory_kib: u32, iteratio
     Ok(out)
 }
 
-pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<[u8; 32]> {
-    let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
-    let mut okm = [0u8; 32];
-    hk.expand(info, &mut okm)
+/// Fill secret storage directly rather than leaving an unprotected Vec/array copy.
+pub fn random_secret() -> Zeroizing<[u8; VMK_LEN]> {
+    let mut secret = Zeroizing::new([0u8; VMK_LEN]);
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), secret.as_mut());
+    secret
+}
+
+fn expand_hkdf<const N: usize>(hk: &Hkdf<Sha256>, info: &[u8]) -> Result<Zeroizing<[u8; N]>> {
+    let mut okm = Zeroizing::new([0u8; N]);
+    hk.expand(info, okm.as_mut())
         .map_err(|_| CoreError::format("hkdf expand failed"))?;
     Ok(okm)
 }
 
-pub fn derive_sqlcipher_key(vmk: &[u8; 32], vault_id_bytes: &[u8]) -> [u8; 32] {
-    hkdf_sha256(vault_id_bytes, vmk, b"credpivot/local-db/v1").unwrap_or([0u8; 32])
+pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    expand_hkdf(&Hkdf::<Sha256>::new(Some(salt), ikm), info)
 }
 
-pub fn derive_config_mac_key(vmk: &[u8; 32], vault_id_bytes: &[u8]) -> [u8; 32] {
-    hkdf_sha256(vault_id_bytes, vmk, b"credpivot/config-mac/v1").unwrap_or([0u8; 32])
+pub fn derive_sqlcipher_key(vmk: &[u8; 32], vault_id_bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    hkdf_sha256(vault_id_bytes, vmk, b"credpivot/local-db/v1")
 }
 
-pub fn derive_ovb_snapshot_key(vmk: &[u8; 32], vault_id_bytes: &[u8], archive_id: &[u8; 32]) -> [u8; 32] {
+pub fn derive_config_mac_key(vmk: &[u8; 32], vault_id_bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    hkdf_sha256(vault_id_bytes, vmk, b"credpivot/config-mac/v1")
+}
+
+pub fn derive_ovb_snapshot_key(vmk: &[u8; 32], vault_id_bytes: &[u8], archive_id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
     let mut info = Vec::from(b"credpivot/ovb-snapshot/v1");
     info.extend_from_slice(archive_id);
-    hkdf_sha256(vault_id_bytes, vmk, &info).unwrap_or([0u8; 32])
+    hkdf_sha256(vault_id_bytes, vmk, &info)
 }
 
-pub fn derive_recovery_kek(recovery_secret: &[u8; 32], salt: &[u8], vault_id_bytes: &[u8]) -> [u8; 32] {
+pub fn derive_recovery_kek(recovery_secret: &[u8; 32], salt: &[u8], vault_id_bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     let mut info = Vec::from(b"credpivot/recovery-kek/v1");
     info.extend_from_slice(vault_id_bytes);
-    hkdf_sha256(salt, recovery_secret, &info).unwrap_or([0u8; 32])
+    hkdf_sha256(salt, recovery_secret, &info)
 }
 
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -95,4 +105,48 @@ pub fn wrap_vmk_slot_aad(prefix: &str, vault_id: &str, slot_id: &str, slot_type:
     aad.extend_from_slice(slot_type.as_bytes());
     aad.push(format_major);
     aad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hkdf_matches_rfc5869_case_one_prefix() {
+        let salt: Vec<u8> = (0x00..=0x0c).collect();
+        let info: Vec<u8> = (0xf0..=0xf9).collect();
+        let key = hkdf_sha256(&salt, &[0x0b; 22], &info).unwrap();
+        assert_eq!(hex::encode(key.as_ref()),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf");
+    }
+
+    #[test]
+    fn hkdf_failure_is_an_error_not_a_zero_key() {
+        let hk = Hkdf::<Sha256>::new(None, b"synthetic input");
+        assert!(expand_hkdf::<{ 255 * 32 + 1 }>(&hk, b"test").is_err());
+    }
+
+    #[test]
+    fn derivation_domains_and_input_order_remain_compatible() {
+        let vmk = [0x42; 32];
+        let vault_id = [0x21; 16];
+        let archive_id = [0x63; 32];
+        let salt = [0x84; 32];
+        let cases = [
+            (derive_sqlcipher_key(&vmk, &vault_id).unwrap(), vault_id.as_slice(), b"credpivot/local-db/v1".to_vec()),
+            (derive_config_mac_key(&vmk, &vault_id).unwrap(), vault_id.as_slice(), b"credpivot/config-mac/v1".to_vec()),
+            (derive_ovb_snapshot_key(&vmk, &vault_id, &archive_id).unwrap(), vault_id.as_slice(),
+                [b"credpivot/ovb-snapshot/v1".as_slice(), &archive_id].concat()),
+            (derive_recovery_kek(&vmk, &salt, &vault_id).unwrap(), salt.as_slice(),
+                [b"credpivot/recovery-kek/v1".as_slice(), &vault_id].concat()),
+        ];
+        for (key, salt, info) in &cases {
+            let mut reference = Zeroizing::new([0u8; 32]);
+            Hkdf::<Sha256>::new(Some(salt), &vmk).expand(info, reference.as_mut()).unwrap();
+            assert_eq!(key.as_ref(), reference.as_ref());
+        }
+        for (index, (key, _, _)) in cases.iter().enumerate() {
+            for (other, _, _) in &cases[index + 1..] { assert_ne!(key.as_ref(), other.as_ref()); }
+        }
+    }
 }

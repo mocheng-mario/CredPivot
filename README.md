@@ -29,6 +29,8 @@ macOS、CLI 和浏览器扩展打包时生成 `.sha256`。在产物所在目录�
 
 App 版本见 `apps/macos/pubspec.yaml`，Rust Agent、Native Host 与 CLI 的包版本见根目录 `Cargo.toml`，Chrome 和 Firefox 的扩展版本见各自的 `manifest.json`。App 诊断页展示实际运行的版本、构建标识、协议、Schema 和 Native Host 安装状态。插件弹窗显示浏览器加载的插件及本机组件版本，并在需要时提供更新步骤。升级采用手动替换。
 
+版本按受影响组件递增，不要求 App、Rust 和扩展版本数值相等。Android FFI 使用 `apps/macos/android/rust/Cargo.toml` 的独立包版本，Agent/Core 来自本仓库路径依赖；共享 Rust 改动须更新两个 Cargo 工作区的版本与锁文件，并递增共享 App 版本及构建号。仅修改插件测试、不改变扩展产物时，不递增扩展版本。
+
 ## 开始使用与备份
 
 创建保险库时设置自己的主密码并离线保存恢复密钥；没有内置演示密码。按策略使用主密码或本机身份验证解锁。
@@ -53,7 +55,7 @@ WebDAV 接入应先测试，再选择远端、本地或合并策略并核对预�
 
 ## 从源码构建
 
-需要 Rust stable、Flutter macOS SDK 与 Xcode，依赖由开发者预先安装。
+需要 Rust stable、Flutter macOS SDK 与 Xcode，依赖由开发者预先安装。本地源码门禁另需 Node.js 和 JDK；已固定的工具版本见 `mise.toml`。
 
 ```bash
 make release-check  # 离线源码门禁；签名产物和真机检查另做

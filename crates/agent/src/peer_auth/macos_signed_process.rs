@@ -12,11 +12,13 @@ extern "C" {
     fn CFDictionaryCreate(allocator: Ref, keys: *const Ref, values: *const Ref, count: isize,
                           key_callbacks: Ref, value_callbacks: Ref) -> Ref;
     fn CFStringCreateWithCString(allocator: Ref, value: *const c_char, encoding: u32) -> Ref;
+    fn CFDataCreate(allocator: Ref, bytes: *const u8, length: isize) -> Ref;
 }
 
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     static kSecGuestAttributePid: Ref;
+    static kSecGuestAttributeAudit: Ref;
     fn SecCodeCopyGuestWithAttributes(host: Ref, attributes: Ref, flags: u32, guest: Out) -> i32;
     fn SecRequirementCreateWithString(text: Ref, flags: u32, result: Out) -> i32;
     fn SecCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
@@ -43,6 +45,26 @@ impl Drop for Owned {
 
 pub(super) fn matches(pid: u32, requirement: &str) -> bool {
     lookup(pid, requirement).unwrap_or(false)
+}
+
+/// 用连接开始时取到的 audit token 校验代码身份，避免之后再按 PID 重新查找进程。
+pub(super) fn matches_audit(token: &[u8; 32], requirement: &str) -> bool {
+    lookup_audit(token, requirement).unwrap_or(false)
+}
+
+fn lookup_audit(token: &[u8; 32], requirement: &str) -> Option<bool> {
+    let source = CString::new(requirement).ok()?;
+    unsafe {
+        let data = Owned::nonnull(CFDataCreate(ptr::null(), token.as_ptr(), token.len() as isize))?;
+        let key = kSecGuestAttributeAudit;
+        let attrs = Owned::nonnull(CFDictionaryCreate(ptr::null(), &key, &data.0, 1,
+            ptr::null(), ptr::null()))?;
+        let guest = Owned::copied(|out| SecCodeCopyGuestWithAttributes(ptr::null(), attrs.0, 0, out))?;
+        let text = Owned::nonnull(CFStringCreateWithCString(ptr::null(), source.as_ptr(),
+            0x08000100))?;
+        let req = Owned::copied(|out| SecRequirementCreateWithString(text.0, 0, out))?;
+        Some(SecCodeCheckValidity(guest.0, 0, req.0) == 0)
+    }
 }
 
 fn lookup(pid: u32, requirement: &str) -> Option<bool> {

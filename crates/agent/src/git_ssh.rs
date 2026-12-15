@@ -1242,18 +1242,23 @@ async fn choose(stream: &mut UnixStream, vault: &Arc<Mutex<VaultSession>>, targe
 
 async fn selection_reply(stream: &mut UnixStream, payload: Value) -> Result<()> {
     let reply = serde_json::to_vec(&payload).map_err(|_| failure())?;
-    stream.write_all(&(reply.len() as u32).to_be_bytes()).await?;
-    stream.write_all(&reply).await?;
-    Ok(())
+    let write = async {
+        stream.write_all(&(reply.len() as u32).to_be_bytes()).await?;
+        stream.write_all(&reply).await?;
+        Ok::<(), AgentError>(())
+    };
+    match tokio::time::timeout(Duration::from_secs(10), write).await {
+        Ok(result) => result,
+        Err(_) => Err(failure()),
+    }
 }
 
-pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<VaultSession>>, pid: Option<u32>, body: &[u8]) -> Result<()> {
-    let pid = pid.ok_or_else(failure)?;
-    match crate::peer_auth::authorize_git_ssh_peer(pid) {
-        Ok(()) => {}
-        Err(AgentError::PeerDenied(_)) => return selection_reply(stream, json!({"error": HELPER_OUTDATED})).await,
-        Err(error) => return Err(error),
-    }
+pub(crate) async fn helper_outdated_reply(stream: &mut UnixStream) -> Result<()> {
+    selection_reply(stream, json!({"error": HELPER_OUTDATED})).await
+}
+
+pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<VaultSession>>, peer: crate::peer_auth::AuthenticatedGitHelper, body: &[u8]) -> Result<()> {
+    let pid = peer.pid();
     if body.len()>16384 { return Err(failure()); }
     let request: Value = serde_json::from_slice(body).map_err(|_|failure())?;
     let auto = request["allow_automatic_identity"] == true && git_checkout::enabled();
@@ -1372,7 +1377,10 @@ pub(crate) async fn serve_selection(stream: &mut UnixStream, vault: Arc<Mutex<Va
             loop { tokio::select! {
                 completed=&mut completion=>break completed.unwrap_or(false),
                 accepted=listener.accept()=>{ let (socket,_)=accepted?;
-                    if socket.peer_cred().ok().and_then(|v|v.pid()).map(|v|v as u32)!=Some(child) { continue; }
+                    let cred = socket.peer_cred().ok();
+                    let same_child = cred.as_ref().is_some_and(|cred|
+                        cred.uid() == unsafe { libc::getuid() } && cred.pid().map(|pid| pid as u32) == Some(child));
+                    if !same_child { continue; }
                     let vault=vault.clone(); let key=key_id.clone(); let scope=nonce.clone(); let git=git.clone();
                     connections.spawn(async move { let _=ssh_agent::selected_connection(socket,vault,key,scope,git).await; }); },
                 _=connections.join_next(), if !connections.is_empty()=>{},

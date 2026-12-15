@@ -528,7 +528,13 @@ pub fn security_summary(conn: &Connection) -> Result<SecuritySummary> {
     })
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+impl std::fmt::Debug for SshKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SshKeyRecord([REDACTED])")
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
 pub struct SshKeyRecord {
     pub id: String,
     pub item_id: String,
@@ -707,7 +713,13 @@ pub struct TotpListRow {
     pub pending_rule_count: usize,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+impl std::fmt::Debug for TotpRevealRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TotpRevealRow([REDACTED])")
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
 pub struct TotpRevealRow {
     pub issuer: String,
     pub account: String,
@@ -1027,7 +1039,13 @@ pub fn insert_totp_row(
         .ok_or_else(|| CoreError::format("totp not found after insert"))
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+impl std::fmt::Debug for RecoveryCodeRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecoveryCodeRow([REDACTED])")
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryCodeRow {
     pub id: String,
     pub item_id: String,

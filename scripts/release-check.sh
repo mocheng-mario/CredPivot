@@ -36,7 +36,7 @@ step() {
 tools_ready() {
   [[ "$(uname -s)" == Darwin ]] || { echo "请在 macOS 上运行本地发布门禁。" >&2; return 1; }
   local tool
-  for tool in "$cargo" "$javac" "$java"; do
+  for tool in "$cargo" "$javac" "$java" node; do
     command -v "$tool" >/dev/null || { printf '缺少已安装的工具：%s\n' "$tool" >&2; return 1; }
   done
 }
@@ -76,4 +76,9 @@ step "macOS AskPass 副本匹配" rust_tests -p credpivot-agent --lib askpass_di
 step "OVB 导出和双凭据恢复" rust_tests -p credpivot-core --test ovb_export_import_e2e
 step "OVB 隔离演练、取消和清理" rust_tests -p credpivot-agent --lib rehearsal
 step "演练期间的实际锁库" rust_tests -p credpivot-ffi --lib lock_reaches_the_vault_while_a_rehearsal_owns_a_worker
+step "候选密码确认与过期修订冲突" rust_tests -p credpivot-core --test m2_features
+step "加密和恢复码安全回归" rust_tests -p credpivot-core --lib
+step "敏感 Debug 脱敏" rust_tests -p credpivot-core --lib sensitive_debug_tests
+step "FFI 异常边界、JSON 和协议脱敏" rust_tests -p credpivot-ffi --lib security_tests
+step "插件 Native 连接和 Android 安全对话框源码顺序" node --experimental-vm-modules --test tests/chrome_native_connection.test.mjs tests/android_secure_dialogs.test.mjs
 step "Android 文档边界、慢读取取消和查询时限" android_streams

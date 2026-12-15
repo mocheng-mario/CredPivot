@@ -52,7 +52,7 @@ async fn locked_vault_rejects_sensitive_agent_ops() {
                 linked_passkey_ids: None,
                 partition_id: String::new(),
             },
-            RequestPeerContext { from_app: true, ..Default::default() },
+            RequestPeerContext::app(),
         )
         .await,
     );
@@ -66,7 +66,7 @@ async fn unlock_then_save_then_lock_blocks_again() {
         AgentRequest::VaultCreate {
             password: "test-vault-pass".into(),
         },
-        RequestPeerContext { from_app: true, ..Default::default() },
+        RequestPeerContext::app(),
     )
     .await;
     assert!(matches!(create, AgentResponse::Ok { .. }));
@@ -89,7 +89,7 @@ async fn unlock_then_save_then_lock_blocks_again() {
             linked_passkey_ids: None,
                 partition_id: String::new(),
         },
-        RequestPeerContext { from_app: true, ..Default::default() },
+        RequestPeerContext::app(),
     )
     .await;
     assert!(matches!(save, AgentResponse::Ok { .. }));
@@ -97,7 +97,7 @@ async fn unlock_then_save_then_lock_blocks_again() {
     let lock = handle_request(
         &mut st,
         AgentRequest::Lock,
-        RequestPeerContext { from_app: true, ..Default::default() },
+        RequestPeerContext::app(),
     )
     .await;
     assert!(matches!(lock, AgentResponse::Ok { .. }));
@@ -121,7 +121,7 @@ async fn unlock_then_save_then_lock_blocks_again() {
                 linked_passkey_ids: None,
                 partition_id: String::new(),
             },
-            RequestPeerContext { from_app: true, ..Default::default() },
+            RequestPeerContext::app(),
         )
         .await,
     );
@@ -133,7 +133,7 @@ async fn status_reports_locked_without_unlock() {
     let resp = handle_request(
         &mut st,
         AgentRequest::Status,
-        RequestPeerContext { from_app: true, ..Default::default() },
+        RequestPeerContext::app(),
     )
     .await;
     let AgentResponse::Ok { payload, .. } = resp else {

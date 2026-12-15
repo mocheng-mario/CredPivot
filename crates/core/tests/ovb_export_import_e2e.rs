@@ -35,8 +35,8 @@ fn export_file_recover_after_password_change() {
     cfg.verify_mac(&*vmk).expect("mac");
     verify_database(recovered.path(), &*vmk).expect("db integrity");
 
-    let mut secret = [0u8; 32];
-    secret.copy_from_slice(&material.recovery_secret);
+    let secret = credpivot_core::parse_recovery_display(&material.recovery_display.to_ascii_lowercase())
+        .expect("lowercase legacy-format recovery key");
     let recovered2 = tempdir().expect("recovered2");
     recover_ovb_to_dir(
         &bytes,

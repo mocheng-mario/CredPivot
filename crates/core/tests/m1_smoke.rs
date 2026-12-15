@@ -10,8 +10,7 @@ fn create_unlock_master_and_recovery() {
     let material = create_vault_config("test-password-m1").expect("create");
     let cfg = &material.config;
     let vmk1 = cfg.unlock_master("test-password-m1").expect("master");
-    let mut secret = [0u8; 32];
-    secret.copy_from_slice(&material.recovery_secret);
+    let secret = material.recovery_secret.clone();
     let vmk2 = cfg.unlock_recovery(&secret).expect("recovery");
     assert_eq!(vmk1.as_ref(), vmk2.as_ref());
 }
@@ -67,12 +66,11 @@ fn bootstrap_export_recover_master_and_recovery() {
     cfg_m.verify_mac(&*vmk_m).expect("mac");
 
     let recovery_target = tempdir().expect("recovery_tgt");
-    let mut secret = [0u8; 32];
-    secret.copy_from_slice(&material.recovery_secret);
+    let secret = material.recovery_secret.clone();
     recover_ovb_to_dir(
         &ovb,
         recovery_target.path(),
-        RecoveryUnlock::RecoverySecret(secret),
+        RecoveryUnlock::RecoverySecret(secret.clone()),
     )
     .expect("recover recovery");
     let cfg_r = read_vault_json(recovery_target.path()).expect("read");

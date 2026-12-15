@@ -87,8 +87,7 @@ fn sync_and_ovb_restore_preserve_partitions() {
     assert_eq!(partitions::item_partition(&replica, &login.item_id).unwrap(), partitions::WORK);
     assert_eq!(credpivot_core::get_login_secret(&replica, &login.id).unwrap().password, "release-test-password");
     let bytes = credpivot_core::export_ovb_from_dir(source.path(), "release-test-master").unwrap();
-    let mut recovery = [0; 32];
-    recovery.copy_from_slice(&material.recovery_secret);
+    let recovery = material.recovery_secret;
     for unlock in [credpivot_core::RecoveryUnlock::MasterPassword("release-test-master".into()),
         credpivot_core::RecoveryUnlock::RecoverySecret(recovery)] {
         let destination = tempdir().unwrap();

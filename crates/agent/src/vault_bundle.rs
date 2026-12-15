@@ -282,8 +282,8 @@ pub(crate) fn import(input: &str, target: &str, password: &str, use_recovery: bo
     let bundle = read_bundle(input)?;
     if hash(&bundle.manifest) != token { return Err(error("备份文件已改变，请重新读取预览")); }
     let unlock = if use_recovery {
-        let secret = Zeroizing::new(credpivot_core::parse_recovery_display(password.trim()).map_err(invalid)?);
-        credpivot_core::RecoveryUnlock::RecoverySecret(secret.as_slice().try_into().map_err(invalid)?)
+        let secret = credpivot_core::parse_recovery_display(password.trim()).map_err(invalid)?;
+        credpivot_core::RecoveryUnlock::RecoverySecret(secret)
     } else {
         credpivot_core::RecoveryUnlock::MasterPassword(password.into())
     };

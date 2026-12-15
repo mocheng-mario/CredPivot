@@ -100,6 +100,7 @@ fn lock_reaches_the_vault_while_a_rehearsal_owns_a_worker() {
             r.block_on(async {
                 let vault = s.lock().await.vault.clone();
                 let v = vault.lock().await;
+                assert_eq!(format!("{v:?}"), "VaultSession([REDACTED])");
                 !v.unlocked && v.vmk.is_none() && v.db.is_none()
             })
         })

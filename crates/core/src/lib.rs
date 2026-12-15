@@ -32,6 +32,9 @@ mod vault_db;
 mod vault_init;
 mod vault_pipeline;
 
+#[cfg(test)]
+mod sensitive_debug_tests;
+
 pub use atomic_config::{
     read_vault_json, recover_pending_next, write_file_atomic, write_vault_json_atomic,
 };

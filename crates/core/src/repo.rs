@@ -13,7 +13,13 @@ pub struct LoginCredentialSummary {
     pub linked_totp_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for LoginCredentialRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginCredentialRecord([REDACTED])")
+    }
+}
+
+#[derive(Clone)]
 pub struct LoginCredentialRecord {
     pub id: String,
     pub item_id: String,

@@ -27,6 +27,24 @@ pub struct AgentRuntime {
     idle_task: JoinHandle<()>,
 }
 
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn accept_connection(listener: &UnixListener, service: &'static str) -> tokio::net::UnixStream {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => return stream,
+            Err(_) => {
+                // 描述符暂时耗尽时避免忙等，恢复后继续使用原监听器。
+                if delay == Duration::from_millis(100) {
+                    crate::diagnostics::warn(service, "accept failed; retrying");
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
 impl AgentRuntime {
     pub async fn start() -> Result<Self> {
         let lock = SingleWriterLock::acquire()?;

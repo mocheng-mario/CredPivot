@@ -28,7 +28,7 @@ pub fn handle(request: AgentRequest, peer: RequestPeerContext) -> AgentResponse 
         *pending = None;
     }
     match request {
-        AgentRequest::BrowserClipboardCopy { password } if peer.from_native_host => {
+        AgentRequest::BrowserClipboardCopy { password } if peer.is_native_host() => {
             let password = Zeroizing::new(password);
             let Some(session) = peer.browser_session else { return denied(); };
             if !(5..=128).contains(&password.len()) || !password.bytes().all(|b| b.is_ascii_graphic()) {
@@ -48,7 +48,7 @@ pub fn handle(request: AgentRequest, peer: RequestPeerContext) -> AgentResponse 
             });
             AgentResponse::ok(json!({"id":id}))
         }
-        AgentRequest::BrowserClipboardStatus { id } if peer.from_native_host => {
+        AgentRequest::BrowserClipboardStatus { id } if peer.is_native_host() => {
             let id = Uuid::parse_str(&id).ok();
             let Some(request) = pending.as_ref().filter(|request|
                 Some(request.id) == id && Some(request.session) == peer.browser_session) else {
@@ -58,13 +58,13 @@ pub fn handle(request: AgentRequest, peer: RequestPeerContext) -> AgentResponse 
             if copied.is_some() { *pending = None; }
             AgentResponse::ok(json!({"copied":copied}))
         }
-        AgentRequest::BrowserClipboardTake if peer.from_app => {
+        AgentRequest::BrowserClipboardTake if peer.is_app() => {
             match pending.as_mut().and_then(|request| request.secret.take().map(|secret| (request.id, secret))) {
                 Some((id, secret)) => AgentResponse::ok(json!({"id":id,"secret":secret.as_str()})),
                 None => AgentResponse::ok(json!({})),
             }
         }
-        AgentRequest::BrowserClipboardDone { id, copied } if peer.from_app => {
+        AgentRequest::BrowserClipboardDone { id, copied } if peer.is_app() => {
             if let Some(request) = pending.as_mut().filter(|r| r.secret.is_none() && Some(r.id) == Uuid::parse_str(&id).ok()) {
                 request.copied = Some(copied);
             }

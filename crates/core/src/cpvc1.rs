@@ -5,6 +5,7 @@ use crate::key_slot::{KeySlot, SlotType};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -37,9 +38,9 @@ impl CpvcConfig {
 
     pub fn sign(&mut self, vmk: &[u8; VMK_LEN]) -> Result<()> {
         let vault_uuid = Uuid::parse_str(&self.vault_id).map_err(|_| CoreError::format("vault_id"))?;
-        let mac_key = derive_config_mac_key(vmk, vault_uuid.as_bytes());
+        let mac_key = derive_config_mac_key(vmk, vault_uuid.as_bytes())?;
         let body = self.without_mac();
-        let mac = hmac_sha256(&mac_key, &canonical_json_bytes(&body));
+        let mac = hmac_sha256(mac_key.as_ref(), &canonical_json_bytes(&body));
         self.control_mac = Some(URL_SAFE_NO_PAD.encode(mac));
         Ok(())
     }
@@ -53,10 +54,10 @@ impl CpvcConfig {
             .decode(mac_b64)
             .map_err(|_| CoreError::format("control_mac b64"))?;
         let vault_uuid = Uuid::parse_str(&self.vault_id).map_err(|_| CoreError::format("vault_id"))?;
-        let mac_key = derive_config_mac_key(vmk, vault_uuid.as_bytes());
+        let mac_key = derive_config_mac_key(vmk, vault_uuid.as_bytes())?;
         let body = self.without_mac();
-        let expect = hmac_sha256(&mac_key, &canonical_json_bytes(&body));
-        if got.as_slice() != expect {
+        let expect = hmac_sha256(mac_key.as_ref(), &canonical_json_bytes(&body));
+        if !bool::from(got.as_slice().ct_eq(&expect)) {
             return Err(CoreError::Auth);
         }
         Ok(())
@@ -94,4 +95,41 @@ pub fn parse_config(json_str: &str) -> Result<CpvcConfig> {
 
 pub fn serialize_config(cfg: &CpvcConfig) -> Result<String> {
     serde_json::to_string_pretty(cfg).map_err(|e| CoreError::format(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_mac_rejects_tampering_at_every_position_and_bad_lengths() {
+        let vmk = [0x42; VMK_LEN];
+        let mut config = CpvcConfig {
+            magic: MAGIC.into(), format_major: FORMAT_MAJOR,
+            vault_id: Uuid::from_bytes([0x21; 16]).to_string(),
+            control_id: "synthetic-control".into(), control_revision: 1,
+            key_slots: vec![], control_mac: None,
+        };
+        config.sign(&vmk).unwrap();
+        config.verify_mac(&vmk).unwrap();
+        let original = URL_SAFE_NO_PAD.decode(config.control_mac.as_ref().unwrap()).unwrap();
+        for index in 0..original.len() {
+            let mut mac = original.clone();
+            mac[index] ^= 1;
+            config.control_mac = Some(URL_SAFE_NO_PAD.encode(mac));
+            assert!(matches!(config.verify_mac(&vmk), Err(CoreError::Auth)));
+        }
+        for length in [0, 1, 31, 33, 64] {
+            config.control_mac = Some(URL_SAFE_NO_PAD.encode(vec![0; length]));
+            assert!(matches!(config.verify_mac(&vmk), Err(CoreError::Auth)));
+        }
+        config.control_mac = Some(URL_SAFE_NO_PAD.encode(original));
+        assert!(config.verify_mac(&[0x43; VMK_LEN]).is_err());
+        config.control_revision += 1;
+        assert!(config.verify_mac(&vmk).is_err());
+        config.control_mac = Some("not+base64/".into());
+        assert!(config.verify_mac(&vmk).is_err());
+        config.control_mac = None;
+        assert!(config.verify_mac(&vmk).is_err());
+    }
 }

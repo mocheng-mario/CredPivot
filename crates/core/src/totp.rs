@@ -63,7 +63,13 @@ fn percent_encode(s: &str) -> String {
 }
 
 /// 入库参数：密钥与算法/位数/周期一并保存。
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for TotpStoredParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TotpStoredParams([REDACTED])")
+    }
+}
+
+#[derive(Clone)]
 pub struct TotpStoredParams {
     pub secret_base32: String,
     pub algorithm: Algorithm,
@@ -83,7 +89,13 @@ pub fn validate_totp_stored_params(params: &TotpStoredParams) -> Result<()> {
 }
 
 /// 解析与保存使用同一入口，避免 App 展示和实际生成验证码使用不同参数。
-#[derive(Debug, Clone, serde::Serialize)]
+impl std::fmt::Debug for ParsedTotpInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ParsedTotpInput([REDACTED])")
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
 pub struct ParsedTotpInput {
     pub secret_base32: String,
     pub algorithm: String,

@@ -2,6 +2,7 @@ package com.credpivot.android
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
@@ -67,7 +68,21 @@ internal class SecureStore(context: Context) {
     /** 没有记录时按强生物识别处理，兼容这次改动之前在真机上创建的密钥。 */
     fun biometricUsesStrong(): Boolean = prefs.getBoolean("biometric-strong", true)
 
-    fun biometricCipher(enroll: Boolean, strong: Boolean = biometricUsesStrong()): Cipher {
+    private fun clearIfInvalidated(error: Exception): Boolean {
+        // 系统临时锁定或用户取消不影响已保存的解锁材料。
+        if (generateSequence(error as Throwable?) { it.cause }.none { it is KeyPermanentlyInvalidatedException }) return false
+        disableBiometric()
+        return true
+    }
+
+    fun biometricCipher(enroll: Boolean, strong: Boolean = biometricUsesStrong()): Cipher = try {
+        createBiometricCipher(enroll, strong)
+    } catch (error: Exception) {
+        if (!clearIfInvalidated(error) || !enroll) throw error
+        createBiometricCipher(true, strong)
+    }
+
+    private fun createBiometricCipher(enroll: Boolean, strong: Boolean): Cipher {
         val alias = "credpivot.biometric.v1"
         // 取消启用后可能留下未记录强度的密钥；与本次要求不一致时先删掉，避免弱指纹去使用强密钥。
         if (enroll && store.containsAlias(alias) && !(prefs.contains("biometric-strong") && biometricUsesStrong() == strong)) {
@@ -84,7 +99,8 @@ internal class SecureStore(context: Context) {
             }
         } else {
             val record = JSONObject(prefs.getString("biometric", null) ?: throw AgentFailure("master_required", "请使用主密码解锁"))
-            cipher.init(Cipher.DECRYPT_MODE, key("credpivot.biometric.v1", true), GCMParameterSpec(128, decode(record.getString("iv"))))
+            val existing = store.getKey(alias, null) as? SecretKey ?: throw AgentFailure("master_required", "请使用主密码解锁")
+            cipher.init(Cipher.DECRYPT_MODE, existing, GCMParameterSpec(128, decode(record.getString("iv"))))
         }
         return cipher
     }
@@ -97,6 +113,7 @@ internal class SecureStore(context: Context) {
             envelope(cipher.iv, cipher.doFinal(material))
         }
             catch (error: Exception) {
+                clearIfInvalidated(error)
                 val unauthenticated = generateSequence(error as Throwable?) { it.cause }.any {
                     it is android.security.keystore.UserNotAuthenticatedException ||
                         it.message?.contains("KEY_USER_NOT_AUTHENTICATED") == true
@@ -123,8 +140,13 @@ internal class SecureStore(context: Context) {
     fun decrypt(cipher: Cipher): ByteArray {
         val record = JSONObject(prefs.getString("biometric", null) ?: throw AgentFailure("master_required", "请使用主密码解锁"))
         // 解密也在认证成功后提交 AAD，保持与录入时完全相同的认证数据。
-        cipher.updateAAD("CredPivot Android local unlock v1".toByteArray())
-        return cipher.doFinal(decode(record.getString("data")))
+        try {
+            cipher.updateAAD("CredPivot Android local unlock v1".toByteArray())
+            return cipher.doFinal(decode(record.getString("data")))
+        } catch (error: Exception) {
+            if (clearIfInvalidated(error)) throw AgentFailure("master_required", "请使用主密码解锁")
+            throw error
+        }
     }
 
     fun clearAll() {
@@ -136,7 +158,10 @@ internal class SecureStore(context: Context) {
 
     fun disableBiometric() {
         if (!prefs.edit().remove("biometric").remove("biometric-strong").commit()) throw AgentFailure("secure_store", "安全存储清理失败")
-        if (store.containsAlias("credpivot.biometric.v1")) store.deleteEntry("credpivot.biometric.v1")
+        if (store.containsAlias("credpivot.biometric.v1")) {
+            store.deleteEntry("credpivot.biometric.v1")
+            store.load(null)
+        }
     }
 
     private fun encode(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.NO_WRAP)

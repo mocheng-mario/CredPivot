@@ -20,7 +20,8 @@ fn db_path(dir: &Path) -> PathBuf {
 }
 
 fn apply_cipher_key(conn: &Connection, key: &[u8; 32]) -> Result<()> {
-    let pragma = format!("PRAGMA key = \"x'{}'\";", encode(key));
+    let encoded = zeroize::Zeroizing::new(encode(key));
+    let pragma = zeroize::Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", encoded.as_str()));
     conn.execute_batch(&pragma)
         .map_err(|e| CoreError::format(e.to_string()))?;
     conn.execute_batch(
@@ -72,7 +73,7 @@ pub(crate) fn open_database_with_id(vault_dir: &Path, vmk: &[u8; 32]) -> Result<
         return Err(CoreError::format("missing vault.db"));
     }
     let vault_id = read_vault_uuid_from_dir(vault_dir)?;
-    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
+    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes())?;
     Ok((open_connection(&path, &key, false)?, vault_id))
 }
 
@@ -81,7 +82,7 @@ pub fn init_database(vault_dir: &Path, vmk: &[u8; 32], vault_id: &Uuid) -> Resul
     if path.exists() {
         return Err(CoreError::format("vault.db already exists"));
     }
-    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
+    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes())?;
     let _conn = open_connection(&path, &key, true)?;
     Ok(())
 }
@@ -94,10 +95,11 @@ pub fn rekey_database(
     vault_id: &Uuid,
 ) -> Result<()> {
     let path = db_path(vault_dir);
-    let old_key = derive_sqlcipher_key(old_vmk, vault_id.as_bytes());
-    let new_key = derive_sqlcipher_key(new_vmk, vault_id.as_bytes());
+    let old_key = derive_sqlcipher_key(old_vmk, vault_id.as_bytes())?;
+    let new_key = derive_sqlcipher_key(new_vmk, vault_id.as_bytes())?;
     let conn = open_connection(&path, &old_key, false)?;
-    let pragma = format!("PRAGMA rekey = \"x'{}'\";", encode(&new_key));
+    let encoded = zeroize::Zeroizing::new(encode(new_key.as_ref()));
+    let pragma = zeroize::Zeroizing::new(format!("PRAGMA rekey = \"x'{}'\";", encoded.as_str()));
     conn.execute_batch(&pragma)
         .map_err(|e| CoreError::format(e.to_string()))?;
     let conn2 = open_connection(&path, &new_key, false)?;
@@ -116,7 +118,7 @@ pub fn verify_database(vault_dir: &Path, vmk: &[u8; 32]) -> Result<()> {
         return Err(CoreError::format("missing vault.db"));
     }
     let vault_id = read_vault_uuid_from_dir(vault_dir)?;
-    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
+    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes())?;
     let conn = open_connection(&path, &key, false)?;
     check_database_integrity(&conn)
 }
@@ -145,7 +147,7 @@ pub fn verify_restore_point_database(dir: &Path, vault_id: &Uuid, vmk: &[u8; 32]
         uri.as_str(),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
-    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
+    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes())?;
     apply_cipher_key(&conn, &key)?;
     conn.execute_batch("PRAGMA temp_store=MEMORY;")?;
     validate_schema_version(&conn)?;
@@ -178,7 +180,7 @@ fn read_vault_uuid_from_dir(vault_dir: &Path) -> Result<Uuid> {
 fn backup_database(vault_dir: &Path, vmk: &[u8; 32], target: &Path) -> Result<Connection> {
     let path = db_path(vault_dir);
     let vault_id = read_vault_uuid_from_dir(vault_dir)?;
-    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
+    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes())?;
     let src = open_connection(&path, &key, false)?;
     src.execute_batch("PRAGMA wal_checkpoint(FULL);")
         .map_err(|e| CoreError::io(e.to_string()))?;
@@ -232,7 +234,7 @@ pub fn import_database_bytes(vault_dir: &Path, vmk: &[u8; 32], bytes: &[u8]) -> 
         return Err(CoreError::format("vault.db exists"));
     }
     let vault_id = read_vault_uuid_from_dir(vault_dir)?;
-    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes());
+    let key = derive_sqlcipher_key(vmk, vault_id.as_bytes())?;
     fs::write(&path, bytes).map_err(|e| CoreError::io(e.to_string()))?;
     let _conn = open_connection(&path, &key, false)?;
     verify_database(vault_dir, vmk)?;

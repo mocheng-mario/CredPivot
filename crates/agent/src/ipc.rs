@@ -3,11 +3,11 @@ use crate::error::AgentError;
 #[cfg(not(target_os = "android"))]
 use crate::error::Result;
 use crate::passkey::OriginWarning;
-use crate::peer_auth::PeerAuthConfig;
 #[cfg(not(target_os = "android"))]
-use crate::peer_auth::authorize_peer;
+use crate::peer_auth::authenticate_peer_token;
+use crate::peer_auth::{PeerAuthConfig, PeerKind};
 #[cfg(target_os = "macos")]
-use crate::peer_auth::{peer_executable_path, peer_is_askpass_executable, peer_is_native_host_executable};
+use crate::peer_auth::connected_peer;
 use crate::ssh_session::{prepare_session, consume_askpass_secret, SSH_SESSION_TTL_MS};
 use crate::ssh_session::SshSessionGrant;
 #[cfg(not(target_os = "android"))]
@@ -24,19 +24,46 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(target_os = "android"))]
 use tokio::net::UnixListener;
 use tokio::sync::Mutex;
+#[cfg(not(target_os = "android"))]
+use tokio::sync::Semaphore;
 
 const FILL_TTL_MS: u128 = 60_000;
 const EXTENSION_GATE_REQUEST_TTL_MS: u128 = 120_000;
+#[cfg(not(target_os = "android"))]
+const IPC_MAX_CONNECTIONS: usize = 32;
+#[cfg(not(target_os = "android"))]
+const IPC_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(target_os = "android"))]
+const IPC_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "android"))]
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "android"))]
+const IPC_MAX_BODY: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, Default)]
+/// 已确认的调用方。套接字身份由一次认证给出，不再同时用多个布尔值表示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestPeerContext {
-    /// 只有进程内 FFI 可以读取解锁材料或授予身份验证，Unix socket 不具备此权限。
-    pub from_app: bool,
+    pub kind: PeerKind,
     pub browser_session: Option<BrowserSession>,
-    /// 浏览器 Native Messaging Host 经 Unix socket 发起的请求。
-    pub from_native_host: bool,
-    /// credpivot-askpass 经 Unix socket 发起的请求。
-    pub from_askpass: bool,
+}
+
+impl RequestPeerContext {
+    /// 进程内 App FFI。这种身份不能从 Unix socket 获得。
+    pub fn app() -> Self {
+        Self { kind: PeerKind::App, browser_session: None }
+    }
+
+    pub fn is_app(self) -> bool {
+        self.kind == PeerKind::App
+    }
+
+    pub fn is_native_host(self) -> bool {
+        self.kind == PeerKind::NativeHost
+    }
+
+    pub fn is_askpass(self) -> bool {
+        self.kind == PeerKind::Askpass
+    }
 }
 
 pub struct ExtensionGate {
@@ -149,9 +176,8 @@ pub fn load_extension_gate_into_state(st: &mut IpcState) {
     revoke_extension_gate(st);
 }
 
-/// Chrome Native Host 不得直接调用的高危/旁路接口。
-fn native_host_request_forbidden(req: &AgentRequest) -> bool {
-    !matches!(req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::ExtensionConnect { .. }
+fn native_host_request_allowed(req: &AgentRequest) -> bool {
+    matches!(req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::ExtensionConnect { .. }
         | AgentRequest::ExtensionGateCancel { .. }
         | AgentRequest::CredentialSave { .. } | AgentRequest::CredentialSuggest { .. }
         | AgentRequest::BrowserPartitions | AgentRequest::BrowserMfaAccounts { .. }
@@ -184,11 +210,26 @@ fn req_requires_extension_gate(req: &AgentRequest) -> bool {
 
 #[cfg(not(target_os = "android"))]
 pub async fn serve_ipc(listener: UnixListener, state: Arc<Mutex<IpcState>>) -> Result<()> {
+    // 认证配置在运行期间不变；只在监听循环开始前读取，不能让业务锁延迟身份采样。
+    let cfg = Arc::new(state.lock().await.peer_auth.clone());
+    let limit = Arc::new(Semaphore::new(IPC_MAX_CONNECTIONS));
     loop {
-        let (mut stream, _) = listener.accept().await?;
+        let mut stream = crate::runtime::accept_connection(&listener, "ipc").await;
+        // accept 后同步固定身份，在此之前不得 spawn、await 或等待业务锁。
+        let identity = socket_identity(&stream);
+        let permit = match limit.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                crate::diagnostics::warn("ipc", "connection limit reached");
+                drop(stream);
+                continue;
+            }
+        };
         let state = state.clone();
+        let cfg = cfg.clone();
         tokio::spawn(async move {
-            if handle_ipc_connection(&mut stream, state).await.is_err() {
+            let _permit = permit;
+            if handle_ipc_connection(&mut stream, state, &cfg, identity).await.is_err() {
                 crate::diagnostics::debug("ipc", "connection ended with transport or protocol error");
             }
         });
@@ -199,50 +240,57 @@ pub async fn serve_ipc(listener: UnixListener, state: Arc<Mutex<IpcState>>) -> R
 async fn handle_ipc_connection(
     stream: &mut tokio::net::UnixStream,
     state: Arc<Mutex<IpcState>>,
+    cfg: &PeerAuthConfig,
+    identity: Result<(u32, [u8; 32])>,
 ) -> Result<()> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 4 * 1024 * 1024 {
-        return Err(AgentError::Protocol("ipc message too large".into()));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
+    // 只使用 accept 后固定的身份；身份未确认前不读取业务状态或解析请求。
+    let (peer_pid, audit_token) = match identity {
+        Ok(identity) => identity,
+        Err(error) => return reject_unauthenticated(stream, "peer_denied", error.to_string()).await,
+    };
+    let kind = match authenticate_peer_token(peer_pid, Some(&audit_token), cfg) {
+        Ok(kind) => kind,
+        Err(error) => {
+            let code = if matches!(&error, AgentError::PeerDenied(reason) if reason == "native-host is outdated; reconnect to the installed version") {
+                "host_outdated"
+            } else {
+                "peer_denied"
+            };
+            return reject_unauthenticated(stream, code, error.to_string()).await;
+        }
+    };
+    let buf = read_ipc_body(stream).await?;
     let req: AgentRequest = serde_json::from_slice(&buf)
         .map_err(|e| AgentError::Protocol(e.to_string()))?;
 
-    let peer_pid = peer_pid(stream)?;
-    if let AgentRequest::TerminalConnect { vault_id, connection_id } = &req {
-        if let Err(error) = crate::peer_auth::authorize_terminal_connect_peer(peer_pid) {
-            return write_ipc_response(stream, AgentResponse::err("peer_denied", error.to_string())).await;
-        }
+    if kind == PeerKind::TerminalConnect {
+        let AgentRequest::TerminalConnect { vault_id, connection_id } = req else {
+            return write_ipc_response(stream, AgentResponse::err(
+                "forbidden",
+                "终端连接组件只能发起连接请求",
+            )).await;
+        };
         expire_idle_session(&state).await;
-        return crate::terminal_connect::serve(stream, state, vault_id, connection_id).await;
+        return crate::terminal_connect::serve(stream, state, &vault_id, &connection_id).await;
     }
-    let mut peer = match peer_context_for_pid(peer_pid, &state).await {
-        Ok(p) => p,
-        Err(e) => {
-            let code = if matches!(&e, AgentError::PeerDenied(reason) if reason == "native-host is outdated; reconnect to the installed version") {
-                "host_outdated"
-            } else { "peer_denied" };
-            return write_ipc_response(
-                stream,
-                AgentResponse::err(code, e.to_string()),
-            )
-            .await;
-        }
-    };
+    if !matches!(kind, PeerKind::NativeHost | PeerKind::Askpass) {
+        return write_ipc_response(stream, AgentResponse::err(
+            "peer_denied",
+            "peer identity is not allowed on this socket",
+        )).await;
+    }
+    let mut peer = RequestPeerContext { kind, browser_session: None };
 
     let req = match req {
-        AgentRequest::BrowserRequest { browser: Some(browser), session_id, request } if peer.from_native_host => {
+        AgentRequest::BrowserRequest { browser: Some(browser), session_id, request } if peer.is_native_host() => {
             match uuid::Uuid::parse_str(&session_id) {
                 Ok(id) => { peer.browser_session = Some(BrowserSession { browser, id }); *request }
                 Err(_) => return write_ipc_response(stream, AgentResponse::err("bad_args", "invalid browser session")).await,
             }
         }
-        AgentRequest::BrowserRequest { browser: None, .. } if peer.from_native_host =>
+        AgentRequest::BrowserRequest { browser: None, .. } if peer.is_native_host() =>
             return write_ipc_response(stream, AgentResponse::err("host_outdated", "update the Native Host")).await,
-        req if !peer.from_native_host => req,
+        req if !peer.is_native_host() => req,
         _ => return write_ipc_response(stream, AgentResponse::err("protocol_mismatch", "reload the updated CredPivot extension")).await,
     };
 
@@ -251,7 +299,7 @@ async fn handle_ipc_connection(
     }
     #[cfg(not(target_os = "android"))]
     if req.is_ssh_auth_log() {
-        let resp = ssh_auth_log_response(&state, peer.from_app).await;
+        let resp = ssh_auth_log_response(&state, peer.is_app()).await;
         return write_ipc_response(stream, resp).await;
     }
     let resp = {
@@ -269,35 +317,58 @@ pub(crate) async fn write_ipc_response(
 ) -> Result<()> {
     let body = serde_json::to_vec(&resp).map_err(|e| AgentError::Protocol(e.to_string()))?;
     let frame_len = (body.len() as u32).to_le_bytes();
-    stream.write_all(&frame_len).await?;
-    stream.write_all(&body).await?;
-    Ok(())
+    let deadline = tokio::time::Instant::now() + IPC_WRITE_TIMEOUT;
+    write_ipc_chunk(stream, &frame_len, deadline).await?;
+    write_ipc_chunk(stream, &body, deadline).await
 }
 
 #[cfg(not(target_os = "android"))]
-async fn peer_context_for_pid(
-    peer_pid: u32,
-    state: &Arc<Mutex<IpcState>>,
-) -> std::result::Result<RequestPeerContext, AgentError> {
-    let cfg = state.lock().await.peer_auth.clone();
-    authorize_peer(peer_pid, &cfg)?;
-    #[cfg(target_os = "macos")]
-    {
-        let path = peer_executable_path(peer_pid)?;
-        let from_native_host = peer_is_native_host_executable(&path, &cfg);
-        let from_askpass = peer_is_askpass_executable(&path);
-        Ok(RequestPeerContext {
-            from_app: false,
-            browser_session: None,
-            from_native_host,
-            from_askpass,
-        })
+async fn write_ipc_chunk(
+    stream: &mut tokio::net::UnixStream,
+    bytes: &[u8],
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    match tokio::time::timeout_at(deadline, stream.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(AgentError::Protocol("ipc write timeout".into())),
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = peer_pid;
-        Ok(RequestPeerContext::default())
+}
+
+#[cfg(not(target_os = "android"))]
+async fn read_ipc_body(stream: &mut tokio::net::UnixStream) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    match tokio::time::timeout(IPC_HEADER_TIMEOUT, stream.read_exact(&mut len_buf)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => return Err(AgentError::Protocol("ipc header timeout".into())),
     }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > IPC_MAX_BODY {
+        return Err(AgentError::Protocol("ipc message too large".into()));
+    }
+    let mut buf = vec![0u8; len];
+    match tokio::time::timeout(IPC_BODY_TIMEOUT, stream.read_exact(&mut buf)).await {
+        Ok(Ok(_)) => Ok(buf),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(AgentError::Protocol("ipc body timeout".into())),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn reject_unauthenticated(
+    stream: &mut tokio::net::UnixStream,
+    code: &str,
+    message: String,
+) -> Result<()> {
+    let _ = tokio::time::timeout(IPC_HEADER_TIMEOUT, discard_ipc_frame(stream)).await;
+    write_ipc_response(stream, AgentResponse::err(code, message)).await
+}
+
+#[cfg(not(target_os = "android"))]
+async fn discard_ipc_frame(stream: &mut tokio::net::UnixStream) -> Result<()> {
+    let _ = read_ipc_body(stream).await?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "android"))]
@@ -370,7 +441,14 @@ pub async fn handle_request(
     req: AgentRequest,
     peer: RequestPeerContext,
 ) -> AgentResponse {
-    if peer.from_native_host {
+    // 在解包、触发恢复点或访问保险库之前拒绝未知身份和越权请求。
+    match peer.kind {
+        PeerKind::App => {}
+        PeerKind::NativeHost if native_host_request_allowed(&req) => {}
+        PeerKind::Askpass if matches!(&req, AgentRequest::SshAskpass { .. }) => {}
+        _ => return AgentResponse::err("forbidden", "peer cannot invoke this agent operation"),
+    }
+    if peer.is_native_host() {
         let Some(session) = peer.browser_session else {
             return AgentResponse::err("protocol_mismatch", "browser session required");
         };
@@ -380,11 +458,11 @@ pub async fn handle_request(
     }
     let (req, partition, save_vault) = match req {
         AgentRequest::PartitionRequest { partition_id, request } => {
-            if !peer.from_app { return AgentResponse::err("forbidden","partition scope is App-only"); }
+            if !peer.is_app() { return AgentResponse::err("forbidden","partition scope is App-only"); }
             (*request, Some(partition_id), None)
         }
         AgentRequest::AndroidPasswordSave { vault, partition_id, request } => {
-            if !cfg!(target_os = "android") || !peer.from_app {
+            if !cfg!(target_os = "android") || !peer.is_app() {
                 return AgentResponse::err("forbidden", "Android system save is App-only");
             }
             let allowed = match request.as_ref() {
@@ -579,7 +657,7 @@ async fn handle_request_inner(
         | AgentRequest::VaultImportJson { .. } | AgentRequest::VaultVerifyRecoveryKey { .. } | AgentRequest::VaultOpenDir { .. }
         | AgentRequest::UnlockPassword { .. } | AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }
         | AgentRequest::VaultCreateAt { .. }
-        | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesGet) && !peer.from_app {
+        | AgentRequest::LocalReset { .. } | AgentRequest::PasskeySitesGet) && !peer.is_app() {
         return AgentResponse::err("forbidden", "authentication control is App-only");
     }
     // 连接、取消及周期状态查询必须保持轻量；恢复点已有独立定时任务，不能挡住验证弹窗。
@@ -624,16 +702,10 @@ async fn handle_request_inner(
         st.pending_ssh_sessions.clear();
         if !st.extension_gates.is_empty() { revoke_extension_gate(st); }
     }
-    if peer.from_native_host && native_host_request_forbidden(&req) {
-        return AgentResponse::err(
-            "forbidden",
-            "browser extension cannot invoke this agent operation",
-        );
-    }
     let browser_passkey = if let AgentRequest::PasskeyBegin {
         request_id, kind, origin, options, deadline_ms, related_origins, show_origin_warning, origin_lookup_retryable, ..
     } = &req {
-        let Some(session) = peer.browser_session.filter(|_| peer.from_native_host) else {
+        let Some(session) = peer.browser_session.filter(|_| peer.is_native_host()) else {
             return AgentResponse::err("forbidden", "browser only");
         };
         let Ok(id) = uuid::Uuid::parse_str(request_id) else {
@@ -679,7 +751,7 @@ async fn handle_request_inner(
     } else {
         None
     };
-    let bump_gate_activity = peer.from_native_host && req_requires_extension_gate(&req) && !warning_poll;
+    let bump_gate_activity = peer.is_native_host() && req_requires_extension_gate(&req) && !warning_poll;
     if bump_gate_activity {
         if !extension_gate_active(st, peer.browser_session) {
             // 读取列表、轮询和取密失败都不能重新唤起指纹；只有显式连接或新建通行密钥请求可以。
@@ -699,7 +771,7 @@ async fn handle_request_inner(
             );
         }
     }
-    if peer.from_app && (matches!(&req,
+    if peer.is_app() && (matches!(&req,
         AgentRequest::CredentialGet { .. } | AgentRequest::CredentialUpdate { .. } | AgentRequest::AppCredentialPasswordUpdate { .. } | AgentRequest::AppPasskey { complete: true, .. }
         | AgentRequest::AppAutofillLogin { expected_revision: Some(_), .. }
         | AgentRequest::CredentialTrash { .. }
@@ -873,7 +945,7 @@ async fn handle_request_inner(
             }
         }
         AgentRequest::BrowserMfaBegin { request_id, origin, image } => {
-            if !peer.from_native_host { return AgentResponse::err("forbidden", "browser only"); }
+            if !peer.is_native_host() { return AgentResponse::err("forbidden", "browser only"); }
             if uuid::Uuid::parse_str(&request_id).is_err() || origin.len() > 4096
                 || !(origin.starts_with("https://") || origin.starts_with("http://"))
                 || origin.chars().any(char::is_control) || image.len() > 2 * 1024 * 1024
@@ -894,7 +966,7 @@ async fn handle_request_inner(
             let mut v = st.vault.lock().await;
             v.browser_mfa_requests.expire();
             let Some(pending) = v.browser_mfa_requests.0.get(&request_id).filter(|p|
-                peer.from_native_host && Some(p.session) == peer.browser_session && p.origin == origin) else {
+                peer.is_native_host() && Some(p.session) == peer.browser_session && p.origin == origin) else {
                 return AgentResponse::err("request_gone", "MFA 添加请求已取消或超时");
             };
             let outcome = pending.outcome.clone();
@@ -1021,7 +1093,7 @@ async fn handle_request_inner(
             let mut v = st.vault.lock().await;
             v.passkey_requests.expire();
             let Some(pending) = v.passkey_requests.0.get(&request_id).filter(|p|
-                peer.from_native_host && Some(p.session) == peer.browser_session && p.request.origin() == origin.as_str()) else {
+                peer.is_native_host() && Some(p.session) == peer.browser_session && p.request.origin() == origin.as_str()) else {
                 return AgentResponse::err("request_gone","通行密钥请求已取消或过期");
             };
             if let Some(outcome) = pending.outcome.clone() {
@@ -1031,7 +1103,7 @@ async fn handle_request_inner(
         }
         AgentRequest::PasskeyCancel { request_id } => {
             let mut v = st.vault.lock().await;
-            if v.passkey_requests.0.get(&request_id).is_some_and(|p|peer.from_native_host && Some(p.session) == peer.browser_session) {
+            if v.passkey_requests.0.get(&request_id).is_some_and(|p|peer.is_native_host() && Some(p.session) == peer.browser_session) {
                 v.passkey_requests.cancel(&request_id);
             }
             AgentResponse::ok(json!({"cancelled":true}))
@@ -1315,7 +1387,7 @@ async fn handle_request_inner(
             }
         }
         AgentRequest::PasskeySitesReport { sites } => {
-            if !peer.from_native_host {
+            if !peer.is_native_host() {
                 return AgentResponse::err("forbidden", "browser only");
             }
             match crate::passkey_sites::report(&sites) {
@@ -1351,7 +1423,7 @@ async fn handle_request_inner(
             let request = uuid::Uuid::parse_str(&request_id).ok();
             // 取消仍按会话和请求标识匹配；过期不能阻止原请求清理待验证标记。
             if let Some((session, pending)) = extension_gate_pending_request(st, true) {
-                if (peer.from_app || peer.browser_session == Some(session)) && request == Some(pending) {
+                if (peer.is_app() || peer.browser_session == Some(session)) && request == Some(pending) {
                     if crate::paths::clear_extension_gate_pending().is_err() {
                         return AgentResponse::err("auth_cancel_failed", "无法取消浏览器验证请求，请重试");
                     }
@@ -1428,7 +1500,7 @@ async fn handle_request_inner(
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(
                     "extension_gate_active".into(),
-                    json!(if peer.from_native_host {
+                    json!(if peer.is_native_host() {
                         extension_gate_active(st, peer.browser_session)
                     } else {
                         st.extension_gates.keys().any(|id| extension_gate_active(st, Some(*id)))
@@ -1440,7 +1512,7 @@ async fn handle_request_inner(
                 );
                 // 只读状态供页面填充等待验证；取消后不重新发起握手或误续上其他请求。
                 let pending = extension_gate_pending_request(st, false).filter(|(session, _)|
-                    !peer.from_native_host || Some(*session) == peer.browser_session);
+                    !peer.is_native_host() || Some(*session) == peer.browser_session);
                 obj.insert("extension_gate_pending".into(), json!(pending.is_some()));
                 obj.insert("extension_gate_request_id".into(), json!(pending.map(|(_, request)| request.to_string())));
             }
@@ -1609,7 +1681,7 @@ async fn handle_request_inner(
             linked_passkey_ids,
             partition_id,
         } => {
-            let display_name = if peer.from_native_host {
+            let display_name = if peer.is_native_host() {
                 let name = display_name.trim();
                 if name.chars().count() > 200 || name.chars().any(char::is_control) {
                     return AgentResponse::err("bad_args", "名称过长或包含无法保存的字符");
@@ -1621,7 +1693,7 @@ async fn handle_request_inner(
             // App 的分区来自外层 PartitionRequest。浏览器不能使用那层封装，只接受本次显式选择。
             let target = if let Some(id) = partition.filter(|id| !id.is_empty()) {
                 id.to_string()
-            } else if peer.from_native_host && !partition_id.trim().is_empty() {
+            } else if peer.is_native_host() && !partition_id.trim().is_empty() {
                 partition_id.trim().to_string()
             } else {
                 credpivot_core::partitions::PERSONAL.to_string()
@@ -1636,7 +1708,7 @@ async fn handle_request_inner(
             v.touch_activity();
             let Some(db)=v.db.as_ref() else { return AgentResponse::err("locked","database not attached"); };
             #[cfg(target_os = "android")]
-            if let Some(id) = request_id.strip_prefix("android-system-save:").filter(|_| peer.from_app) {
+            if let Some(id) = request_id.strip_prefix("android-system-save:").filter(|_| peer.is_app()) {
                 if save_vault.is_none() { return AgentResponse::err("bad_args", "missing Android system save target"); }
                 let Ok(id) = uuid::Uuid::parse_str(id) else {
                     return AgentResponse::err("bad_args", "invalid Android system save request");
@@ -1673,7 +1745,7 @@ async fn handle_request_inner(
                 }
             }
             let mut credential = json!(cred);
-            if peer.from_app && refresh_linked_git_identities(&v, linked_ssh_key_ids.as_deref()) {
+            if peer.is_app() && refresh_linked_git_identities(&v, linked_ssh_key_ids.as_deref()) {
                 credential["git_identity_update_pending"] = json!(true);
             }
             AgentResponse::ok(json!({
@@ -1683,7 +1755,7 @@ async fn handle_request_inner(
             }))
         }
         AgentRequest::BrowserCredentialPasswordCheck { origin, username, password } => {
-            if !peer.from_native_host { return AgentResponse::err("forbidden", "browser only"); }
+            if !peer.is_native_host() { return AgentResponse::err("forbidden", "browser only"); }
             let mut v = st.vault.lock().await;
             if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
             let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "vault locked"); };
@@ -1693,7 +1765,7 @@ async fn handle_request_inner(
             }
         }
         AgentRequest::BrowserCredentialUpdate { credential_id, expected_revision, origin, username, password } => {
-            if !peer.from_native_host { return AgentResponse::err("forbidden", "browser only"); }
+            if !peer.is_native_host() { return AgentResponse::err("forbidden", "browser only"); }
             let mut v=st.vault.lock().await;
             if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
             let Ok(cred)=v.get_credential(&credential_id) else { return AgentResponse::err("not_found", "credential not found"); };
@@ -1728,7 +1800,7 @@ async fn handle_request_inner(
             }
         }
         AgentRequest::BrowserPartitions => {
-            if !peer.from_native_host { return AgentResponse::err("forbidden", "browser only"); }
+            if !peer.is_native_host() { return AgentResponse::err("forbidden", "browser only"); }
             let v = st.vault.lock().await;
             if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
             let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "vault locked"); };
@@ -1747,7 +1819,7 @@ async fn handle_request_inner(
             }
         }
         AgentRequest::BrowserTotpCode { credential_id, origin, totp_id } => {
-            if !peer.from_native_host { return AgentResponse::err("forbidden", "browser only"); }
+            if !peer.is_native_host() { return AgentResponse::err("forbidden", "browser only"); }
             let mut v=st.vault.lock().await;
             if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
             let Some(db)=v.db.as_ref() else { return AgentResponse::err("locked","vault locked"); };
@@ -1890,7 +1962,7 @@ async fn handle_request_inner(
         }
         AgentRequest::CancelRequest { request_id } => {
             if st.pending_fills.get(&request_id).is_some_and(|grant|
-                peer.from_app || grant.browser_session == peer.browser_session) {
+                peer.is_app() || grant.browser_session == peer.browser_session) {
                 st.pending_fills.remove(&request_id);
             }
             AgentResponse::ok(json!({ "cancelled": true }))
@@ -1965,7 +2037,7 @@ async fn handle_request_inner(
                         }
                     }
                     let mut item = json!(row);
-                    if peer.from_app && refresh_linked_git_identities(&v, linked_ssh_key_ids.as_deref()) {
+                    if peer.is_app() && refresh_linked_git_identities(&v, linked_ssh_key_ids.as_deref()) {
                         item["git_identity_update_pending"] = json!(true);
                     }
                     AgentResponse::ok(json!({ "updated": true, "item": item }))
@@ -2004,7 +2076,7 @@ async fn handle_request_inner(
         #[cfg(not(target_os = "android"))]
         AgentRequest::VaultManage { action: credpivot_core::VaultAction::SshAuthLog } => {
             // 套接字和进程内入口在加锁前读日志。这里只服务已经持有 IpcState 的直接调用。
-            if !peer.from_app { return AgentResponse::err("forbidden", "ssh authorization log is App-only"); }
+            if !peer.is_app() { return AgentResponse::err("forbidden", "ssh authorization log is App-only"); }
             read_ssh_auth_log(&st.vault).await
         }
         #[cfg(not(target_os = "android"))]
@@ -2259,7 +2331,7 @@ async fn handle_request_inner(
             totp_id,
             server_profile_id,
         } => {
-            if peer.from_native_host {
+            if peer.is_native_host() {
                 return AgentResponse::err("forbidden", "extension cannot prepare ssh session");
             }
             let mut v = st.vault.lock().await;
@@ -2330,7 +2402,7 @@ async fn handle_request_inner(
             prompt,
             force_kind,
         } => {
-            if !peer.from_askpass {
+            if !peer.is_askpass() {
                 return AgentResponse::err("peer_denied", "ssh askpass requires credpivot-askpass peer");
             }
             let mut v = st.vault.lock().await;
@@ -2776,43 +2848,50 @@ fn now_ms() -> u128 {
 }
 
 #[cfg(target_os = "macos")]
-fn peer_pid(stream: &tokio::net::UnixStream) -> Result<u32> {
+fn socket_identity(stream: &tokio::net::UnixStream) -> Result<(u32, [u8; 32])> {
     use std::os::unix::io::AsRawFd;
-    let fd = stream.as_raw_fd();
-    let mut uid = 0u32;
-    let mut gid = 0u32;
-    let mut pid = 0i32;
-    let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-    if rc != 0 {
-        return Err(AgentError::PeerDenied("getpeereid failed".into()));
-    }
-    // macOS also exposes peer pid via LOCAL_PEERPID if available; use getsockopt
-    #[cfg(target_os = "macos")]
-    {
-        let mut p: i32 = 0;
-        let mut len = std::mem::size_of::<i32>() as u32;
-        const LOCAL_PEERPID: i32 = 0x002;
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_LOCAL,
-                LOCAL_PEERPID,
-                &mut p as *mut _ as *mut _,
-                &mut len,
-            )
-        };
-        if rc == 0 {
-            pid = p;
-        }
-    }
-    if pid <= 0 {
-        return Err(AgentError::PeerDenied("could not read peer pid".into()));
-    }
-    Ok(pid as u32)
+    let peer = connected_peer(stream.as_raw_fd())?;
+    Ok((peer.pid, peer.audit_token))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
-fn peer_pid(_stream: &tokio::net::UnixStream) -> Result<u32> {
+fn socket_identity(_stream: &tokio::net::UnixStream) -> Result<(u32, [u8; 32])> {
     // Android 仅允许进程内调用，不能把缺少桌面进程身份校验解释为授权成功。
     Err(AgentError::PeerDenied("external IPC is unavailable on this platform".into()))
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod connection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn authentication_does_not_wait_for_business_lock_or_parse_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PeerAuthConfig::default();
+        let state = Arc::new(Mutex::new(IpcState {
+            vault: Arc::new(Mutex::new(VaultSession::new_at(dir.path().to_path_buf()))),
+            pending_fills: HashMap::new(),
+            pending_ssh_sessions: HashMap::new(),
+            peer_auth: cfg.clone(),
+            extension_gates: HashMap::new(),
+            extension_gate_pending_session: None,
+            shutting_down: false,
+        }));
+        let _busy = state.lock().await;
+        for identity in [
+            Err(AgentError::PeerDenied("identity unavailable".into())),
+            Ok((u32::MAX, [0u8; 32])),
+        ] {
+            let (mut server, mut client) = tokio::net::UnixStream::pair().unwrap();
+            // 故意发送非 JSON：必须返回认证拒绝，而不是解析失败或等待业务锁。
+            client.write_all(&[1, 0, 0, 0, 0xff]).await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                handle_ipc_connection(&mut server, state.clone(), &cfg, identity),
+            ).await.expect("authentication waited for business lock").unwrap();
+            let body = read_ipc_body(&mut client).await.unwrap();
+            let response: AgentResponse = serde_json::from_slice(&body).unwrap();
+            assert!(matches!(response, AgentResponse::Err { code, .. } if code == "peer_denied"));
+        }
+    }
 }

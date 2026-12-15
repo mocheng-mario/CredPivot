@@ -149,11 +149,10 @@ pub(crate) fn can_use_automatic_identity() -> bool {
 pub(crate) async fn serve(
     stream: &mut UnixStream,
     vault: Arc<Mutex<VaultSession>>,
-    pid: Option<u32>,
+    peer: crate::peer_auth::AuthenticatedGitHelper,
     body: &[u8],
 ) -> Result<()> {
-    let pid = pid.ok_or_else(|| AgentError::PeerDenied("missing Git hook peer".into()))?;
-    crate::peer_auth::authorize_git_ssh_peer(pid)?;
+    let pid = peer.pid();
     if body.len() > 16384 || !enabled() {
         return Ok(());
     }
@@ -198,12 +197,17 @@ pub(crate) async fn serve(
         receipt.generation,
     )
     .await;
-    match result {
-        Ok(applied) => stream.write_all(&[u8::from(applied)]).await?,
-        Err(error) => {
-            stream.write_all(&[2]).await?;
-            return Err(error);
-        }
+    let status = match &result {
+        Ok(applied) => u8::from(*applied),
+        Err(_) => 2,
+    };
+    match tokio::time::timeout(Duration::from_secs(10), stream.write_all(&[status])).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => return Err(AgentError::Protocol("SSH response write timed out".into())),
+    }
+    if let Err(error) = result {
+        return Err(error);
     }
     Ok(())
 }

@@ -390,8 +390,8 @@ internal class VaultAuthentication(
                 }
             }
         }
-        dialog.show()
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.show()
     }
 
     private fun finishAuthentication(signal: CancellationSignal) {

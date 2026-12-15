@@ -61,7 +61,13 @@ impl Drop for OvbRehearsalCredential {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+impl std::fmt::Debug for AgentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentRequest([REDACTED])")
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentRequest {
     /// App 的列表/创建请求携带分区；浏览器仍按网站匹配全库，不继承 App 页面状态。
@@ -652,7 +658,13 @@ fn default_extension_gate_ttl() -> u64 {
     300
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl std::fmt::Debug for AgentResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentResponse([REDACTED])")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentResponse {
     Ok {

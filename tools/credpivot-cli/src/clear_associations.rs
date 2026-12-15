@@ -59,7 +59,8 @@ pub fn run(vault_dir: Option<PathBuf>, apply: bool) -> Result<()> {
     drop(password);
     config.verify_mac(&vmk).map_err(|_| "保险库控制文件校验失败")?;
     let vault_id = Uuid::parse_str(&config.vault_id).map_err(|_| "保险库标识无效")?;
-    let key = Zeroizing::new(credpivot_core::derive_sqlcipher_key(&vmk, vault_id.as_bytes()));
+    let key = credpivot_core::derive_sqlcipher_key(&vmk, vault_id.as_bytes())
+        .map_err(|_| "数据库密钥派生失败")?;
     let mut conn = open_db(&dir.join("vault.db"), &key, apply)?;
     let schema: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))

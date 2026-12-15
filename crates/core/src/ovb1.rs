@@ -63,7 +63,7 @@ pub fn build_ovb_file(
     header.extend_from_slice(&(slots_bytes.len() as u32).to_be_bytes());
     header.extend_from_slice(&slots_bytes);
     let aad = header.clone();
-    let key = derive_ovb_snapshot_key(vmk, vault_id.as_bytes(), &archive_id);
+    let key = derive_ovb_snapshot_key(vmk, vault_id.as_bytes(), &archive_id)?;
     let ciphertext = aes_gcm_encrypt(&key, &nonce, &aad, snapshot_plaintext)?;
     header.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
     header.extend_from_slice(&ciphertext);
@@ -134,7 +134,7 @@ pub fn decrypt_snapshot(
     header_bytes: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>> {
-    let key = derive_ovb_snapshot_key(vmk, header.vault_id.as_bytes(), &header.archive_id);
+    let key = derive_ovb_snapshot_key(vmk, header.vault_id.as_bytes(), &header.archive_id)?;
     aes_gcm_decrypt(&key, &header.nonce, header_bytes, ciphertext)
 }
 

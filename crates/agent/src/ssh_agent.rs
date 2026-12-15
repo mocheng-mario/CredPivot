@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(target_os = "android"))]
 use tokio::net::UnixListener;
 #[cfg(not(target_os = "android"))]
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 #[cfg(not(target_os = "android"))]
 const SSH_AGENT_FAILURE: u8 = 5;
@@ -38,6 +38,19 @@ const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
 const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(90);
+/// 尚未完成握手的连接只给很短的首帧时间，避免空连接占满名额。
+#[cfg(not(target_os = "android"))]
+const SSH_FIRST_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(target_os = "android"))]
+const SSH_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "android"))]
+const SSH_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// OpenSSH 会在整个交互会话期间保持 agent 连接。这个上限只回收不再发请求的连接，
+/// 不包裹用户确认等待。
+#[cfg(not(target_os = "android"))]
+const SSH_IDLE_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+#[cfg(not(target_os = "android"))]
+const SSH_MAX_CONNECTIONS: usize = 64;
 
 /// 仓库信息只由已验证的 Git 适配器传入，不能根据普通 SSH 签名请求猜测。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -313,11 +326,22 @@ async fn authorized_identities(stream: &mut tokio::net::UnixStream, vault: &Mute
 
 #[cfg(not(target_os = "android"))]
 pub async fn serve_ssh_agent(listener: UnixListener, vault: Arc<Mutex<VaultSession>>) -> Result<()> {
+    let limit = Arc::new(Semaphore::new(SSH_MAX_CONNECTIONS));
     loop {
-        let (mut stream, _) = listener.accept().await?;
+        let mut stream = crate::runtime::accept_connection(&listener, "ssh").await;
+        let peer = same_user_peer(&stream);
+        let permit = match limit.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                crate::diagnostics::warn("ssh", "connection limit reached");
+                drop(stream);
+                continue;
+            }
+        };
         let vault = vault.clone();
         tokio::spawn(async move {
-            if handle_ssh_connection(&mut stream, vault).await.is_err() {
+            let _permit = permit;
+            if handle_ssh_connection(&mut stream, vault, peer).await.is_err() {
                 crate::diagnostics::debug("ssh", "connection ended with transport or protocol error");
             }
         });
@@ -325,16 +349,69 @@ pub async fn serve_ssh_agent(listener: UnixListener, vault: Arc<Mutex<VaultSessi
 }
 
 #[cfg(not(target_os = "android"))]
-async fn handle_ssh_connection(stream: &mut tokio::net::UnixStream, vault: Arc<Mutex<VaultSession>>) -> Result<()> {
-    let pid=stream.peer_cred().ok().and_then(|c|c.pid()).map(|v|v as u32);
-    let Some(first)=read_message(stream).await? else { return Ok(()); };
-    if first.starts_with(crate::git_ssh::SELECT_PREFIX) {
-        return crate::git_ssh::serve_selection(stream,vault,pid,&first[crate::git_ssh::SELECT_PREFIX.len()..]).await;
+async fn handle_ssh_connection(stream: &mut tokio::net::UnixStream, vault: Arc<Mutex<VaultSession>>, peer: Result<crate::peer_auth::ConnectedPeer>) -> Result<()> {
+    // 身份已在 accept 后同步采样；其他用户或无法确认的进程在读取协议前拒绝。
+    let peer = match peer {
+        Ok(peer) => peer,
+        Err(_) => {
+            crate::diagnostics::warn("ssh", "peer rejected");
+            return Ok(());
+        }
+    };
+    // Git 控制消息在读取前完成签名认证，后续处理器只接收已认证的凭据。
+    let git_helper = crate::peer_auth::authenticated_git_helper(&peer);
+    dispatch_ssh_connection(stream, vault, git_helper).await
+}
+
+#[cfg(not(target_os = "android"))]
+async fn dispatch_ssh_connection(
+    stream: &mut tokio::net::UnixStream,
+    vault: Arc<Mutex<VaultSession>>,
+    git_helper: Result<Option<crate::peer_auth::AuthenticatedGitHelper>>,
+) -> Result<()> {
+    let git_helper = match git_helper {
+        Ok(git_helper) => git_helper,
+        Err(_) => {
+            crate::diagnostics::warn("ssh", "git helper rejected");
+            // 认证已经失败；仅限时消费一帧并识别固定前缀，不反序列化或执行业务请求。
+            // 先消费请求可避免旧 helper 写入时遇到断连，仍能读到既有升级提示。
+            if let Ok(Ok(Some(first))) = tokio::time::timeout(
+                SSH_FIRST_HEADER_TIMEOUT, read_message(stream, SSH_FIRST_HEADER_TIMEOUT),
+            ).await {
+                if first.starts_with(crate::git_ssh::SELECT_PREFIX) {
+                    return crate::git_ssh::helper_outdated_reply(stream).await;
+                }
+            }
+            return Ok(());
+        }
+    };
+    let Some(first) = read_message(stream, SSH_FIRST_HEADER_TIMEOUT).await? else { return Ok(()); };
+    if let Some(body) = first.strip_prefix(crate::git_ssh::SELECT_PREFIX) {
+        let Some(peer) = git_helper else {
+            crate::diagnostics::warn("ssh", "git helper rejected");
+            return Ok(());
+        };
+        return crate::git_ssh::serve_selection(stream, vault, peer, body).await;
     }
     if let Some(body) = first.strip_prefix(crate::git_checkout::CHECKOUT_PREFIX) {
-        return crate::git_checkout::serve(stream, vault, pid, body).await;
+        let Some(peer) = git_helper else {
+            crate::diagnostics::warn("ssh", "git helper rejected");
+            return Ok(());
+        };
+        return crate::git_checkout::serve(stream, vault, peer, body).await;
     }
-    normal_connection(stream,vault,None,Some(first)).await
+    normal_connection(stream, vault, None, Some(first)).await
+}
+
+#[cfg(target_os = "macos")]
+fn same_user_peer(stream: &tokio::net::UnixStream) -> Result<crate::peer_auth::ConnectedPeer> {
+    use std::os::unix::io::AsRawFd;
+    crate::peer_auth::connected_peer(stream.as_raw_fd())
+}
+
+#[cfg(all(not(target_os = "android"), not(target_os = "macos")))]
+fn same_user_peer(_stream: &tokio::net::UnixStream) -> Result<crate::peer_auth::ConnectedPeer> {
+    Err(AgentError::PeerDenied("peer identity cannot be confirmed on this platform".into()))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -343,12 +420,32 @@ pub(crate) async fn selected_connection(mut stream: tokio::net::UnixStream, vaul
 }
 
 #[cfg(not(target_os = "android"))]
-async fn read_message(stream: &mut tokio::net::UnixStream) -> Result<Option<Vec<u8>>> {
-    let mut size=[0;4];
-    if stream.read_exact(&mut size).await.is_err() { return Ok(None); }
-    let size=u32::from_be_bytes(size) as usize;
-    if size==0 || size>256*1024 { return Err(AgentError::Protocol("SSH message size invalid".into())); }
-    let mut message=vec![0;size]; stream.read_exact(&mut message).await?; Ok(Some(message))
+async fn read_message(stream: &mut tokio::net::UnixStream, header_timeout: Duration) -> Result<Option<Vec<u8>>> {
+    let mut size = [0; 4];
+    // 首帧和对端空闲都按正常结束处理，把连接名额还给后续请求。
+    match tokio::time::timeout(header_timeout, stream.read_exact(&mut size)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) | Err(_) => return Ok(None),
+    }
+    let size = u32::from_be_bytes(size) as usize;
+    if size == 0 || size > 256 * 1024 {
+        return Err(AgentError::Protocol("SSH message size invalid".into()));
+    }
+    let mut message = vec![0; size];
+    match tokio::time::timeout(SSH_BODY_TIMEOUT, stream.read_exact(&mut message)).await {
+        Ok(Ok(_)) => Ok(Some(message)),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(AgentError::Protocol("SSH message body timed out".into())),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn write_frame(stream: &mut tokio::net::UnixStream, response: &[u8]) -> Result<()> {
+    match tokio::time::timeout(SSH_WRITE_TIMEOUT, stream.write_all(response)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(AgentError::Protocol("SSH response write timed out".into())),
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -365,11 +462,14 @@ async fn normal_connection_with_scope(stream: &mut tokio::net::UnixStream, vault
         let name="本地进程";
         format!("{name} (PID {pid})")
     }).unwrap_or_else(||"本地 SSH 进程".into());
+    // 首帧（包括 Git 专用 socket）及未成功交互的连接均使用短超时。
+    let mut header_timeout = SSH_FIRST_HEADER_TIMEOUT;
     loop {
-        let msg=if let Some(first)=first.take() { first } else { match read_message(stream).await? {Some(msg)=>msg,None=>break} };
-        let (response, audit)=match msg[0] {
-            SSH_AGENTC_REQUEST_IDENTITIES=>(authorized_identities(stream,&vault,&caller,selected.as_deref(),git.as_ref()).await?,None),
-            SSH_AGENTC_SIGN_REQUEST=>authorized_sign(stream,&vault,&msg,&caller,&connection,selected.as_deref(),git.as_ref()).await?,
+        let msg=if let Some(first)=first.take() { first } else { match read_message(stream, header_timeout).await? {Some(msg)=>msg,None=>break} };
+        let (response, audit)=match msg.as_slice() {
+            [SSH_AGENTC_REQUEST_IDENTITIES]=>(authorized_identities(stream,&vault,&caller,selected.as_deref(),git.as_ref()).await?,None),
+            [SSH_AGENTC_SIGN_REQUEST, ..]=>authorized_sign(stream,&vault,&msg,&caller,&connection,selected.as_deref(),git.as_ref()).await?,
+            // OpenSSH 会先尝试 session-bind 等扩展；维持 failure 回退，允许随后请求 identities。
             _=>(failure_packet(),None),
         };
         // 签名完成后提交独立日志任务。控制连接关闭不会取消已经排队的写入。
@@ -377,11 +477,15 @@ async fn normal_connection_with_scope(stream: &mut tokio::net::UnixStream, vault
         if let Some(git) = git.as_ref().filter(|_| response.get(4) == Some(&SSH_AGENT_SIGN_RESPONSE)) {
             git.signed.store(true, std::sync::atomic::Ordering::Release);
         }
-        let written = stream.write_all(&response).await;
+        let written = write_frame(stream, &response).await;
         if let Some(log_write) = log_write {
             let _ = log_write.await;
         }
         written?;
+        // 只有成功写回 identities/sign 响应才进入长空闲期；failure（含扩展协商）不算握手完成。
+        if matches!(response.get(4), Some(&SSH2_AGENT_IDENTITIES_ANSWER) | Some(&SSH_AGENT_SIGN_RESPONSE)) {
+            header_timeout = SSH_IDLE_TIMEOUT;
+        }
     }
     Ok(())
 }
@@ -520,4 +624,151 @@ fn read_u32_be(buf: &[u8], idx: &mut usize) -> Result<u32> {
     let v = u32::from_be_bytes(buf[*idx..*idx + 4].try_into().unwrap());
     *idx += 4;
     Ok(v)
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod connection_tests {
+    use super::*;
+    use tokio::net::UnixStream;
+
+    fn test_vault() -> (tempfile::TempDir, Arc<Mutex<VaultSession>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = VaultSession::new_at(dir.path().to_path_buf());
+        (dir, Arc::new(Mutex::new(vault)))
+    }
+
+    fn normal_test_connection(
+        vault: Arc<Mutex<VaultSession>>,
+        first: Vec<u8>,
+    ) -> (UnixStream, tokio::task::JoinHandle<Result<()>>) {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            normal_connection(&mut server, vault, None, Some(first)).await
+        });
+        (client, task)
+    }
+
+    fn extension_request() -> Vec<u8> {
+        let name = b"session-bind@openssh.com";
+        let mut request = vec![27]; // SSH_AGENTC_EXTENSION
+        request.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        request.extend_from_slice(name);
+        request
+    }
+
+    #[tokio::test]
+    async fn failed_or_unsupported_requests_keep_short_idle_timeout() {
+        for first in [
+            vec![255],
+            vec![SSH_AGENTC_REQUEST_IDENTITIES, 0],
+            vec![SSH_AGENTC_REQUEST_IDENTITIES], // 空保险库拒绝，不算握手成功。
+            vec![SSH_AGENTC_SIGN_REQUEST],
+            extension_request(),
+        ] {
+            let (_dir, vault) = test_vault();
+            let (mut client, task) = normal_test_connection(vault, first);
+            assert_eq!(read_message(&mut client, Duration::from_secs(1)).await.unwrap(), Some(vec![SSH_AGENT_FAILURE]));
+            tokio::time::pause();
+            tokio::time::timeout(SSH_FIRST_HEADER_TIMEOUT + Duration::from_secs(1), task)
+                .await.expect("failure enabled the long idle timeout").unwrap().unwrap();
+            tokio::time::resume();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn selected_connection_also_has_short_first_header_timeout() {
+        let (_dir, vault) = test_vault();
+        let (server, _client) = UnixStream::pair().unwrap();
+        let git = GitContext {
+            repository: String::new(), authorization_scope: String::new(), ssh_path: String::new(),
+            ssh_alias: None, authorization_generation: 0, trusted_repository: false,
+            manually_signed: Default::default(), signed: Default::default(), audit: None,
+            initial_rule: false, selection_source: "manual", matched_rule: None,
+        };
+        tokio::time::timeout(
+            SSH_FIRST_HEADER_TIMEOUT + Duration::from_secs(1),
+            selected_connection(server, vault, "unused".into(), "test".into(), git),
+        ).await.expect("Git socket used the long timeout before its first request").unwrap();
+    }
+
+    #[tokio::test]
+    async fn extension_fallback_then_identities_enables_long_idle_timeout() {
+        let (dir, vault) = test_vault();
+        let material = credpivot_core::bootstrap_vault_dir(dir.path(), "ssh-test-password").unwrap();
+        {
+            let mut v = vault.lock().await;
+            v.apply_settings(credpivot_core::AppSettings::default());
+            v.db = Some(credpivot_core::VaultDatabase::open(dir.path(), &material.vmk).unwrap());
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            v.local_unlock_policy.last_master_ms = now;
+            v.local_unlock_policy.last_unlock_ms = now;
+            v.unlocked = true;
+            v.touch_activity();
+        }
+        let (mut client, mut task) = normal_test_connection(vault, extension_request());
+        assert_eq!(read_message(&mut client, Duration::from_secs(1)).await.unwrap(), Some(vec![SSH_AGENT_FAILURE]));
+        client.write_all(&frame(&[SSH_AGENTC_REQUEST_IDENTITIES])).await.unwrap();
+        assert_eq!(read_message(&mut client, Duration::from_secs(1)).await.unwrap(), Some(vec![SSH2_AGENT_IDENTITIES_ANSWER, 0, 0, 0, 0]));
+        tokio::time::pause();
+        assert!(tokio::time::timeout(SSH_FIRST_HEADER_TIMEOUT + Duration::from_secs(1), &mut task).await.is_err());
+        tokio::time::timeout(SSH_IDLE_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_git_helper_receives_upgrade_error_without_parsing_or_vault_lock() {
+        let (_dir, vault) = test_vault();
+        let _busy = vault.lock().await;
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let mut request = crate::git_ssh::SELECT_PREFIX.to_vec();
+        request.extend_from_slice(b"not valid JSON");
+        client.write_all(&frame(&request)).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            dispatch_ssh_connection(&mut server, vault.clone(), Err(AgentError::PeerDenied("outdated".into()))),
+        ).await.unwrap().unwrap();
+        let response = read_message(&mut client, Duration::from_secs(1)).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&response).unwrap(), serde_json::json!({"error": "helper_outdated"}));
+    }
+
+    #[tokio::test]
+    async fn untrusted_control_requests_and_rejected_helpers_cannot_enter_business_handlers() {
+        let (_dir, vault) = test_vault();
+        let _busy = vault.lock().await;
+        for (request, rejected_helper) in [
+            (crate::git_ssh::SELECT_PREFIX.to_vec(), false),
+            (crate::git_checkout::CHECKOUT_PREFIX.to_vec(), false),
+            (vec![SSH_AGENTC_REQUEST_IDENTITIES], true),
+        ] {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            client.write_all(&frame(&request)).await.unwrap();
+            let authentication = if rejected_helper {
+                Err(AgentError::PeerDenied("untrusted".into()))
+            } else {
+                Ok(None)
+            };
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                dispatch_ssh_connection(&mut server, vault.clone(), authentication),
+            ).await.unwrap().unwrap();
+            drop(server);
+            let mut response = [0; 1];
+            assert_eq!(client.read(&mut response).await.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_git_helper_has_bounded_wait_for_missing_or_partial_request() {
+        for partial in [false, true] {
+            let (_dir, vault) = test_vault();
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            if partial {
+                client.write_all(&100u32.to_be_bytes()).await.unwrap();
+                client.write_all(crate::git_ssh::SELECT_PREFIX).await.unwrap();
+            }
+            tokio::time::timeout(
+                SSH_FIRST_HEADER_TIMEOUT + Duration::from_secs(1),
+                dispatch_ssh_connection(&mut server, vault, Err(AgentError::PeerDenied("outdated".into()))),
+            ).await.expect("rejection waited beyond the short deadline").unwrap();
+        }
+    }
 }

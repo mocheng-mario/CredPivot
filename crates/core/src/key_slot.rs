@@ -19,7 +19,7 @@ pub enum SlotType {
     RecoveryKey,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KeySlot {
     pub slot_id: Uuid,
     #[serde(rename = "type")]
@@ -34,6 +34,17 @@ pub struct KeySlot {
     pub salt: String,
     pub nonce: String,
     pub wrapped_vmk: String,
+}
+
+impl std::fmt::Debug for KeySlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 盐、随机数和封装后的 VMK 不进入调试输出。
+        f.debug_struct("KeySlot")
+            .field("slot_id", &self.slot_id)
+            .field("slot_type", &self.slot_type)
+            .field("kdf", &self.kdf)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KeySlot {
@@ -84,7 +95,7 @@ impl KeySlot {
         let salt = random_bytes(SALT_LEN);
         let nonce_bytes = random_bytes(NONCE_LEN);
         let vault_uuid = Uuid::parse_str(vault_id).map_err(|_| CoreError::format("vault_id"))?;
-        let kek = derive_recovery_kek(recovery_secret, &salt, vault_uuid.as_bytes());
+        let kek = derive_recovery_kek(recovery_secret, &salt, vault_uuid.as_bytes())?;
         let slot_id = Uuid::new_v4();
         let aad = wrap_vmk_slot_aad(
             "CPVC1-AAD",
@@ -138,16 +149,12 @@ impl KeySlot {
                 derive_master_kek(secret, &salt, mem, it, par)?
             }
             SlotType::RecoveryKey => {
-                if secret.len() != VMK_LEN {
-                    return Err(CoreError::BadSecret);
-                }
-                let mut sec = [0u8; VMK_LEN];
-                sec.copy_from_slice(secret);
+                let sec: &[u8; VMK_LEN] = secret.try_into().map_err(|_| CoreError::BadSecret)?;
                 let vault_uuid = Uuid::parse_str(vault_id).map_err(|_| CoreError::format("vault_id"))?;
-                Zeroizing::new(derive_recovery_kek(&sec, &salt, vault_uuid.as_bytes()))
+                derive_recovery_kek(sec, &salt, vault_uuid.as_bytes())?
             }
         };
-        let plain = aes_gcm_decrypt(&*kek, nonce.as_slice().try_into().unwrap(), &aad, &wrapped)?;
+        let plain = Zeroizing::new(aes_gcm_decrypt(&*kek, nonce.as_slice().try_into().unwrap(), &aad, &wrapped)?);
         if plain.len() != VMK_LEN {
             return Err(CoreError::Auth);
         }

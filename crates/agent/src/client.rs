@@ -42,5 +42,5 @@ pub async fn call_in_process(
         return crate::ipc::ssh_auth_log_response(state, true).await;
     }
     let mut st = state.lock().await;
-    handle_request(&mut st, req, RequestPeerContext { from_app: true, ..Default::default() }).await
+    handle_request(&mut st, req, RequestPeerContext::app()).await
 }

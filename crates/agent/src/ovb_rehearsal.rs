@@ -5,7 +5,6 @@ use serde_json::json;
 use std::{path::Path, sync::Arc};
 use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 // Do not let overlapping application windows allocate multiple full-archive buffers.
 static REHEARSAL: Semaphore = Semaphore::const_new(1);
@@ -97,8 +96,8 @@ fn run_checked(source: &Path, expected: Uuid, active: &Path, scratch_root: &Path
     let (method, unlock) = match &mut credential {
         OvbRehearsalCredential::MasterPassword(value) => ("master_password", RecoveryUnlock::MasterPassword(std::mem::take(value))),
         OvbRehearsalCredential::RecoveryKey(value) => {
-            let decoded = Zeroizing::new(credpivot_core::parse_recovery_display(value.trim()).map_err(|_| RESTORE)?);
-            ("recovery_key", RecoveryUnlock::RecoverySecret(decoded.as_slice().try_into().map_err(|_| RESTORE)?))
+            let decoded = credpivot_core::parse_recovery_display(value.trim()).map_err(|_| RESTORE)?;
+            ("recovery_key", RecoveryUnlock::RecoverySecret(decoded))
         }
     };
     drop(credential);

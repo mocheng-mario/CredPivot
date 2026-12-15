@@ -676,7 +676,10 @@ open class AutofillActivity : Activity() {
                         fill(item, totp, partitionAtSelection, bindNative?.isChecked == true)
                     }
                 }
-            }.show().window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }.create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                show()
+            }
     }
 
     @Suppress("DEPRECATION")

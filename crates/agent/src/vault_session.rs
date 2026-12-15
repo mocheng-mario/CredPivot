@@ -44,7 +44,12 @@ impl std::fmt::Debug for LocalUnlockMaterial {
 }
 
 /// 进程内 Vault 会话：M1 控制面 + M2 SQLCipher 业务库。
-#[derive(Debug)]
+impl std::fmt::Debug for VaultSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VaultSession([REDACTED])")
+    }
+}
+
 pub struct VaultSession {
     pub(crate) rehearsal_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) bootstrap_plan: Option<credpivot_core::sync::BootstrapPlan>,
@@ -70,7 +75,13 @@ pub struct VaultSession {
     pub(crate) app_operations_foreground: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for FakeCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FakeCredential([REDACTED])")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FakeCredential {
     pub id: String,
     pub origin: String,
@@ -660,9 +671,7 @@ impl VaultSession {
         } else if let Some(display) = recovery_key {
             let secret = credpivot_core::parse_recovery_display(display.trim())
                 .map_err(|e| AgentError::Vault(e.to_string()))?;
-            let mut arr = [0u8; VMK_LEN];
-            arr.copy_from_slice(&secret);
-            recover_ovb_to_dir(&data, &target, RecoveryUnlock::RecoverySecret(arr))
+            recover_ovb_to_dir(&data, &target, RecoveryUnlock::RecoverySecret(secret))
                 .map_err(|e| AgentError::Vault(e.to_string()))?;
         } else {
             return Err(AgentError::Vault("password or recovery_key required".into()));
@@ -1147,10 +1156,8 @@ impl VaultSession {
         let cfg = read_vault_json(&self.vault_dir).map_err(|e| AgentError::Vault(e.to_string()))?;
         let secret = parse_recovery_display(recovery_display.trim())
             .map_err(|e| AgentError::Vault(e.to_string()))?;
-        let mut arr = [0u8; VMK_LEN];
-        arr.copy_from_slice(&secret);
         let via = cfg
-            .unlock_recovery(&arr)
+            .unlock_recovery(&secret)
             .map_err(|_| AgentError::Vault("recovery key mismatch".into()))?;
         if via.as_ref() != vmk.as_ref() {
             return Err(AgentError::Vault("recovery key mismatch".into()));
