@@ -120,6 +120,22 @@ class AgentBridge {
         integrationError = true;
       }
     }
+    if (Platform.isMacOS) {
+      notifyVaultLocked();
+      // 本机数据已重置。清理警告交给新进程展示，避免阻塞重启。
+      final warnings = [
+        if (secretError) 'localReset.cloudCleanupFailed',
+        if (integrationError) 'localReset.integrationFailed',
+      ];
+      try {
+        await _channel.invokeMethod<void>('relaunchApp', warnings);
+      } catch (_) {
+        final message = [...warnings, 'localReset.relaunchFailed'].map((key) => tr(key)).join('\n');
+        final root = vaultRootNavigatorKey.currentContext;
+        if (root != null) ScaffoldMessenger.maybeOf(root)?.showSnackBar(SnackBar(content: Text(message)));
+      }
+      return null;
+    }
     final problem = integrationError
         ? 'localReset.integrationFailed'
         : secretError
@@ -136,7 +152,6 @@ class AgentBridge {
     if (!vault && problem == null) {
       await AppPresentation.instance.load();
       try {
-        if (Platform.isMacOS) await _channel.invokeMethod<void>('relaunchApp');
         if (Platform.isAndroid) await _channel.invokeMethod<void>('restartApp');
       } catch (_) {}
     }
@@ -159,6 +174,13 @@ class AgentBridge {
     });
   }
 
+  // StandardMessageCodec returns nested Map<Object?,Object?>. Keep large immutable strings as-is.
+  static Map<String,dynamic> _normalizeSyncMap(Map value) => {
+    for (final e in value.entries) e.key as String: _normalizeSyncValue(e.value)
+  };
+  static dynamic _normalizeSyncValue(dynamic value) => value is Map ? _normalizeSyncMap(value)
+      : value is List ? value.map(_normalizeSyncValue).toList() : value;
+
   static Future<Map<String, dynamic>> request(Map<String, dynamic> body,
       {String? partitionId, bool allPartitions = false}) async {
     final operationEpoch = _vaultOperationEpoch;
@@ -173,11 +195,20 @@ class AgentBridge {
             {'item_search', 'trash_list', 'note_create', 'ssh_import'}.contains(action['action'])));
     final wire = scoped ? {'type': 'partition_request', 'partition_id': partitionId ?? activePartitionId, 'request': body} : body;
     final rehearsal = body['type'] == 'vault_rehearse_ovb';
-    final raw = await _channel.invokeMethod<String>(rehearsal && Platform.isAndroid ? 'rehearseOvb' : 'agentRequest', jsonEncode(wire));
+    final syncWorker = Platform.isMacOS && const {
+      'sync_prepare','sync_backup_for_plan','sync_apply_prepared','sync_apply'
+    }.contains(body['type']);
+    final nativeMethod = syncWorker ? 'sessionSyncWork' : !Platform.isAndroid ? 'agentRequest' : rehearsal ? 'rehearseOvb' :
+        body['type'] == 'sync_s3_verify' ? 'verifyS3Read' : 'agentRequest';
+    final generation = Zone.current[_vaultOperationZoneKey] as int? ?? _vaultOperationGeneration;
+    if (syncWorker && generation == null) throw AgentException('locked', tr('common.unlockFirst'));
+    final raw = await _channel.invokeMethod<dynamic>(nativeMethod, syncWorker
+        ? {'generation':generation,'request':wire} : jsonEncode(wire));
     if (raw == null) {
       throw StateError('empty agent response');
     }
-    final decoded = jsonDecode(raw) as Map<String, dynamic>;
+    if (syncWorker && operationEpoch != _vaultOperationEpoch) throw AgentException('locked', tr('common.unlockFirst'));
+    final decoded = syncWorker ? _normalizeSyncMap(raw as Map) : jsonDecode(raw as String) as Map<String, dynamic>;
     if (decoded['type'] == 'err') {
       final code = decoded['code'] as String? ?? 'error';
       if (code == 'locked' && !rehearsal) {
@@ -319,6 +350,9 @@ class AgentBridge {
   }
 
   static Future<void> lockVault() => _channel.invokeMethod('lockVault');
+
+  static Future<bool> unlockRestoredPassword(String password, String vaultId, int generation) async =>
+      await _channel.invokeMethod<bool>('unlockRestoredPassword', {'password':password,'vault_id':vaultId,'generation':generation}) ?? false;
 
   static Future<bool> unlockWithPassword(String password) async {
     return await _channel.invokeMethod<bool>('unlockPassword', password) ?? false;

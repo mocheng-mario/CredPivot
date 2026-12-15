@@ -69,3 +69,34 @@ fn security_rebuild_rotates_vmk_but_keeps_data() {
     let db3 = VaultDatabase::open(dir.path(), &*new_vmk).expect("open new");
     assert_eq!(db3.login_count().expect("count"), 1);
 }
+
+#[test]
+fn native_checkpoint_is_sanitized_and_does_not_clear_newer_dirty_state() {
+    let dir=tempdir().unwrap();
+    let key=bootstrap_vault_dir(dir.path(),"synthetic-checkpoint-password").unwrap().vmk;
+    let db=VaultDatabase::open(dir.path(),&key).unwrap();
+    db.insert_login("https://example.invalid/fixture","demo","synthetic").unwrap();
+    let conn=db.conn();
+    conn.execute("INSERT INTO local_usage VALUES('synthetic',1,1)",[]).unwrap();
+    conn.execute("INSERT INTO sync_state VALUES('fixture-only','true')",[]).unwrap();
+    let other=VaultDatabase::open(dir.path(),&key).unwrap();
+    let before=credpivot_core::checkpoint_versions(conn).unwrap();
+    let stale=credpivot_core::create_verified_point(dir.path(),&key,conn,before,true,|_|{
+        // A legitimate second writer commits after the copy, before publication/dirty accounting.
+        other.insert_login("https://example.invalid/new","demo2","synthetic").unwrap();
+        Ok(())
+    });
+    assert!(stale.is_err());assert!(list_restore_points(dir.path()).unwrap().is_empty());
+    assert_eq!(conn.query_row("SELECT value FROM vault_settings WHERE key='restore_dirty'",[],|r|r.get::<_,String>(0)).unwrap(),"1");
+    let captured=credpivot_core::create_verified_point(dir.path(),&key,conn,
+        credpivot_core::checkpoint_versions(conn).unwrap(),false,|_|Ok(None::<()>)).unwrap();
+    // An independent ordinary restore point does not need a reusable sync receipt.
+    assert!(captured.seal.is_none());
+    let restored=tempdir().unwrap();credpivot_core::recover_restore_point_to_dir(&captured.path,restored.path(),&key,None).unwrap();
+    let out=VaultDatabase::open(restored.path(),&key).unwrap();
+    assert_eq!(out.login_count().unwrap(),2);
+    for table in ["local_usage","sync_state"] {
+        assert_eq!(out.conn().query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+    assert_eq!(list_restore_points(dir.path()).unwrap().len(),1);
+}

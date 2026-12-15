@@ -11,6 +11,8 @@ pub fn reset_vault(active: &Path) -> io::Result<()> {
     // 先改本机配置。写入失败时保险库文件保持不动。
     settings.webdav = None;
     settings.google_drive = None;
+    settings.aws_s3 = None;
+    settings.revision_cloud = None;
     settings.sync_host_names.clear();
     settings.vault_directory = None;
     credpivot_core::write_app_settings(&settings)?;

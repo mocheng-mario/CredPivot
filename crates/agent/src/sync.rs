@@ -9,6 +9,50 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+#[path = "s3_publish_tests.rs"]
+mod s3_publish_tests;
+#[cfg(test)]
+#[path = "s3_bootstrap_tests.rs"]
+mod s3_bootstrap_tests;
+
+fn make_backup(dir:&std::path::Path, vmk:&Zeroizing<[u8;32]>,
+    observation:Option<&mut Option<crate::sync_backup_sample::BackupSample>>) -> Result<sync::LocalSyncBackup> {
+    let saved = if let Some(out) = observation {
+        let (saved, sample)=crate::sync_backup_sample::BackupSample::observe(|checkpoint|
+            sync::backup_with_observer(dir,vmk,checkpoint));
+        *out=Some(sample);
+        saved
+    } else {sync::backup_with_retention(dir,vmk)};
+    saved.map_err(|e|apply_error(e,"sync.errors.backup"))
+}
+
+// A full portable archive remains mandatory when accepting a new lineage/identity or
+// control plane. Only an ordinary same-vault edit may use the device's native restore history.
+fn common_point(plan:&sync::Plan, switches:bool, changes:bool)->bool{
+    changes && !switches && !plan.initial && !plan.lineage_confirmation_required && !plan.preserve_previous
+        && !plan.password_updated && !plan.independent_password_confirmed && plan.strategy=="merge"
+}
+fn protect_local(
+    dir:&std::path::Path,vmk:&Zeroizing<[u8;32]>,db:&VaultDatabase,
+    cached:&mut Option<crate::sync_checkpoint::Point>,epoch:u64,versions:(i64,i64),
+    control:&str,ordinary:bool, observation:Option<&mut Option<crate::sync_backup_sample::BackupSample>>,
+) -> Result<crate::sync_backup_stage::Artifact> {
+    use crate::{sync_backup_stage::Artifact,sync_checkpoint};
+    if !ordinary {return make_backup(dir,vmk,observation).map(Artifact::Portable);}
+    let mut get=|sample: &mut dyn FnMut()| {
+        sample();
+        if let Some(p)=cached.as_ref().filter(|p|p.reusable(dir,db,epoch,versions,control)){return Ok(p.clone());}
+        let p=sync_checkpoint::capture(dir,vmk,db,epoch,versions,true,Some(control),sample)?.ok_or(credpivot_core::CoreError::Conflict)?;
+        *cached=Some(p.clone());Ok(p)
+    };
+    let p=if let Some(out)=observation {
+        let (p,s)=crate::sync_backup_sample::BackupSample::observe(|mut sample|get(&mut sample));
+        *out=Some(s);p
+    } else {get(&mut ||{})}.map_err(|e|apply_error(e,"sync.errors.backup"))?;
+    Ok(Artifact::Native(p,sync_checkpoint::usage(dir,db)))
+}
+
 fn vault_error(e: credpivot_core::CoreError) -> AgentError {
     let e = match e {
         credpivot_core::CoreError::SyncSchemaMismatch { local, remote } => {
@@ -70,7 +114,29 @@ fn compatibility_policy(location: &str) -> Result<credpivot_core::sync_policy::S
     Ok(policy)
 }
 
+#[cfg(test)]
 pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<Value> {
+    handle_observed(vault, request, None)
+}
+
+pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
+    backup_sample: Option<&mut Option<crate::sync_backup_sample::BackupSample>>) -> Result<Value> {
+    let (request, backup_only, ticket) = match request {
+        AgentRequest::SyncBackupForPlan {plan_id,host_name} => (AgentRequest::SyncApply {plan_id,host_name},true,None),
+        AgentRequest::SyncApplyPrepared {plan_id,host_name,backup_ticket} => (AgentRequest::SyncApply {plan_id,host_name},false,Some(backup_ticket)),
+        other => (other,false,None),
+    };
+    let activate_new = matches!(&request, AgentRequest::SyncBootstrapActivate { .. });
+    let empty_destination = |vault: &VaultSession| -> Result<()> {
+        if vault.unlocked { return Err(AgentError::Vault("sync.bootstrap.existing".into())); }
+        for file in ["vault.json","vault.db"] {
+            match std::fs::symlink_metadata(vault.vault_dir.join(file)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(AgentError::Vault("sync.bootstrap.existing".into())),
+            }
+        }
+        Ok(())
+    };
     let request = match request {
         AgentRequest::SyncBootstrapCancel => { vault.bootstrap_plan = None; return Ok(json!({"cancelled":true})); },
         AgentRequest::SyncBootstrapPrepare { location, head, remote_ovb, password } => {
@@ -83,7 +149,8 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             let preview = plan.preview(); vault.bootstrap_plan = Some(plan);
             return Ok(preview);
         },
-        AgentRequest::SyncBootstrapApply { plan_id } => {
+        AgentRequest::SyncBootstrapApply { plan_id } | AgentRequest::SyncBootstrapActivate { plan_id } => {
+            if activate_new { empty_destination(vault)?; }
             if vault.vault_exists() || vault.unlocked { return Err(AgentError::Vault("sync.bootstrap.existing".into())); }
             let plan = vault.bootstrap_plan.take().filter(|p|p.id == plan_id && !p.expired())
                 .ok_or_else(||AgentError::Vault("sync.errors.previewExpired".into()))?;
@@ -97,6 +164,22 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 // 仅删除本次独占创建的失败目录，不触碰其他保险库。
                 let _ = std::fs::remove_dir_all(&target);
                 return Err(vault_error(error));
+            }
+            if activate_new {
+                // Creation and activation are guarded by the same session mutex. Never switch
+                // away from a newly opened or partial pre-existing vault, including on retry.
+                if let Err(error) = empty_destination(vault) {
+                    let _ = std::fs::remove_dir_all(&target);
+                    return Err(error);
+                }
+                if let Err(error) = vault.open_dir(target.clone()) {
+                    // The user's confirmed, verified encrypted copy is recoverable even if
+                    // the active-directory pointer could not be persisted.
+                    let reason=match error {AgentError::VaultDirectory(code)=>code, _=>"vault_directory_io"};
+                    return Ok(json!({"bootstrap_activated":false,"target_dir":target.to_string_lossy(),"activation_error":reason}));
+                }
+                return Ok(json!({"bootstrap_activated":true,"target_dir":target.to_string_lossy(),
+                    "vault_id":plan.preview()["vault_id"],"vault_lock_generation":crate::paths::read_vault_lock_generation()}));
             }
             return Ok(json!({"target_dir":target.to_string_lossy()}));
         },
@@ -123,6 +206,33 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
         return Err(AgentError::Locked);
     }
     match request {
+        AgentRequest::SyncS3HistoryIntent { plan_id } => {
+            let cfg=compatibility_settings(vault)?;let location=cfg.verified_object_location().ok_or_else(||AgentError::Vault("sync.errors.configuration".into()))?;
+            let plan=vault.sync_plan.as_mut().filter(|p|p.id==plan_id && p.location==location)
+                .ok_or_else(||AgentError::Vault("sync.errors.previewExpired".into()))?;
+            let direction=credpivot_core::sync_policy::get(location).map_err(|_|AgentError::Vault("sync.policy.invalid".into()))?.vault;
+            if !direction.download {return Err(AgentError::Vault("sync.policy.disabled".into()));}
+            if plan.remote_head.is_none(){return Ok(json!({"required":false}));}
+            if !direction.upload && plan.strategy!="merge"{return Err(AgentError::Vault("sync.policy.mergeOnly".into()));}
+            if !direction.upload && !plan.download_only {plan.download_only=true;plan.s3_preflight_ready=false;}
+            if !plan.s3_preflight_ready { vault.prepared_backup=None; plan.finish().map_err(vault_error)?; plan.s3_preflight_ready=true; }
+            if plan.no_upload || plan.download_only {
+                // A previous click must not authorize this apply; obtain a new, read-only receipt.
+                vault.s3_receipt=None;
+                if !plan.s3_preview_etag.as_deref().is_some_and(crate::s3_proof::strong_etag){return Err(AgentError::Vault("sync.errors.previewExpired".into()));}
+                return Ok(json!({"required":true,"purpose":"current","head":plan.remote_head,"etag":plan.s3_preview_etag}));
+            }
+            if !plan.preserve_previous{return Ok(json!({"required":false}));}
+            if !plan.s3_preview_etag.as_deref().is_some_and(crate::s3_proof::strong_etag) {
+                return Err(AgentError::Vault("sync.s3.protectedHead".into()));
+            }
+            if let (Some(h),Some(db),Some(r))=(&plan.remote_head,&vault.db,&vault.s3_receipt) {
+                if r.authorizes(crate::s3_proof::Purpose::Archive,&plan.id,&plan.location,h,plan.s3_preview_etag.as_deref(),db.vault_id()) {
+                    return Ok(json!({"required":false}));
+                }
+            }
+            Ok(json!({"required":true,"head":plan.remote_head,"etag":plan.s3_preview_etag}))
+        }
         AgentRequest::SyncVerifyHistory { location, heads } => {
             if compatibility_settings(vault)?.sync_location() != Some(location.as_str()) {
                 return Err(AgentError::Vault("sync.errors.configuration".into()));
@@ -134,6 +244,8 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             Ok(json!({"verified":verified}))
         }
         AgentRequest::SyncCancel => {
+            vault.prepared_backup=None;
+            vault.s3_receipt=None;
             vault.sync_plan = None;
             Ok(json!({"cancelled":true}))
         }
@@ -143,7 +255,15 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             }
             Ok(json!({"authorized":true}))
         }
+        AgentRequest::SyncUnchanged { location, head, version_token, download_only } => {
+            // Reject an expired session without extending it, locking it or creating a recovery point.
+            let active = compatibility_settings(vault)?;
+            let unchanged = active.sync_location() == Some(location.as_str()) &&
+                crate::sync_idle::matches(vault, &location, &head, version_token.as_deref(), download_only);
+            Ok(json!({"unchanged":unchanged}))
+        }
         AgentRequest::SyncStatus => {
+            if let Some(cached)=crate::sync_idle::cached_status(vault){return Ok(cached);}
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
             let config = credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
             let mut status = sync::status(db.conn()).map_err(vault_error)?;
@@ -151,16 +271,94 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             if let (Some(status), Some(password_status)) = (status.as_object_mut(), password_status.as_object()) {
                 status.extend(password_status.clone());
             }
+            crate::sync_idle::remember_status(vault, &mut status);
             Ok(status)
         }
         AgentRequest::SyncDisconnect => {
             if !vault.authorize_sensitive_operation() {
                 return Err(AgentError::Protocol("auth_required".into()));
             }
-            sync::disconnect(vault.db.as_ref().ok_or(AgentError::Locked)?.conn())
-                .map_err(vault_error)?;
+            let conn = vault.db.as_ref().ok_or(AgentError::Locked)?.conn();
+            let settings = credpivot_core::read_app_settings().map_err(|_| AgentError::Vault("sync.errors.settingsRead".into()))?;
+            let tx = conn.unchecked_transaction().map_err(|e| vault_error(e.into()))?;
+            if let Some(location) = settings.sync_location() {
+                sync::disconnect_location(&tx, location, settings.verified_object_location().is_some()).map_err(vault_error)?;
+            }
+            tx.commit().map_err(|e|vault_error(e.into()))?;
             vault.sync_plan = None;
             Ok(json!({"disconnected":true}))
+        }
+        AgentRequest::SyncRevisionCloudConfigure {settings,disconnect_location,disconnect_session,bootstrap_head,bootstrap_generation}=>{
+            if !vault.authorize_sensitive_operation(){return Err(AgentError::Protocol("auth_required".into()));}
+            let mut app=credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?;
+            if app.webdav.is_some()||app.google_drive.is_some()||app.aws_s3.is_some()||settings.as_ref().is_some_and(|s|!s.valid())
+              ||matches!((&app.revision_cloud,&settings),(Some(a),Some(b)) if a!=b){return Err(AgentError::Vault("sync.errors.configuration".into()));}
+            let db=vault.db.as_ref().ok_or(AgentError::Locked)?;
+            if bootstrap_head.is_some()||bootstrap_generation.is_some(){
+                let h=bootstrap_head.as_ref().ok_or(AgentError::Locked)?;let next=settings.as_ref().ok_or(AgentError::Locked)?;
+                if bootstrap_generation!=Some(crate::paths::read_vault_lock_generation()){return Err(AgentError::Locked);}
+                let cfg=credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
+                sync::verify_bootstrap_context(db.conn(),&cfg,vault.vmk.as_ref().ok_or(AgentError::Locked)?,&next.location,h).map_err(vault_error)?;
+            }
+            // Check in the same native request as the database transaction. A UI precheck cannot authorize a later vault.
+            if (settings.is_none() && !disconnect_session.as_ref().is_some_and(|s|Some(s.vault_id)==vault.db.as_ref().map(|d|d.vault_id()) && s.generation==crate::paths::read_vault_lock_generation()))
+              || (settings.is_some() && disconnect_session.is_some()) {return Err(AgentError::Locked);}
+            if (settings.is_none() && (disconnect_location.is_none() || disconnect_location.as_deref()!=app.revision_cloud.as_ref().map(|c|c.location.as_str())))
+                || (settings.is_some() && disconnect_location.is_some()) { return Err(AgentError::Vault("sync.errors.configuration".into())); }
+            let old=std::mem::replace(&mut app.revision_cloud,settings);
+            let tx = if let (None, Some(previous)) = (&app.revision_cloud, &old) {
+                let tx = db.conn().unchecked_transaction().map_err(|e| vault_error(e.into()))?;
+                sync::disconnect_location(&tx, &previous.location, true).map_err(vault_error)?;
+                Some(tx)
+            } else { None };
+            credpivot_core::write_app_settings(&app).map_err(|_|AgentError::Vault("sync.errors.settingsWrite".into()))?;
+            if let Some(tx)=tx {if let Err(e)=tx.commit(){app.revision_cloud=old;credpivot_core::write_app_settings(&app).map_err(|_|AgentError::Vault("sync.errors.settingsWrite".into()))?;return Err(vault_error(e.into()));}vault.sync_plan=None;}
+            Ok(json!({"saved":true}))
+        }
+        AgentRequest::SyncAwsS3Configure { settings, disconnect_location, disconnect_session, bootstrap_head, bootstrap_generation } => {
+            if !vault.authorize_sensitive_operation() {
+                return Err(AgentError::Protocol("auth_required".into()));
+            }
+            let mut app = credpivot_core::read_app_settings().map_err(|_| AgentError::Vault("sync.errors.settingsRead".into()))?;
+            if bootstrap_head.is_some() || bootstrap_generation.is_some() {
+                let h=bootstrap_head.as_ref().ok_or(AgentError::Locked)?;
+                let s=settings.as_ref().ok_or(AgentError::Locked)?;
+                if bootstrap_generation != Some(crate::paths::read_vault_lock_generation()) { return Err(AgentError::Locked); }
+                let cfg=credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
+                sync::verify_bootstrap_context(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(),&cfg,
+                    vault.vmk.as_ref().ok_or(AgentError::Locked)?,&s.location,h).map_err(vault_error)?;
+            }
+            if app.revision_cloud.is_some() || app.webdav.is_some() || app.google_drive.is_some()
+                || settings.as_ref().is_some_and(|s| !s.valid())
+                || matches!((&app.aws_s3,&settings), (Some(old),Some(next)) if old.location != next.location) {
+                return Err(AgentError::Vault("sync.errors.configuration".into()));
+            }
+            // Check in the same native request as the database transaction. A UI precheck cannot authorize a later vault.
+            if (settings.is_none() && !disconnect_session.as_ref().is_some_and(|s|Some(s.vault_id)==vault.db.as_ref().map(|d|d.vault_id()) && s.generation==crate::paths::read_vault_lock_generation()))
+              || (settings.is_some() && disconnect_session.is_some()) {return Err(AgentError::Locked);}
+            if (settings.is_none() && (disconnect_location.is_none() || disconnect_location.as_deref() != app.aws_s3.as_ref().map(|s|s.location.as_str())))
+                || (settings.is_some() && disconnect_location.is_some()) {
+                return Err(AgentError::Vault("sync.errors.configuration".into()));
+            }
+            let previous = std::mem::replace(&mut app.aws_s3, settings);
+            let disconnect = if let (None, Some(old)) = (&app.aws_s3, &previous) {
+                let tx = vault.db.as_ref().ok_or(AgentError::Locked)?.conn().unchecked_transaction().map_err(|e| vault_error(e.into()))?;
+                sync::disconnect_location(&tx, &old.location, true).map_err(vault_error)?;
+                Some(tx)
+            } else { None };
+            credpivot_core::write_app_settings(&app).map_err(|_| AgentError::Vault("sync.errors.settingsWrite".into()))?;
+            if let Some(tx) = disconnect {
+                if let Err(e) = tx.commit() {
+                    let rolled_back=credpivot_core::read_app_settings().and_then(|mut now|{
+                        if now.sync_location().is_some() { return Err(std::io::ErrorKind::WouldBlock.into()); }
+                        now.aws_s3=previous; credpivot_core::write_app_settings(&now)
+                    });
+                    if rolled_back.is_err() {return Err(AgentError::Vault("sync.errors.settingsWrite".into()));}
+                    return Err(vault_error(e.into()));
+                }
+                vault.sync_plan=None;
+            }
+            Ok(json!({"saved":true}))
         }
         AgentRequest::SyncGoogleDriveConfigure { settings } => {
             if !vault.authorize_sensitive_operation() {
@@ -168,16 +366,16 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             }
             let mut app = credpivot_core::read_app_settings()
                 .map_err(|_| AgentError::Vault("sync.errors.settingsRead".into()))?;
-            if app.webdav.is_some() || settings.as_ref().is_some_and(|config| !config.valid())
+            if app.revision_cloud.is_some() || app.webdav.is_some() || app.aws_s3.is_some() || settings.as_ref().is_some_and(|config| !config.valid())
                 || matches!((&app.google_drive, &settings), (Some(old), Some(new)) if old.location != new.location)
             {
                 return Err(AgentError::Vault("sync.errors.configuration".into()));
             }
             let previous = std::mem::replace(&mut app.google_drive, settings);
-            let disconnect = if app.google_drive.is_none() && previous.is_some() {
+            let disconnect = if let (None, Some(old)) = (&app.google_drive, &previous) {
                 let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
                 let tx = db.conn().unchecked_transaction().map_err(|error| vault_error(error.into()))?;
-                sync::disconnect(&tx).map_err(vault_error)?;
+                sync::disconnect_location(&tx, &old.location, false).map_err(vault_error)?;
                 Some(tx)
             } else {
                 None
@@ -238,6 +436,8 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
         }
         AgentRequest::SyncPrepare {
             location,
+            s3_etag,
+            version_token,
             download_only,
             legacy_head,
             head,
@@ -246,6 +446,11 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             remote_password,
         } => {
             vault.sync_plan = None;
+            vault.prepared_backup=None;
+            vault.s3_receipt=None;
+            if credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?.aws_s3.is_some_and(|s|s.location!=location) {
+                return Err(AgentError::Vault("sync.errors.configuration".into()));
+            }
             let direction = credpivot_core::sync_policy::get(&location)
                 .map_err(|_| AgentError::Vault("sync.policy.invalid".into()))?.vault;
             let download_only = download_only || !direction.upload;
@@ -256,10 +461,17 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             if download_only && head.is_none() { return Err(AgentError::Vault("sync.errors.remoteEmpty".into())); }
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
             let config = credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
+            let revision_channel=credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?.revision_cloud;
+            if revision_channel.as_ref().is_some_and(|c|c.location!=location){return Err(AgentError::Vault("sync.errors.configuration".into()));}
             if let Some(head) = &head {
                 // 上传成功但确认响应丢失时，重读相同已签名入口后恢复本地进度。
                 if strategy.is_none() {
-                    sync::acknowledge_observed(db.conn(), &config, &location, head).map_err(vault_error)?;
+                    if credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?
+                        .verified_object_location()==Some(location.as_str()) {
+                        if sync::s3_pending(db.conn(), &location).map_err(vault_error)?.is_some_and(|p|p.0==*head) {
+                            return Err(AgentError::Vault("sync.s3.confirmPending".into()));
+                        }
+                    } else if revision_channel.is_none() { sync::acknowledge_observed(db.conn(), &config, &location, head).map_err(vault_error)?; }
                 }
             }
             let bytes = remote_ovb
@@ -273,6 +485,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 })
                 .transpose()?;
             let password = Zeroizing::new(remote_password);
+            let idle_preview = crate::sync_idle::preview_version(vault, &location, version_token);
             let mut plan = sync::prepare(
                 db.conn(),
                 &config,
@@ -284,7 +497,9 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 &password,
             )
             .map_err(vault_error)?;
+            plan.s3_preview_etag = s3_etag.filter(|e|crate::s3_proof::strong_etag(e));
             plan.download_only = download_only;
+            plan.idle_preview_version = idle_preview;
             if legacy_head && plan.remote_head.is_none() {
                 let settings = credpivot_core::read_app_settings()
                     .map_err(|_| AgentError::Vault("sync.errors.settingsRead".into()))?;
@@ -304,6 +519,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             Ok(plan.preview_changes(offset, limit))
         }
         AgentRequest::SyncResolve { plan_id, decisions } => {
+            vault.prepared_backup=None;
             let plan = vault
                 .sync_plan
                 .as_mut()
@@ -351,6 +567,11 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             Ok(json!({"password":secret}))
         }
         AgentRequest::SyncApply { plan_id, host_name } => {
+            use crate::sync_backup_stage::{self as stage,Receipt};
+            let split = backup_only || ticket.is_some();
+            let before = split.then(||stage::stamp(vault,&plan_id,&host_name)).transpose()?;
+            if !split { vault.prepared_backup=None; }
+            if !backup_only {vault.verified_idle=None;}
             if !sync::valid_host_name(&host_name) {
                 return Err(AgentError::Vault("vault.syncHost.invalid".into()));
             }
@@ -361,8 +582,15 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                 .ok_or_else(|| AgentError::Vault("sync.errors.previewExpired".into()))?;
             let manual = plan.initial || plan.password_updated || plan.independent_password_confirmed
                 || plan.lineage_confirmation_required || !plan.conflicts.is_empty();
-            if manual && !vault.authorize_sensitive_operation() {
+            if manual && !(if backup_only {vault.sensitive_handoff_available()} else {vault.authorize_sensitive_operation()}) {
                 return Err(AgentError::Protocol("auth_required".into()));
+            }
+            if let Some(stamp)=&before {
+                let valid=vault.prepared_backup.as_ref().is_some_and(|r|
+                    r.matches(stamp,ticket.as_deref()) && (!backup_only || r.still_on_disk(&vault.vault_dir)));
+                if ticket.is_some() && !valid {return Err(stage::stale());}
+                if backup_only && valid {return Ok(vault.prepared_backup.as_ref().ok_or_else(stage::stale)?.result());}
+                if backup_only {vault.prepared_backup=None;}
             }
             // 预检、备份或归档失败时保留预览；直到开始写入才消费，允许用户直接重试。
             let plan = vault.sync_plan.as_mut().ok_or(AgentError::Locked)?;
@@ -374,55 +602,120 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             }
             plan.download_only |= !direction.upload;
             plan.host_name = host_name.trim().to_string();
+            let cloud_conf=credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?;
+            let rev_cloud=cloud_conf.revision_cloud;let aws=cloud_conf.aws_s3;
+            if rev_cloud.as_ref().is_some_and(|c|c.location!=plan.location){return Err(AgentError::Vault("sync.errors.configuration".into()));}
+            if aws.as_ref().is_some_and(|s|s.location!=plan.location) { return Err(AgentError::Vault("sync.errors.configuration".into())); }
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
-            let current = sync::capture(db.conn())
-                .map_err(|e| apply_error(e, "sync.errors.readLocal"))?;
+            let original_versions=match before.as_ref() { Some(s)=>s.db_versions,
+                None=>credpivot_core::checkpoint_versions(db.conn()).map_err(vault_error)? };
+            // The first call verifies this full fingerprint. The second requires its unforgeable
+            // matching native receipt and the same SQLite stamp; don't materialize the vault twice.
+            let local_changed = if ticket.is_none() {
+                let current=sync::capture(db.conn()).map_err(|e|apply_error(e,"sync.errors.readLocal"))?;
+                sync::fingerprint(&current).map_err(vault_error)? != plan.local_fingerprint
+            } else { false };
             let current_config =
                 credpivot_core::read_vault_json(&vault.vault_dir)
                     .map_err(|e| apply_error(e, "sync.errors.readLocal"))?;
-            if sync::fingerprint(&current).map_err(vault_error)? != plan.local_fingerprint
-                || sync::control_hash(&current_config).map_err(vault_error)?
+            if local_changed || sync::control_hash(&current_config).map_err(vault_error)?
                     != plan.local_control_hash
             {
                 crate::diagnostics::warn("sync_apply", "preview invalidated by local changes");
                 return Err(AgentError::Vault("sync.errors.localChanged".into()));
             }
-            if let Err(error) = plan.finish() {
-                return Err(apply_error(error, "sync.errors.previewValidation"));
+            if ticket.is_none() && (!plan.s3_preflight_ready || plan.download_only) {
+                plan.finish().map_err(|e|apply_error(e, "sync.errors.previewValidation"))?;
+            }
+            // Even without an upload, applying an old preview changes the local vault or its sync baseline.
+            if (aws.is_some()||rev_cloud.is_some()) && (plan.download_only||plan.no_upload) {
+                if let Some(head)=&plan.remote_head {
+                    let tag=plan.s3_preview_etag.as_deref().filter(|s|crate::s3_proof::strong_etag(s))
+                        .ok_or_else(||AgentError::Vault("sync.errors.previewExpired".into()))?;
+                    let verifies=|r:&crate::s3_proof::Receipt|r.authorizes(crate::s3_proof::Purpose::Current,
+                        &plan.id,&plan.location,head,Some(tag),db.vault_id());
+                    let verified=if backup_only {vault.s3_receipt.as_ref().is_some_and(verifies)}
+                        else {vault.s3_receipt.take().as_ref().is_some_and(verifies)};
+                    if !verified {return Err(AgentError::Vault("sync.errors.previewExpired".into()));}
+                }
+            }
+            // The receipt is created only by the independent, session-bound Rust HTTPS reader.
+            if !plan.no_upload && plan.preserve_previous && plan.remote_head.is_some() {
+                if aws.is_some()||rev_cloud.is_some() {
+                    let old=plan.remote_head.as_ref().ok_or(AgentError::Locked)?;
+                    if !vault.s3_receipt.as_ref().is_some_and(|p|p.authorizes(crate::s3_proof::Purpose::Archive,
+                        &plan.id, &plan.location, old, plan.s3_preview_etag.as_deref(), db.vault_id())) {
+                        return Err(AgentError::Vault("sync.s3.protectedHead".into()));
+                    }
+                    plan.s3_protected_parent=Some(old.mac.clone());
+                }
+            }
+            if (aws.is_some()||rev_cloud.is_some()) && plan.no_upload && sync::s3_pending(db.conn(),&plan.location).map_err(vault_error)?.is_some() {
+                return Err(AgentError::Vault("sync.s3.confirmPending".into()));
             }
             let switches = sync::control_hash(&plan.target_config).map_err(vault_error)?
                 != sync::control_hash(&current_config).map_err(vault_error)?;
-            if plan.no_upload && !plan.changes_local() && !switches {
-                sync::store_current(db.conn(), plan)
-                    .map_err(|e| apply_error(e, "sync.errors.applyLocal"))?;
-                vault.sync_plan = None;
-                return Ok(json!({"no_upload":true,"changed":false}));
-            }
             let changes = plan.changes_local();
+            let idle = plan.no_upload && !changes && !switches;
+            let required = !idle && (plan.initial || plan.lineage_confirmation_required || changes || switches);
+            let ordinary=common_point(plan,switches,changes);
+            let mut protect=|sample| protect_local(&vault.vault_dir,vault.vmk.as_ref().ok_or(AgentError::Locked)?,db,
+                &mut vault.latest_checkpoint,vault.rehearsal_epoch.load(std::sync::atomic::Ordering::Acquire),
+                original_versions,&plan.local_control_hash,ordinary,sample);
+            if backup_only {
+                let backup = if required {
+                    Some(protect(backup_sample)?)
+                } else {None};
+                let mut stamp=before.ok_or_else(stage::stale)?;
+                if let Some(v)=backup.as_ref().and_then(|b|b.native_versions()){stamp.db_versions=v;}
+                if stage::stamp(vault,&plan_id,&host_name)?!=stamp {return Err(stage::stale());}
+                let receipt=Receipt::new(stamp,backup);
+                let response=receipt.result();
+                vault.prepared_backup=Some(receipt);
+                return Ok(response); // no store_current, apply, publication or ACK in this call
+            }
+            let from_receipt = if ticket.is_some() {
+                let prepared = vault.prepared_backup.take().ok_or_else(stage::stale)?;
+                if prepared.backup.is_some()!=required {return Err(stage::stale());}
+                prepared.backup
+            } else {None};
+            let mut versions=before.as_ref().map(|stamp|stamp.db_versions);
+            if idle {
+                let plan = vault.sync_plan.as_ref().ok_or(AgentError::Locked)?;
+                let result = if plan.idle_preview_version.is_some() {
+                    crate::sync_idle::store(vault, plan, original_versions)
+                } else {
+                    sync::store_current_guarded(db.conn(), plan, versions).map(|()| false)
+                };
+                let verified = result.map_err(|e| apply_error(e, "sync.errors.applyLocal"))?;
+                vault.sync_plan = None;
+                return Ok(json!({"no_upload":true,"changed":false,"verified_idle":verified}));
+            }
             #[cfg(not(target_os = "android"))]
             let git_identity_changes = plan.changed_git_commit_identities()
                 .map_err(|error| apply_error(error, "sync.errors.previewValidation"))?;
             #[cfg(not(target_os = "android"))]
             let git_ssh_rules_changed = changes && !switches && plan.changes_git_ssh_rules()
                 .map_err(|error| apply_error(error, "sync.errors.previewValidation"))?;
-            let backup = if plan.initial || plan.lineage_confirmation_required || changes || switches {
-                Some(
-                    sync::backup_with_retention(
-                        &vault.vault_dir,
-                        vault.vmk.as_ref().ok_or(AgentError::Locked)?,
-                    )
-                    .map_err(|e| apply_error(e, "sync.errors.backup"))?,
-                )
-            } else {
-                None
+            let backup = if !required || ticket.is_some() {from_receipt} else {
+                Some(protect(backup_sample)?)
             };
-            let backup_path = backup.as_ref().map(|b| &b.path);
-            let backup_usage = backup.as_ref().and_then(|b| b.usage.as_ref());
+            let native_versions=backup.as_ref().and_then(|b|b.native_versions());
+            if let Some(v)=native_versions {versions=Some(v);}
+            let backup_path=backup.as_ref().map(|b|b.path());
+            let backup_usage=backup.as_ref().and_then(|b|b.usage());
+            let backup_kind=backup.as_ref().map(|b|b.kind());
             if backup.is_some() && backup_usage.is_none_or(|u| u.cleanup_pending) {
                 crate::diagnostics::warn("sync_apply", "local backup retention pending");
             }
             let (head, archive) = plan.archive()
                 .map_err(|e| apply_error(e, "sync.errors.archive"))?;
+            if let Some(stamp)=&before {
+                if stage::stamp(vault,&plan_id,&host_name)?!=*stamp ||
+                    !stage::saved_ok(&vault.vault_dir,backup.as_ref()) {return Err(stage::stale());}
+            } else if native_versions.is_some() && !stage::saved_ok(&vault.vault_dir,backup.as_ref()) {
+                return Err(stage::stale());
+            }
             let plan = vault.sync_plan.take().ok_or(AgentError::Locked)?;
             let mut local_applied = false;
             let applied: Result<()> = (|| {
@@ -460,8 +753,13 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                                 .map_err(|_| AgentError::Vault("sync.errors.switchVault".into()))?;
                         }
                     }
-                    crate::paths::persist_active_vault_dir(&next)
-                        .map_err(|_| AgentError::Vault("sync.errors.switchVault".into()))?;
+                    {
+                        // Keep external SQLite writers out between the final check and active-pointer switch.
+                        let _barrier=if let Some(v)=versions {Some(sync::guarded_write(
+                            vault.db.as_ref().ok_or(AgentError::Locked)?.conn(),Some(v)).map_err(vault_error)?)} else {None};
+                        crate::paths::persist_active_vault_dir(&next)
+                            .map_err(|_| AgentError::Vault("sync.errors.switchVault".into()))?;
+                    }
                     vault.db = Some(next_db);
                     vault.vault_dir = next;
                     vault.vmk = Some(Zeroizing::new(*plan.target_vmk));
@@ -469,7 +767,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                     // prepare 已验证将要采用的远端主密码，不能沿用旧保险库的验证时间。
                     vault.record_master_verification()?;
                 } else if changes {
-                    let apply = || sync::apply_plan(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head)
+                    let apply = || sync::apply_plan_guarded(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head,versions)
                         .map_err(|e| apply_error(e, "sync.errors.applyLocal"));
                     // 同库同步保留本机选钥记录，只有使用范围变化才使路由快照待刷新。
                     #[cfg(not(target_os = "android"))]
@@ -482,7 +780,7 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
                     apply()?;
                     local_applied = true;
                 } else {
-                    sync::store_pending(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head)
+                    sync::store_pending_guarded(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head,versions)
                         .map_err(|e| apply_error(e, "sync.errors.applyLocal"))?;
                 }
                 if changes || switches {
@@ -519,12 +817,12 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             let git_identity_update_pending = false;
             if plan.no_upload {
                 Ok(
-                    json!({"no_upload":true,"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"vault_switched":switches,
+                    json!({"no_upload":true,"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"backup_kind":backup_kind,"vault_switched":switches,
                         "git_identity_update_pending":git_identity_update_pending}),
                 )
             } else {
                 Ok(
-                    json!({"head":head,"ovb":STANDARD.encode(archive),"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"vault_switched":switches,
+                    json!({"head":head,"ovb":STANDARD.encode(archive),"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"backup_kind":backup_kind,"vault_switched":switches,
                         "git_identity_update_pending":git_identity_update_pending}),
                 )
             }
@@ -540,9 +838,24 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
             if let Some(upload) = drive_upload {
                 sync::remember_drive_upload(conn, &upload).map_err(vault_error)?;
             }
-            Ok(json!({"authorized":true,"preserve_previous":preserve_previous}))
+            let mut protected_parent=None;
+            if credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?
+                .verified_object_location()==Some(location.as_str()) && preserve_previous {
+                let (_,base,marker)=sync::s3_pending(conn,&location).map_err(vault_error)?.ok_or(AgentError::Locked)?;
+                if let Some(base)=base {
+                    if marker.as_deref()!=Some(&base.mac) {return Err(AgentError::Vault("sync.s3.protectedPending".into()));}
+                    protected_parent=marker;
+                }
+            }
+            Ok(json!({"authorized":true,"preserve_previous":preserve_previous,"s3_protected_parent":protected_parent}))
         }
         AgentRequest::SyncAcknowledge { location, head } => {
+            if credpivot_core::read_app_settings().map_err(|_|AgentError::Vault("sync.errors.settingsRead".into()))?
+                .verified_object_location()==Some(location.as_str()) && !vault.s3_receipt.as_ref().is_some_and(|p|
+                    vault.db.as_ref().is_some_and(|db|p.authorizes(crate::s3_proof::Purpose::Published,
+                        &head.revision,&location,&head,None,db.vault_id()))) {
+                return Err(AgentError::Vault("sync.s3.confirmPending".into()));
+            }
             let config = credpivot_core::read_vault_json(&vault.vault_dir).map_err(vault_error)?;
             sync::acknowledge(
                 vault.db.as_ref().ok_or(AgentError::Locked)?.conn(),

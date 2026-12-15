@@ -7,7 +7,7 @@ use std::{fs, io, path::PathBuf};
 // 本机位置、安装状态和同步连接不能被另一台设备的设置覆盖。
 const LOCAL_FIELDS: &[&str] = &[
     "updated_at_ms", "device_name", "vault_directory", "terminal_app_path",
-    "chrome_extension_id", "webdav", "google_drive", "sync_host_names", "launch_at_login",
+    "chrome_extension_id", "webdav", "google_drive", "aws_s3", "revision_cloud", "sync_host_names", "launch_at_login",
     "automatic_touch_id_cancel_limit",
 ];
 

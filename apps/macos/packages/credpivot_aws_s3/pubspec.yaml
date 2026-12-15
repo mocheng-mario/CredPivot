@@ -1,0 +1,13 @@
+name: credpivot_aws_s3
+description: AWS S3 and Cloudflare R2 conditional object transport for CredPivot vault sync.
+publish_to: none
+version: 0.1.0
+environment:
+  sdk: ^3.11.0
+dependencies:
+  aws_common: ^0.7.16
+  aws_signature_v4: ^0.6.13
+  crypto: ^3.0.7
+  http: ^1.6.0
+dev_dependencies:
+  test: ^1.25.0

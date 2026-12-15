@@ -35,6 +35,7 @@
 		A17C010B204400010003C045 /* credpivot-firefox-manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = A17C010C204400010003C045 /* credpivot-firefox-manifest.json */; };
 		A17C010D204400010003C045 /* credpivot-connect in Resources */ = {isa = PBXBuildFile; fileRef = A17C010E204400010003C045 /* credpivot-connect */; };
 		CP10F0012044CP0010003C045 /* CredPivotPlatform.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0012044CP0010003C045 /* CredPivotPlatform.swift */; };
+		CP10F0012044CP0010003C047 /* CloudKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0012044CP0010003C047 /* CloudKeychain.swift */; };
 		CP10F0022044CP0020003C045 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0022044CP0020003C045 /* MenuBarController.swift */; };
 		CP10F0032044CP0030003C045 /* LifecycleBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0032044CP0030003C045 /* LifecycleBridge.swift */; };
 		CP10F0042044CP0040003C045 /* CredPivotRustFFI.swift in Sources */ = {isa = PBXBuildFile; fileRef = CP10R0052044CP0050003C045 /* CredPivotRustFFI.swift */; };
@@ -98,6 +99,7 @@
 		A17C010C204400010003C045 /* credpivot-firefox-manifest.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "credpivot-firefox-manifest.json"; sourceTree = "<group>"; };
 		A17C010E204400010003C045 /* credpivot-connect */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = "credpivot-connect"; sourceTree = "<group>"; };
 		CP10R0012044CP0010003C045 /* CredPivotPlatform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredPivotPlatform.swift; sourceTree = "<group>"; };
+		CP10R0012044CP0010003C047 /* CloudKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudKeychain.swift; sourceTree = "<group>"; };
 		CP10R0022044CP0020003C045 /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarController.swift; sourceTree = "<group>"; };
 		CP10R0032044CP0030003C045 /* LifecycleBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LifecycleBridge.swift; sourceTree = "<group>"; };
 		CP10R0042044CP0040003C045 /* RustFFI.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = RustFFI.xcconfig; sourceTree = "<group>"; };
@@ -199,6 +201,7 @@
 				CP10R0052044CP0050003C045 /* CredPivotRustFFI.swift */,
 				CP10R0062044CP0060003C045 /* ProcessMemory.swift */,
 				CP10R0012044CP0010003C045 /* CredPivotPlatform.swift */,
+				CP10R0012044CP0010003C047 /* CloudKeychain.swift */,
 				CP10R0022044CP0020003C045 /* MenuBarController.swift */,
 				CP10R0032044CP0030003C045 /* LifecycleBridge.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
@@ -393,6 +396,7 @@
 				CP10F0042044CP0040003C045 /* CredPivotRustFFI.swift in Sources */,
 				CP10F0062044CP0060003C045 /* ProcessMemory.swift in Sources */,
 				CP10F0012044CP0010003C045 /* CredPivotPlatform.swift in Sources */,
+				CP10F0012044CP0010003C047 /* CloudKeychain.swift in Sources */,
 				CP10F0022044CP0020003C045 /* MenuBarController.swift in Sources */,
 				CP10F0032044CP0030003C045 /* LifecycleBridge.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,

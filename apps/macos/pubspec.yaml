@@ -1,14 +1,18 @@
 name: credpivot_macos
 description: CredPivot offline-first credential manager for macOS and Android
 publish_to: "none"
-version: 0.1.12+119
+version: 0.1.12+130
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
 
 dependencies:
+  credpivot_aws_s3:
+    path: packages/credpivot_aws_s3
   flutter:
     sdk: flutter
+  crypto: ^3.0.8
+  http: ^1.6.0
   ffi: ^2.1.0
   qr_flutter: ^4.1.0
 

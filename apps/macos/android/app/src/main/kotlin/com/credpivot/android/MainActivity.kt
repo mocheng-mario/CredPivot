@@ -11,6 +11,8 @@ import android.net.Uri
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.autofill.AutofillManager
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -40,6 +42,12 @@ import javax.net.ssl.HttpsURLConnection
 class MainActivity : FlutterActivity() {
     private val uiOwner = UUID.randomUUID().toString()
     private val worker = Executors.newSingleThreadExecutor()
+    // A DocumentsProvider may block indefinitely in open, write, or close. It never owns the vault worker.
+    private val exportIo = Executors.newSingleThreadExecutor()
+    private var activeExport: DocumentExport? = null
+    private var exportSignal: CancellationSignal? = null
+    private var exportReply: MethodChannel.Result? = null
+    private var exportPickerEpoch = 0L
     private val remoteVersionWorker = Executors.newSingleThreadExecutor()
     private val rehearsalWorker = Executors.newSingleThreadExecutor()
     private val rehearsalCloser = Executors.newCachedThreadPool()
@@ -207,15 +215,20 @@ class MainActivity : FlutterActivity() {
                     if (error == null) result.success(null) else failure(result, error)
                 }
             }
+            call.method == "verifyS3Read" -> work(result, remoteVersionWorker) {
+                NativeAgent.verifyS3Read(JSONObject(call.arguments as String))
+            }
             call.method == "agentRequest" -> work(result) {
                 val request = JSONObject(call.arguments as String)
-                require(request.optString("type") != "vault_rehearse_ovb") { "Use the isolated rehearsal worker" }
+                require(request.optString("type") !in setOf("vault_rehearse_ovb","sync_s3_verify")) { "Use the isolated worker" }
                 val raw = NativeAgent.raw(request.toString())
                 val response = JSONObject(raw)
                 if (response.optString("type") == "ok") {
                     val vaultSwitched = request.optString("type") == "sync_apply" &&
                         response.optJSONObject("payload")?.optBoolean("vault_switched") == true
-                    if (vaultSwitched || request.optString("type") in setOf("vault_create", "vault_create_from_template", "vault_change_password", "vault_reset_recovery_key", "vault_open_dir")) {
+                    val bootstrapOpened = request.optString("type") == "sync_bootstrap_activate" &&
+                        response.optJSONObject("payload")?.opt("bootstrap_activated") == true
+                    if (vaultSwitched || bootstrapOpened || request.optString("type") in setOf("vault_create", "vault_create_from_template", "vault_change_password", "vault_reset_recovery_key", "vault_open_dir")) {
                         // 旧指纹材料不能跨保险库或主密码槽位变更继续使用。
                         try { secure.disableBiometric() } catch (_: Exception) {}
                     }
@@ -225,6 +238,14 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 response.toString()
+            }
+            call.method == "unlockRestoredPassword" -> work(result) {
+                val args=call.arguments as? Map<*,*> ?: throw AgentFailure("locked","")
+                val id=args["vault_id"] as? String ?: throw AgentFailure("locked","")
+                val gen=(args["generation"] as? Number)?.toLong() ?: throw AgentFailure("locked","")
+                val password=args["password"] as? String ?: throw AgentFailure("locked","")
+                NativeAgent.call("unlock_password","password" to password,"expected_vault_id" to id,"expected_generation" to gen)
+                verification.persistPolicy(); true
             }
             call.method == "unlockPassword" -> work(result) {
                 NativeAgent.call("unlock_password", "password" to call.arguments)
@@ -247,6 +268,7 @@ class MainActivity : FlutterActivity() {
                 epoch.incrementAndGet()
                 verification.cancelAuthentication()
                 work(result) { NativeAgent.call("lock"); null }
+                cancelDocumentExport()
                 dropRehearsalInput(rehearsalInput)
             }
             // Android 没有 SSH/Git/浏览器清单等系统配置需要撤销。
@@ -293,7 +315,17 @@ class MainActivity : FlutterActivity() {
             call.method == "pickOpenFile" -> pickDocument(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
             }, result, readLimit = call.argument<Number>("ovb_limit_bytes")?.toLong() ?: BoundedDocumentInput.DEFAULT_BYTES)
+            call.method == "endCloudTransfer" -> {
+                val id=call.arguments as? String
+                if (id==null || !runCatching{UUID.fromString(id).toString()==id}.getOrDefault(false)) { result.error("file_path","临时文件标识无效",null);return }
+                rehearsalCloser.execute {
+                    try {NativeAgent.endCloudTransfer(id);main.post {result.success(null)}}
+                    catch (e:Exception) {main.post {failure(result,e)}}
+                }
+            }
             call.method == "androidExportDocument" -> {
+                if (documentResult != null || activeExport != null) { result.error("busy", "已有文件选择或保存正在进行", null); return }
+                exportPickerEpoch = epoch.get()
                 val args = call.arguments as Map<*, *>
                 val file = privateFile(args["path"] as String)
                 documentSource = file
@@ -320,6 +352,45 @@ class MainActivity : FlutterActivity() {
             call.method == "webdavReadRemoteVersion" -> work(result, remoteVersionWorker) {
                 val location = call.argument<String>("location") ?: return@work null
                 webdavRemoteVersion(location)
+            }
+            call.method in setOf("s3ReadCredentials", "s3StoreCredentials", "s3ForgetCredentials", "cloudReadCredential", "cloudStoreCredential", "cloudForgetCredential") -> work(result) {
+                requireUnlocked()
+                val args = call.arguments as? Map<*, *> ?: throw AgentFailure("sync.errors.configuration", "")
+                val loc = args["location"] as? String ?: throw AgentFailure("sync.errors.configuration", "")
+                if (!Regex("[a-f0-9]{64}").matches(loc)) throw AgentFailure("sync.errors.configuration", "")
+                val reply = NativeAgent.call("app_settings_get")
+                val config = reply.optJSONObject("settings") ?: throw AgentFailure("sync.errors.settingsRead", "")
+                if (reply.optString("warning").isNotEmpty()) throw AgentFailure("sync.errors.settingsRead", "")
+                if (args.containsKey("expected_vault_id") || args.containsKey("expected_generation")) {
+                    val status=NativeAgent.call("status")
+                    if (!status.optBoolean("unlocked") || args["expected_vault_id"] !is String ||
+                        status.optString("vault_id") != args["expected_vault_id"] ||
+                        (args["expected_generation"] as? Number)?.toLong() != status.optLong("vault_lock_generation",-1))
+                        throw AgentFailure("locked","")
+                }
+                val revision = call.method.startsWith("cloud")
+                val read = call.method == "s3ReadCredentials" || call.method == "cloudReadCredential"
+                val current = config.optJSONObject(if (revision) "revision_cloud" else "aws_s3")
+                val bound = current?.optString("location") == loc
+                val available = current == null && config.optJSONObject(if(revision) "aws_s3" else "revision_cloud") == null && config.optJSONObject("webdav") == null && config.optJSONObject("google_drive") == null
+                if (args["only_if_unbound"] == true && (call.method !in setOf("s3ForgetCredentials","cloudForgetCredential") || !available)) throw AgentFailure("sync.errors.configuration", "")
+                if (!bound && (read || !available)) throw AgentFailure("sync.errors.configuration", "")
+                val name = if(revision) "revision-cloud-$loc" else "aws-s3-$loc"
+                when (call.method) {
+                    "s3ReadCredentials", "cloudReadCredential" -> secure.read(name)?.let { bytes ->
+                        try { requireUnlocked(); bytes.toString(Charsets.UTF_8) } finally { bytes.fill(0) }
+                    }
+                    "s3StoreCredentials", "cloudStoreCredential" -> {
+                        val record = args["record"] as? String ?: throw AgentFailure("sync.errors.configuration", "")
+                        val bytes = record.toByteArray(Charsets.UTF_8)
+                        try {
+                            if (bytes.isEmpty() || bytes.size > 32768) throw AgentFailure("sync.errors.configuration", "")
+                            secure.write(name, bytes)
+                        } finally { bytes.fill(0) }
+                        null
+                    }
+                    else -> { secure.remove(name); null }
+                }
             }
             call.method == "androidSecureRead" || call.method == "androidSecureReadForSyncCheck" -> work(result) {
                 val location = call.arguments as String
@@ -562,17 +633,28 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
+        if (source != null) {
+            // Only the system chooser is exempt from background locking, never the provider transfer.
+            documentResult = null
+            val generation = exportPickerEpoch
+            val uri = data?.data
+            main.post {
+                if (!bridgeDestroyed && generation == epoch.get() && documentResult == null &&
+                    !isChangingConfigurations && !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
+                    lockBecauseBackgrounded()
+            }
+            if (resultCode != RESULT_OK || uri == null) { result.success(null); return }
+            if (bridgeDestroyed || generation != epoch.get()) { result.error("locked", "保存已取消", null); return }
+            exportDocument(source, uri, generation, result)
+            return
+        }
         if (resultCode != RESULT_OK || (data?.data == null && captured == null)) {
             captured?.delete(); documentResult = null; result.success(if (scan) emptyList<String>() else null); return
         }
         val uri = data?.data
         worker.execute {
             try {
-                val path = if (source != null) {
-                    contentResolver.openOutputStream(requireNotNull(uri), "wt")?.use { output -> source.inputStream().use { it.copyTo(output) } }
-                        ?: throw AgentFailure("file_write", "无法写入选定的文件")
-                    source.delete(); uri.toString()
-                } else if (captured != null) captured.absolutePath else {
+                val path = if (captured != null) captured.absolutePath else {
                     val target = File(cacheDir, "import-${UUID.randomUUID()}")
                     try {
                         contentResolver.openInputStream(requireNotNull(uri))?.use { input -> target.outputStream().use { output ->
@@ -591,6 +673,54 @@ class MainActivity : FlutterActivity() {
                 main.post { documentResult = null; result.success(response) }
             } catch (error: Exception) { captured?.delete(); main.post { documentResult = null; failure(result, error) } }
         }
+    }
+
+    private fun exportDocument(source: File, uri: Uri, generation: Long, result: MethodChannel.Result) {
+        val transfer = DocumentExport()
+        val signal = CancellationSignal()
+        activeExport = transfer; exportSignal = signal; exportReply = result
+        exportIo.execute {
+            val problem = try {
+                transfer.checkCurrent()
+                source.inputStream().use { input ->
+                    val fd = contentResolver.openFileDescriptor(uri, "wt", signal)
+                        ?: throw AgentFailure("file_write", "无法写入选定的文件")
+                    transfer.copy(input, ParcelFileDescriptor.AutoCloseOutputStream(fd))
+                }
+                null
+            } catch (error: Exception) { error }
+            main.post {
+                if (activeExport !== transfer) return@post
+                activeExport = null; exportSignal = null
+                val reply = exportReply
+                exportReply = null
+                if (reply == null || bridgeDestroyed) return@post
+                if (transfer.isCancelled || generation != epoch.get()) {
+                    reply.error("locked", "保存已取消；选定位置可能有未写完的文件，请勿使用", null)
+                } else if (problem != null) {
+                    reply.error("file_write", "保存失败；选定位置可能有未写完的文件，请勿使用", null)
+                } else {
+                    source.delete() // The private staging copy only; never delete a user's selected URI.
+                    reply.success(uri.toString())
+                }
+            }
+        }
+    }
+
+    private fun cancelDocumentExport() {
+        val transfer = activeExport ?: return
+        if (transfer.isCancelled) return
+        val signal = exportSignal
+        exportSignal = null
+        transfer.invalidate()
+        val reply = exportReply
+        exportReply = null
+        // Do not leave Flutter waiting on an uncooperative provider or accumulate queued retries.
+        // The writer retains its single slot until it exits; a new export fails busy meanwhile.
+        if (!bridgeDestroyed) reply?.error("locked", "保存已取消；选定位置可能有未写完的文件，请勿使用", null)
+        // Binder cancellation and close may block too; neither runs on main or the vault worker.
+        if (signal != null) rehearsalCloser.execute { try { signal.cancel() } catch (_: Exception) {} }
+        rehearsalCloser.execute { try { transfer.closeActive() } catch (_: Exception) {} }
     }
 
     private fun authorizeDriveAccount(result: MethodChannel.Result, email: String?, interactive: Boolean, expiredToken: String?) {
@@ -722,6 +852,7 @@ class MainActivity : FlutterActivity() {
         epoch.incrementAndGet(); verification.cancelAuthentication()
         channel.invokeMethod("onVaultLocked", null)
         worker.execute { try { NativeAgent.lockUiSession(uiOwner) } catch (_: Exception) {} }
+        cancelDocumentExport()
         dropRehearsalInput(rehearsalInput)
         worker.execute { clearTransferCache() }
     }
@@ -751,6 +882,8 @@ class MainActivity : FlutterActivity() {
         verification.cancelAuthentication()
         if (::channel.isInitialized) channel.setMethodCallHandler(null)
         dropRehearsalInput(rehearsalInput)
+        cancelDocumentExport()
+        exportIo.shutdown()
         rehearsalCloser.shutdown()
         rehearsalWorker.shutdown()
         remoteVersionWorker.shutdownNow()

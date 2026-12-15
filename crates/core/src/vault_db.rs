@@ -32,7 +32,10 @@ use uuid::Uuid;
 /// 已解锁工作库连接（M2）。
 pub struct VaultDatabase {
     conn: Connection,
+    // SQLite data_version is comparable only on the same open connection.
+    instance_id: Uuid,
     vault_id: Uuid,
+    sync_file_id: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for VaultDatabase {
@@ -43,9 +46,28 @@ impl std::fmt::Debug for VaultDatabase {
 
 impl VaultDatabase {
     pub fn open(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Self> {
+        let before = Self::file_id(vault_dir);
         let (conn, vault_id) = open_database_with_id(vault_dir, vmk)?;
-        Ok(Self { conn, vault_id })
+        let sync_file_id = before.filter(|id| Self::file_id(vault_dir) == Some(*id));
+        Ok(Self { conn, vault_id, instance_id: Uuid::new_v4(), sync_file_id })
     }
+
+    #[cfg(unix)]
+    fn file_id(vault_dir: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(vault_dir.join(crate::DB_FILENAME)).ok()?;
+        metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn file_id(_: &Path) -> Option<(u64, u64)> { None }
+
+    /// Current file identity must still refer to this connection's database.
+    pub fn sync_file_id(&self, vault_dir: &Path) -> Option<(u64, u64)> {
+        self.sync_file_id.filter(|id| Self::file_id(vault_dir) == Some(*id))
+    }
+
+    pub fn connection_id(&self) -> Uuid { self.instance_id }
 
     pub fn vault_id(&self) -> Uuid {
         self.vault_id

@@ -81,6 +81,13 @@ class AppDelegate: FlutterAppDelegate {
 
     if !Self.launchedForBrowser && !Self.launchedForTerminal {
       showMainWindow()
+      let warnings = AppRelauncher.resetWarnings.filter { ProcessInfo.processInfo.arguments.contains("--" + $0) }
+      if !warnings.isEmpty, let window = mainFlutterWindow {
+        let alert = NSAlert()
+        alert.messageText = NativePresentation.tr("localReset.section")
+        alert.informativeText = warnings.map { NativePresentation.tr($0) }.joined(separator: "\n")
+        alert.beginSheetModal(for: window, completionHandler: nil)
+      }
     }
   }
 

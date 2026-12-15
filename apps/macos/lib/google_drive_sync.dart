@@ -59,6 +59,18 @@ enum _SnapshotPrune { retained, skipped, deleted }
 enum GoogleDriveProbeResult { reuseRejected, reuseAllowed, inconclusive }
 
 class GoogleDriveSync {
+  // Scoped to this cleanup invocation, never global across concurrent auth/UI work.
+  static final Object _cleanupScope = Object();
+  static String cleanupRole(String method, Uri uri, int limit) {
+    if (uri.host == 'oauth2.googleapis.com') return 'auth';
+    if (method == 'DELETE') return 'delete';
+    if (method != 'GET' && method != 'HEAD') return 'write';
+    if (uri.path == '/drive/v3/files') return 'listing';
+    // Version/commit objects also use alt=media. Only the established full OVB lane is a snapshot.
+    if (uri.queryParameters['alt'] == 'media' && limit == _maxSnapshot) return 'snapshot';
+    return 'metadata';
+  }
+
   GoogleDriveSync._();
   static final instance = GoogleDriveSync._();
   static const _channel = MethodChannel('credpivot/agent');
@@ -224,7 +236,10 @@ class GoogleDriveSync {
 
   Future<Map<String, dynamic>> activeSettings() async {
     final result = await _agent({'type': 'app_settings_get'});
-    final settings = result['settings'] as Map;
+    return presentIfConfigured(result['settings'] as Map);
+  }
+
+  Map<String,dynamic> presentIfConfigured(Map settings) {
     final drive = settings[googleDriveProvider];
     return drive is Map ? _present(Map<String, dynamic>.from(drive)) : {};
   }
@@ -279,6 +294,9 @@ class GoogleDriveSync {
         final reply = await _channel.invokeMapMethod<String, dynamic>('googleDriveRequest', {
           'method': method,
           'url': uri.toString(),
+          if (Zone.current[_cleanupScope] case final int run) ...{
+            'cleanup_meter': run, 'cleanup_role': cleanupRole(method,uri,limit),
+          },
           'headers': headers,
           'limit': limit,
           if (bytes != null) 'body': bytes is Uint8List ? bytes : Uint8List.fromList(bytes),
@@ -1091,6 +1109,7 @@ class GoogleDriveSync {
     await _verifyFolder(generation, session, config);
     final tip = await _tip(generation, session, config);
     if (tip == null) return {'empty': true, 'location': config['location'], 'legacy_head': config['_legacy_layout'] == true};
+    if (args['head_only'] == true) return {'head_only':true, 'head':tip.head, 'location':config['location'], 'etag':tip.id};
     if (args['etag'] == tip.id) return {'not_modified': true, 'location': config['location'], 'etag': tip.id};
     final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${tip.snapshotId}',
         query: {'alt': 'media'}, limit: _maxSnapshot);
@@ -1950,7 +1969,16 @@ class GoogleDriveSync {
   }
 
   Future<Map<String, dynamic>> invoke(String method, Map<String, dynamic> settings,
-      [Map<String, dynamic>? arguments]) async {
+      [Map<String, dynamic>? arguments]) {
+    final run = arguments?['cleanup_meter'];
+    if (method == 'webdavCleanup' && Platform.isMacOS && run is int && run > 0) {
+      return runZoned(() => _invoke(method,settings,arguments),zoneValues:{_cleanupScope: run});
+    }
+    return _invoke(method,settings,arguments);
+  }
+
+  Future<Map<String, dynamic>> _invoke(String method, Map<String, dynamic> settings,
+      Map<String, dynamic>? arguments) async {
     final args = arguments ?? <String, dynamic>{};
     final generation = _generation;
     if (method == 'webdavSave') return _save(settings, args);
@@ -1982,8 +2010,10 @@ class GoogleDriveSync {
     }
     final bootstrap = method == 'webdavBootstrapRead';
     final config = bootstrap ? args : settings;
-    final compatibilityOnly = method == 'webdavRead' && args['compatibility_only'] == true;
+    final compatibilityOnly = method == 'webdavRead' && (args['head_only'] == true || args['compatibility_only'] == true);
     if (compatibilityOnly) {
+      if(args['head_only']==true && args['expected_location']!=null && args['expected_location']!=config['location'])
+        throw error('sync.errors.configuration');
       await _agent({'type': 'sync_compatibility_access', 'location': config['location']});
       _check(generation);
     }

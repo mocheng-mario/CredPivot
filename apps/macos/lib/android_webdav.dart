@@ -626,6 +626,7 @@ class AndroidWebDav {
       String? tag;
       if (readOnly) { try { tag = _commitToken(current); } on PlatformException { tag = null; } }
       else { tag = _commitToken(current); }
+      if (args['head_only'] == true) return {'head_only':true, 'head':head, 'location':config['location'], if (tag != null) 'etag':tag};
       if (attempt == 0 && tag != null && args['etag'] == tag) {
         return {'not_modified': true, 'location': config['location']};
       }
@@ -1555,7 +1556,8 @@ class AndroidWebDav {
     _busy = true;
     _bootstrapRead = method == 'webdavBootstrapRead' || method == 'webdavBootstrapTemplate';
     final epoch = _epoch;
-    final compatibilityOnly = method == 'webdavRead' && args['compatibility_only'] == true;
+    final headOnly = method == 'webdavRead' && args['head_only'] == true;
+    final compatibilityOnly = method == 'webdavRead' && (headOnly || args['compatibility_only'] == true);
     final checks = <Map<String, dynamic>>[];
     try {
       if (finalCommit) {
@@ -1576,9 +1578,12 @@ class AndroidWebDav {
       if (compatibilityOnly) {
         final access = await _agent({'type': 'sync_compatibility_access'});
         final webdav = access['webdav'], policy = access['policy'];
-        if (webdav is! Map || policy is! Map) _fail('sync.errors.configuration');
+        if (webdav is! Map || policy is! Map ||
+            (headOnly && args['expected_location']!=null && args['expected_location']!=webdav['location'])) {
+          _fail('sync.errors.configuration');
+        }
         final config = {...Map<String, dynamic>.from(webdav), '_sync_policy': policy, '_compatibility_only': true};
-        return await _read(config, const {}, epoch);
+        return await _read(config, {'head_only':headOnly}, epoch);
       }
       await _check(epoch);
       if (_bootstrapRead) {

@@ -54,6 +54,7 @@ enum CredPivotRustFFI {
     DispatchQueue.global(qos: .utility).async { credpivot_browser_auth_event(stage, elapsed) }
   }
   static func start() -> Int32 {
+    installPrivateCloudVerifier()
     let name = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
     setenv("CREDPIVOT_DEVICE_NAME", name, 1)
     let code = credpivot_agent_start()

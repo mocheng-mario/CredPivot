@@ -10,12 +10,28 @@ import 'credential_confirm.dart';
 import 'touch_id_gate.dart';
 import 'android_webdav.dart';
 import 'google_drive_setup.dart';
+import 'aws_s3_setup.dart';
+import 'cloud_channel_setup.dart';
+import 'cloud_channel_transport.dart';
+import 'cloud_revision_sync.dart';
+import 'aws_s3_sync.dart';
 import 'remote_lock.dart';
 import 'google_drive_sync.dart';
 import 'sync_scopes.dart';
+import 'sync_schedule.dart';
+import 'sync_monitor.dart';
+
+enum VaultVersionVerdict { unchanged, needsFull, unavailable }
 
 /// 生命周期属于 App，而非侧边栏页面；离开同步页后仍可同步，锁定则取消网络操作。
 class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
+  WebDavSync({AwsS3Sync? awsS3, SyncMonitor? monitor})
+      : _s3 = awsS3 ?? AwsS3Sync.instance,
+        _ownsMonitor = monitor == null,
+        monitor = monitor ?? SyncMonitor();
+  final AwsS3Sync _s3;
+  final bool _ownsMonitor;
+  bool _disposed = false;
   static final instance = WebDavSync();
   static const _channel = MethodChannel('credpivot/agent');
   Map<String, dynamic> settings = {}, status = {}, preview = {};
@@ -27,10 +43,14 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get vaultUpload => scopeEnabled(policy, 'vault', 'upload');
   bool get writesPaused => settings['writes_paused'] == true;
   bool get usesGoogleDrive => settings['provider'] == googleDriveProvider;
-  bool get _usesNutstoreWebDav => !usesGoogleDrive && (settings['provider'] == 'nutstore' ||
+  bool get usesRevisionCloud=>settings['provider']==revisionProvider;
+  bool get manualCloud=>usesS3||usesRevisionCloud;
+  bool get usesS3 => settings['provider'] == awsS3Provider;
+  bool get _usesNutstoreWebDav => !usesGoogleDrive && !manualCloud && (settings['provider'] == 'nutstore' ||
       Uri.tryParse(settings['root']?.toString() ?? '')?.host.toLowerCase() == 'dav.jianguoyun.com');
   bool _nutstoreLockEnabled = false;
   bool _lockJournalBlocked = false;
+  bool _recoverReleaseOnUnlock = false;
   bool get nutstoreLockEnabled => _nutstoreLockEnabled;
   bool get lockJournalBlocked => _lockJournalBlocked;
   bool get canUploadVault => vaultUpload && (_usesNutstoreWebDav
@@ -38,22 +58,30 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get _manualConfirmationPending => _usesNutstoreWebDav && canUploadVault &&
       _manualPreviewLocation == settings['location'];
   bool get anyDownload => syncScopeNames.keys.any((kind) => scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
-  bool get settingsDownload => !usesGoogleDrive && syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
+  bool get settingsDownload => !usesGoogleDrive && !manualCloud && syncScopeNames.keys.any((kind) => kind != 'vault' && scopeSupported(kind) && scopeEnabled(policy, kind, 'download'));
   Map<String, dynamic>? _remote;
   bool unlocked = false, busy = false, _started = false, _attention = false;
   bool _compatibilityBlocked = false;
   bool storageUploadPaused = false;
   bool _interacting = false;
   int _epoch = 0, _failures = 0;
-  DateTime _due = DateTime.now(),
-      _retryAfter = DateTime.fromMillisecondsSinceEpoch(0),
-      _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
+  final _schedule = SyncSchedule();
+  final SyncMonitor monitor;
+  Duration _retryAfter = Duration.zero, _serverRetryAfter = Duration.zero;
+  String? _retryLocation;
+  void _syncRetryLocation(Object? next) {
+    final value=next is String ? next : null;
+    if(value==_retryLocation)return;
+    _retryLocation=value;
+    _retryAfter=Duration.zero; _serverRetryAfter=Duration.zero; _failures=0;
+  }
+  bool _ownChange = false;
   bool _rebasing = false;
   String? _manualPreviewLocation;
   Timer? _timer;
   RemoteLock? _remoteLock;
   String? _remoteLockKey;
-  DateTime _lockedVersionDue = DateTime.fromMillisecondsSinceEpoch(0);
+  Duration _lockedVersionDue = Duration.zero;
   ({String location, String revision, Duration interval})? _lockedVersionCheck;
   bool _checkingLockedVersion = false;
   String? _remoteChangedWhileLocked;
@@ -61,12 +89,13 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   int _storageRevision = 0;
   String error = '', backupPath = '', remoteBackupPath = '';
   Map<String, dynamic>? backupUsage;
+  String backupKind = 'ovb';
   String cleanupNotice = '';
   String settingsNotice = '';
   String templateError = '';
   DateTime? templateUploadedAt;
   String progress = '', lastResult = '';
-  String compatibilityResult = '';
+  String compatibilityResult = '', versionCheckResult = '';
   String compatibilityPendingResult = '';
   Map<String, dynamic>? errorRecord;
   Future<void> Function(String message)? onFailure;
@@ -117,8 +146,26 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
   bool get canApplyPreview => unlocked && hasPreview && !busy && !scopesChanged && unresolvedConflicts.isEmpty;
 
+  @override
+  void notifyListeners() {
+    // Async finally blocks may still unwind after the session has been retired.
+    if (!_disposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    stop();
+    _disposed = true;
+    _refreshAgain = false;
+    onFailure = null;
+    monitor.clear(notify: false);
+    if (_ownsMonitor) monitor.dispose();
+    super.dispose();
+  }
+
   void start() {
-    if (_started) return;
+    if (_disposed || _started) return;
     _started = true;
     WidgetsBinding.instance.addObserver(this);
     AgentBridge.vaultChanges.addListener(_changed);
@@ -126,6 +173,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void stop() {
+    if (_disposed) return;
+    // Invalidate even locked-session reads, not only an unlocked -> locked transition.
+    _epoch++;
     _timer?.cancel();
     _timer = null;
     AgentBridge.vaultChanges.removeListener(_changed);
@@ -136,29 +186,36 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _changed() {
+    if (_disposed || _ownChange) return;
+    versionCheckResult='';
+    _schedule.changed();
     if (busy) return;
-    _due = DateTime.now().add(const Duration(seconds: 15));
     // 业务数据变化后旧预览不能继续应用，需重新生成；Agent 也会检查内容指纹。
     preview = {};
+    _remote = null;
     if (unlocked) refresh().catchError((Object _) {});
     notifyListeners();
   }
 
   void setUnlocked(bool value) {
-    if (unlocked == value) return;
+    if (_disposed || unlocked == value) return;
     unlocked = value;
     _epoch++;
+    _recoverReleaseOnUnlock = value;
+    versionCheckResult='';
+    _schedule.resetSession();
     if (!value) {
+      monitor.clear(notify:false);
       final location = settings['location'];
       final revision = (status['known_head'] as Map?)?['revision'];
       _lockedVersionCheck = null;
       _remoteChangedWhileLocked = null;
-      if (connected && !usesGoogleDrive && vaultDownload && settings['automatic'] == true &&
+      if (connected && !usesGoogleDrive && !manualCloud && vaultDownload && settings['automatic'] == true &&
           location is String && revision is String) {
         final seconds = ((settings['interval_seconds'] as num?)?.toInt() ?? 300).clamp(60, 86400).toInt();
         final interval = Duration(seconds: seconds);
         _lockedVersionCheck = (location: location, revision: revision, interval: interval);
-        _lockedVersionDue = DateTime.now().add(interval);
+        _lockedVersionDue = _schedule.now + interval;
       }
       preview = {};
       status = {};
@@ -185,25 +242,39 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       _invoke('webdavCancel').catchError((Object _) => <String, dynamic>{});
     } else {
       _lockedVersionCheck = null;
-      _due = DateTime.now();
+      _schedule.wake('unlock');
       refresh().catchError((Object _) {});
     }
     // 调用者可能正在构建页面，通知放到本帧之后。
-    WidgetsBinding.instance.addPostFrameCallback((_) => notifyListeners());
+    final epoch = _epoch;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_disposed && epoch == _epoch) notifyListeners();
+    });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && unlocked) _due = DateTime.now();
+    if (state == AppLifecycleState.resumed && unlocked) _schedule.wake('foreground');
   }
 
   Future<Map<String, dynamic>> _invoke(String method, [Map<String, dynamic>? args]) async {
+    if (_disposed) throw StateError('WebDavSync is disposed');
+    final epoch = _epoch;
     final drive = GoogleDriveSync.instance;
     if (method == 'webdavSettings') {
-      final active = await drive.activeSettings();
+      final payload = await _agent({'type': 'app_settings_get'});
+      if (_disposed || epoch != _epoch) throw StateError('Sync session changed');
+      final config = payload['settings'] as Map;
+      if (config[awsS3Provider] case final Map aws) return AwsS3Sync.present(aws);
+      if(config[revisionProvider] case final Map c)return RevisionCloud.present(c);
+      final active = drive.presentIfConfigured(config);
       if (active.isNotEmpty) return active;
     } else if (method == 'webdavCancel') {
+      _s3.cancel();RevisionCloud.instance.cancel();
       drive.cancel();
+    } else if(usesRevisionCloud||args?['provider']==revisionProvider){return RevisionCloud.instance.invoke(method,settings,args);
+    } else if (usesS3 || args?['provider'] == awsS3Provider) {
+      return _s3.invoke(method, settings, args);
     } else if (usesGoogleDrive || args?['provider'] == googleDriveProvider) {
       return drive.invoke(method, settings, args);
     }
@@ -211,19 +282,46 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     return Map<String, dynamic>.from(await _channel.invokeMethod<Map>(method, args) ?? {});
   }
   Future<Map<String, dynamic>> _native(String method, [Map<String, dynamic>? args]) => _invoke(method, args);
-  Future<Map<String, dynamic>> _agent(Map<String, dynamic> args) async =>
-      AgentBridge.payloadOf(await AgentBridge.request(args));
-  Future<void> refresh() async {
-    if (!unlocked) return;
+  Future<Map<String, dynamic>> _agent(Map<String, dynamic> args) async {
+    if (_disposed) throw StateError('WebDavSync is disposed');
+    return AgentBridge.payloadOf(await AgentBridge.request(args));
+  }
+  ({int epoch,Future<void> flight})? _refreshFlight;
+  bool _refreshAgain=false;
+  Future<void> refresh() {
+    if(_disposed || !unlocked)return Future.value();
+    final epoch=_epoch, old=_refreshFlight;
+    if(old!=null && old.epoch==epoch){_refreshAgain=true;return old.flight;}
+    _refreshAgain=false;
+    final flight=() async {
+      do {
+        _refreshAgain=false;
+        try {
+          await _refreshState();
+        } catch (_) {
+          if (!_disposed && epoch == _epoch) rethrow;
+        }
+      } while(!_disposed && _refreshAgain && unlocked && epoch==_epoch);
+    }().whenComplete((){if(_refreshFlight?.epoch==epoch)_refreshFlight=null;});
+    _refreshFlight=(epoch:epoch,flight:flight);
+    return flight;
+  }
+  Future<void> _refreshState() async {
+    if (_disposed || !unlocked) return;
     final epoch = _epoch;
+    bool current() => !_disposed && unlocked && epoch == _epoch;
     final nextSettings = await _native('webdavSettings');
+    if (!current()) return;
     final nextPolicy = await loadSyncScopes(nextSettings['location']?.toString() ?? '');
+    if (!current()) return;
     final nextStatus = await _agent({'type': 'sync_status'});
+    if (!current()) return;
     final hostInfo = await AgentBridge.syncHostInfo();
-    if (epoch != _epoch || !unlocked) return;
+    if (!current()) return;
     if (_remoteChangedWhileLocked != nextSettings['location']) _remoteChangedWhileLocked = null;
     if (settings['location'] != nextSettings['location']) {
       _resetCompatibility();
+      versionCheckResult='';
       templateError = '';
       templateUploadedAt = null;
       scopeDraft = null;
@@ -233,8 +331,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       cleanupNotice = '';
       settingsNotice = '';
       storageUploadPaused = false;
-      _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
-      _retryAfter = _serverRetryAfter;
+      _syncRetryLocation(nextSettings['location']);
     }
     if (writesPaused != (nextSettings['writes_paused'] == true)) {
       preview = {};
@@ -243,6 +340,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
     settings = nextSettings;
     await _loadNutstoreLockEnabled();
+    if (!current()) return;
     policy = nextPolicy;
     if (scopeDraft != null && sameSyncScopes(scopeDraft!, policy)) {
       scopeDraft = null;
@@ -250,33 +348,40 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (nextStatus['pending_upload'] != true) compatibilityPendingResult = '';
     status = {...nextStatus, ...hostInfo};
+    unawaited(_recoverNutstoreRelease());
     notifyListeners();
   }
 
   void _automatic() {
-    final now = DateTime.now();
+    if (_disposed) return;
+    final now = _schedule.now;
     if (!unlocked) {
       unawaited(_checkLockedRemoteVersion(now));
       return;
     }
-    if (busy || _checkingLockedVersion || _storageBusy || _showingFailure || _interacting || now.isBefore(_retryAfter)) return;
-    if (!configured ||
+    if (busy || _checkingLockedVersion || _storageBusy || _showingFailure || _interacting || now < _retryAfter) return;
+    // 快速重新解锁时，旧会话可能还在写入待释放记录。
+    if (_recoverReleaseOnUnlock && _usesNutstoreWebDav) {
+      unawaited(_recoverNutstoreRelease());
+      return;
+    }
+    if (manualCloud || !configured ||
         !anyDownload ||
         settings['automatic'] != true ||
-        now.isBefore(_due)) {
+        !_schedule.ready) {
       return;
     }
     if (!vaultDownload || !connected || _attention || _compatibilityBlocked || needsPassword || hasPreview || _manualConfirmationPending) {
-      if (settingsDownload) _run(_syncSettings, vaultOperation: false, allowBackground: true);
-    } else { check(); }
+      if (settingsDownload) _run(_syncSettings, vaultOperation: false, allowBackground: true, trigger: _schedule.cause);
+    } else { check(trigger: _schedule.cause); }
   }
 
-  Future<void> _checkLockedRemoteVersion(DateTime now) async {
+  Future<void> _checkLockedRemoteVersion(Duration now) async {
     final check = _lockedVersionCheck;
     if (check == null || busy || _checkingLockedVersion || _remoteChangedWhileLocked != null ||
-        now.isBefore(_lockedVersionDue) || now.isBefore(_serverRetryAfter)) return;
+        now < _lockedVersionDue || now < _serverRetryAfter) return;
     _checkingLockedVersion = true;
-    _lockedVersionDue = now.add(check.interval);
+    _lockedVersionDue = now + check.interval;
     final epoch = _epoch;
     try {
       final result = await _channel.invokeMapMethod<String, dynamic>('webdavReadRemoteVersion', {'location': check.location});
@@ -293,31 +398,44 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _run(Future<void> Function(int epoch) action,
-      {bool vaultOperation = true, bool scheduleNext = true, bool allowBackground = false}) async {
+      {bool vaultOperation = true, bool scheduleNext = true, bool allowBackground = false, String? trigger}) async {
     if (busy || !unlocked || _showingFailure) return;
+    final epoch = _epoch;
+    final location = settings['location'];
+    bool current() => unlocked && epoch == _epoch && settings['location'] == location;
     busy = true;
+    if (scheduleNext) _schedule.started();
     if (vaultOperation) {
+      versionCheckResult='';
       error = '';
       errorRecord = null;
       lastResult = '';
       compatibilityPendingResult = '';
     }
     progress = 'sync.progress.working';
-    notifyListeners();
-    final epoch = _epoch;
+    SyncRun? trace;
+    var started = false;
     var failed = false;
     String? compatibilityFailure;
     Object? compatibilityFailureLocation;
     try {
-      await AgentBridge.withVaultOperation(() => action(epoch), allowBackground: allowBackground);
-      if (epoch == _epoch && vaultOperation) {
+      notifyListeners();
+      if (!current()) return;
+      if (trigger != null) trace = await monitor.begin(trigger);
+      if (!current()) return;
+      await AgentBridge.withVaultOperation(() async {
+        if (!current()) return;
+        started = true;
+        await action(epoch);
+      }, allowBackground: allowBackground);
+      if (started && epoch == _epoch && vaultOperation) {
         _failures = 0;
         if (vaultOperation) _attention = false;
         // 清理虽不影响同步成功，但服务端限流仍约束整条连接，不能在成功收尾时清掉。
         _retryAfter = _serverRetryAfter;
       }
     } catch (e) {
-      if (epoch == _epoch && unlocked) {
+      if (epoch == _epoch && unlocked && (started || current())) {
         failed = true;
         if (vaultOperation && _isCompatibilityFailure(e)) {
           compatibilityFailure = _operationError(e);
@@ -334,14 +452,15 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         } catch (_) {}
       }
     } finally {
-      if (epoch == _epoch && scheduleNext) {
-        _due = DateTime.now().add(Duration(
-            seconds: (settings['interval_seconds'] as num?)?.toInt() ?? 300));
+      final cancelled = epoch != _epoch || (!started && !current());
+      if (!cancelled && scheduleNext) {
+        _schedule.finished(Duration(seconds: (settings['interval_seconds'] as num?)?.toInt() ?? 300));
       }
+      if (trace != null) unawaited(monitor.finish(trace, failed: failed, cancelled: cancelled));
       busy = false;
       progress = '';
       final sameConnection = compatibilityFailure == null || compatibilityFailureLocation == settings['location'];
-      final handler = failed && epoch == _epoch && unlocked && sameConnection ? onFailure : null;
+      final handler = failed && !cancelled && unlocked && sameConnection ? onFailure : null;
       final message = handler == null ? '' : compatibilityFailure ?? failureMessage;
       _showingFailure = handler != null;
       notifyListeners();
@@ -376,9 +495,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     _attention = !retryable;
     final serverDelay = problem is PlatformException && problem.details is Map
         ? (problem.details as Map)['retry_after'] : null;
-    _retryAfter = DateTime.now().add(Duration(seconds: serverDelay is num
+    _retryAfter = _schedule.now + Duration(seconds: serverDelay is num
         ? serverDelay.toInt().clamp(60, 86400).toInt()
-        : (60 * (1 << _failures.clamp(0, 6).toInt())).clamp(60, 3600).toInt()));
+        : (60 * (1 << _failures.clamp(0, 6).toInt())).clamp(60, 3600).toInt());
     _recordRateLimit(problem);
     error = _operationError(problem);
   }
@@ -426,11 +545,11 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
     final seconds =
         error.details is Map ? (error.details as Map)['retry_after'] : null;
-    final until = DateTime.now().add(Duration(
+    final until = _schedule.now + Duration(
         seconds:
-            seconds is num ? seconds.toInt().clamp(1, 86400).toInt() : 120));
-    if (until.isAfter(_serverRetryAfter)) _serverRetryAfter = until;
-    if (_serverRetryAfter.isAfter(_retryAfter)) _retryAfter = _serverRetryAfter;
+            seconds is num ? seconds.toInt().clamp(1, 86400).toInt() : 120);
+    if (until > _serverRetryAfter) _serverRetryAfter = until;
+    if (_serverRetryAfter > _retryAfter) _retryAfter = _serverRetryAfter;
   }
 
   static const _bytesPerMiB = 1024 * 1024;
@@ -513,12 +632,11 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           'verify': values['verify'] != false,
         });
         if (epoch != _epoch) return;
-        if (settings['location'] != saved['location']) {
+            if (settings['location'] != saved['location']) {
           _resetCompatibility();
           templateError = '';
           templateUploadedAt = null;
-          _serverRetryAfter = DateTime.fromMillisecondsSinceEpoch(0);
-          _retryAfter = _serverRetryAfter;
+          _syncRetryLocation(saved['location']);
         }
         settings = saved;
         preview = {};
@@ -556,16 +674,22 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     progress = 'sync.progress.preparing';
     notifyListeners();
     try {
-      final remote = await _native('webdavRead',
-          _remote?['etag'] is String ? {'etag': _remote!['etag']} : null);
+      monitor.stage('download');
+      // Full fallback is unconditional. Keep only small metadata for Apply, not an
+      // entire base64 OVB for as long as the user leaves a preview or password dialog open.
+      final source = await _native('webdavRead');
       if (!isCurrent()) return;
-      if (remote['not_modified'] != true) _remote = remote;
-      final source = _remote;
-      if (source == null || source['location'] != location) throw StateError('sync context changed');
+      if (source['not_modified'] == true || source['location'] != location) throw StateError('sync context changed');
+      _remote = {for (final key in ['head','etag','location','empty','legacy_head'])
+        if (source.containsKey(key)) key:source[key]};
+      if (source['remote_ovb'] is String) monitor.transferred(source['remote_ovb'] as String, upload:false);
+      monitor.stage('prepare');
       final result = await _agent({
         'type': 'sync_prepare',
         'location': location,
         'head': source['head'],
+        if (manualCloud && source['etag'] is String) 's3_etag': usesRevisionCloud?boundRevision(source['etag'] as String):source['etag'],
+        if (!manualCloud && source['etag'] is String) 'version_token': source['etag'],
         'remote_ovb': source['remote_ovb'],
         if (source['legacy_head'] == true) 'legacy_head': true,
         if (!canUploadVault) 'download_only': true,
@@ -590,24 +714,127 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
                 strategy: strategy, remotePassword: remotePassword);
           }
         } finally { await _syncSettings(epoch); }
-      }, allowBackground: true);
+      }, allowBackground: true, trigger:'manual');
   Future<void> confirmPasswordChange(String password) => _run((epoch) async {
         try {
           await _prepare(epoch, remotePassword: password);
           if (epoch == _epoch) await refresh();
         } finally { await _syncSettings(epoch); }
       }, allowBackground: true);
-  Future<void> check() => _run((epoch) async {
+  // The comparison has no path to prepare/apply/pending/ACK, settings or retention.
+  Future<VaultVersionVerdict> _probeVaultVersion(int epoch, {bool inspectLockJournal=false}) async {
+    final location = settings['location'];
+    final downloadOnly = !canUploadVault;
+    bool eligible() => unlocked && !manualCloud && connected &&
+        location is String && settings['location'] == location && status['location'] == location &&
+        status['version_check_ready'] == true && vaultDownload && canUploadVault == !downloadOnly &&
+        !hasPreview && !scopesChanged && !_attention && !_compatibilityBlocked && !needsPassword &&
+        !_manualConfirmationPending && !_lockJournalBlocked && settings['has_pending_moves'] != true &&
+        status['pending_upload'] != true && status['local_changes_retained'] != true;
+    if (!eligible()) return VaultVersionVerdict.needsFull;
+    if (inspectLockJournal && _usesNutstoreWebDav) {
+      // Inspect only. In particular do not resume a pending head or release an owned remote lock.
+      final lock = await _locks();
+      if (await lock.headWritePending() || await lock.releasePending()) return VaultVersionVerdict.needsFull;
+    }
+    if (epoch != _epoch || !unlocked) return VaultVersionVerdict.unavailable;
+    if (!eligible()) return VaultVersionVerdict.needsFull;
+    monitor.stage('probe');
+    final remote = await _native('webdavRead', {
+      'head_only': true, 'compatibility_only': true, 'expected_location': location,
+    });
+    if (epoch != _epoch || !unlocked) return VaultVersionVerdict.unavailable;
+    final token = remote['etag'];
+    if (!eligible() || remote['location'] != location || token is! String || token.isEmpty ||
+        remote['head'] is! Map || remote['head_only'] != true) return VaultVersionVerdict.needsFull;
+    final result = await _agent({
+      'type': 'sync_unchanged', 'location': location, 'head': remote['head'],
+      'version_token': token, 'download_only': downloadOnly,
+    });
+    if (epoch != _epoch || !unlocked) return VaultVersionVerdict.unavailable;
+    return result['unchanged'] == true && eligible()
+        ? VaultVersionVerdict.unchanged : VaultVersionVerdict.needsFull;
+  }
+
+  Future<bool> _unchanged(int epoch) async {
+    final verdict=await _probeVaultVersion(epoch);
+    if (epoch!=_epoch || !unlocked) return true;
+    if (verdict==VaultVersionVerdict.unchanged) {
+      monitor.headOnly();
+      if (_remoteChangedWhileLocked==settings['location']) _remoteChangedWhileLocked=null;
+      storageUploadPaused=false;
+      lastResult=tr(canUploadVault?'sync.result.upToDate':'sync.status.downloadChecked');
+      notifyListeners();
+      return true;
+    }
+    _remote = null;
+    return false;
+  }
+
+  /// Explicit manual check. Do not use the full workflow, lock-maintenance or settings channels.
+  Future<VaultVersionVerdict> checkVersionOnly() async {
+    if (!unlocked || busy || _showingFailure || !connected || manualCloud || !vaultDownload || scopesChanged)
+      return VaultVersionVerdict.unavailable;
+    final epoch = _epoch;
+    final location = settings['location'];
+    bool current() => unlocked && epoch == _epoch && settings['location'] == location;
+    busy = true;
+    versionCheckResult = '';
+    progress = 'sync.versionCheck.action';
+    SyncRun? trace;
+    var failed = false;
+    try {
+      notifyListeners();
+      if (!current()) return VaultVersionVerdict.unavailable;
+      trace = await monitor.begin('versionCheck');
+      if (!current()) return VaultVersionVerdict.unavailable;
+      monitor.stage('probe');
+      if (_schedule.now < _serverRetryAfter) {
+        throw PlatformException(code:'sync.errors.rateLimited',details:{
+          'retry_after':(_serverRetryAfter-_schedule.now).inSeconds.clamp(1,86400)
+        });
+      }
+      final verdict=await _probeVaultVersion(epoch,inspectLockJournal:true);
+      if (!current()) return VaultVersionVerdict.unavailable;
+      if (verdict==VaultVersionVerdict.unchanged) monitor.headOnly();
+      versionCheckResult=tr(verdict==VaultVersionVerdict.unchanged
+          ? 'sync.versionCheck.same' : 'sync.versionCheck.needsFull');
+      return verdict;
+    } catch (problem) {
+      failed=true;
+      if(current()) {
+        _recordRateLimit(problem);
+        versionCheckResult=tr('sync.versionCheck.failed',args:{'reason':_operationError(problem)});
+      }
+      return VaultVersionVerdict.unavailable;
+    } finally {
+      try {
+        if (trace != null) await monitor.finish(trace, failed: failed, cancelled: !current());
+      } finally {
+        busy = false;
+        progress = '';
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> check({String trigger='manual'}) => _run((epoch) async {
+        if (_schedule.now < _serverRetryAfter) {
+          throw PlatformException(code:'sync.errors.rateLimited', details:{
+            'retry_after':(_serverRetryAfter-_schedule.now).inSeconds.clamp(1,86400)
+          });
+        }
         _attention = false;
         try {
           await refresh();
           if (vaultDownload && connected && epoch == _epoch && !hasPreview) {
             if (_usesNutstoreWebDav && await _guardNutstoreLock(epoch)) return;
             if (!_manualConfirmationPending && await _resumePending(epoch)) return;
+            if (await _unchanged(epoch)) return;
             if (epoch != _epoch || !unlocked) return;
             await _prepare(epoch);
             final planId = preview['plan_id'];
-            if (epoch == _epoch && planId is String && conflicts.isEmpty &&
+            if (!manualCloud && epoch == _epoch && planId is String && conflicts.isEmpty &&
                 preview['lineage_confirmation_required'] != true &&
                 (!_usesNutstoreWebDav || (_canApplyAutomatically(preview) &&
                     (!_manualConfirmationPending || preview['download_only'] == true)))) {
@@ -615,7 +842,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
             }
           }
         } finally { await _syncSettings(epoch); }
-      }, allowBackground: true);
+      }, allowBackground: true, trigger: trigger);
 
   Future<void> checkCompatibility() async {
     if (!unlocked || busy || _showingFailure || !connected || !vaultDownload || scopesChanged) return;
@@ -659,7 +886,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         if (!isCurrent()) return;
         if (_compatibilityBlocked) {
           _compatibilityBlocked = false;
-          _due = DateTime.now();
+          _schedule.immediate();
         }
         compatibilityResult = tr('sync.compatibility.passed', args: {
           'local': result['local_schema_version'],
@@ -719,7 +946,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       await refresh();
     });
     if (!saved && unlocked) scopeSaveError = error;
-    _due = DateTime.now();
+    _schedule.immediate();
     notifyListeners();
     return saved;
   }
@@ -773,14 +1000,39 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> apply(String planId) => _run((epoch) async {
-    try { await _apply(epoch, planId); } finally { await _syncSettings(epoch); }
-  }, allowBackground: true);
+  Future<void> backupForPreview(String planId) => _run((epoch) async {
+    if(!Platform.isMacOS || manualCloud || preview['plan_id']!=planId || !unlocked || scopesChanged) return;
+    final host=await AgentBridge.syncHostInfo();
+    if(epoch!=_epoch || preview['plan_id']!=planId || !unlocked) return;
+    final prepared=await _backupStage(planId,host['sync_host_name']?.toString()??'');
+    if(epoch==_epoch && unlocked && preview['plan_id']==planId) {
+      if(prepared['backup_path'] case final String path) {
+        backupPath=path;backupKind=prepared['backup_kind']=='restore_point'?'restore_point':'ovb';
+        final usage=prepared['backup_usage'];backupUsage=usage is Map?Map<String,dynamic>.from(usage):null;
+      }
+      lastResult=tr(prepared['backup_required']==true?'sync.prewrite.ready':'sync.prewrite.skipped');
+    }
+  },scheduleNext:false,trigger:'prewriteAction');
+
+  Future<Map<String,dynamic>> _backupStage(String planId,String host) async {
+    monitor.stage('prewrite'); progress='sync.prewrite.stage';notifyListeners();
+    try {
+      final r=await _agent({'type':'sync_backup_for_plan','plan_id':planId,'host_name':host});
+      monitor.localBackup(r['local_backup_sample']);
+      if(r['backup_ticket'] is! String || (r['backup_ticket'] as String).isEmpty || r['backup_required'] is! bool)
+        throw AgentException('sync_error','sync.errors.previewExpired');
+      return r;
+    } on AgentException catch(e) {monitor.localBackup(e.details?['local_backup_sample']);rethrow;}
+  }
+
+  Future<void> apply(String planId, {Future<bool> Function()? reauthenticate}) => _run((epoch) async {
+    try { await _apply(epoch, planId, reauthenticate: reauthenticate); } finally { await _syncSettings(epoch); }
+  }, allowBackground: true, trigger:'manual');
 
   Future<void> cancelPreview() => _run((epoch) async {
         await _agent({'type': 'sync_cancel'});
         if (epoch == _epoch) {
-          preview = {};
+          preview = {}; _remote = null;
         }
       });
 
@@ -835,6 +1087,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<LockHttpResult> _lockExchange(String location, LockExchange request) async {
+    if (_disposed) return const LockHttpResult.unknown();
     try {
       final result = await _native('webdavLockHttp', {
         'location': location,
@@ -916,6 +1169,31 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _recoverNutstoreRelease() async {
+    if (!_recoverReleaseOnUnlock || busy || _storageBusy || _showingFailure ||
+        _checkingLockedVersion || _schedule.now < _serverRetryAfter) return;
+    _recoverReleaseOnUnlock = false;
+    if (!_usesNutstoreWebDav || _lockJournalBlocked) return;
+    // 暂停自动同步也要归还上次未能释放的锁。这里不处理结果未明的 Head 写入。
+    final epoch = _epoch, location = settings['location'];
+    bool current() => epoch == _epoch && unlocked && settings['location'] == location;
+    try {
+      final lock = await _locks();
+      final pending = await lock.releasePending();
+      if (!current()) return;
+      if (busy || _storageBusy || _showingFailure) {
+        _recoverReleaseOnUnlock = true;
+        return;
+      }
+      if (!pending) return;
+      await _run((_) async {
+        if (!await lock.release() && current()) _showLock(const LockOutcome('unknown'));
+      }, vaultOperation: false, scheduleNext: false);
+    } catch (_) {
+      if (current()) _blockLockJournal();
+    }
+  }
+
   Future<void> setNutstoreLockEnabled(bool enabled) => _run((epoch) async {
         final location = settings['location'];
         if (location is! String || location.isEmpty) {
@@ -927,11 +1205,11 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         _nutstoreLockEnabled = enabled;
         preview = {};
         _remote = null;
-        _due = DateTime.now();
+        _schedule.immediate();
         lastResult = tr(enabled ? 'sync.lock.enabled' : 'sync.lock.disabled');
         notifyListeners();
         if (!enabled) await _guardNutstoreLock(epoch);
-      }, vaultOperation: false);
+      }, vaultOperation: false, scheduleNext: false);
 
   Future<String?> _nutstoreUploadBlock() async {
     if (!_usesNutstoreWebDav) return null;
@@ -1065,6 +1343,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
   Future<Map<String, dynamic>?> _finishLockedPublish(int epoch, String location, Map<String, dynamic> request,
       Map<String, dynamic> published, RemoteLock lock) async {
     remoteBackupPath = published['remote_backup_path']?.toString() ?? '';
+    monitor.stage('ack');
     progress = 'sync.progress.acknowledging';
     notifyListeners();
     await _acknowledgeHead(location, request['head']);
@@ -1162,14 +1441,16 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       return null;
     }
-    final limit = await _readStorageLimit(location, epoch);
+    final limit = manualCloud ? null : await _readStorageLimit(location, epoch);
     if (epoch != _epoch || !unlocked || settings['location'] != location) return null;
+    monitor.stage('publish');
     progress = 'sync.progress.uploading';
     notifyListeners();
     final payload = {
       ...request, 'location': location,
       if (limit != null) 'storage_limit_bytes': limit * _bytesPerMiB,
     };
+    if (request['ovb'] is String) monitor.transferred(request['ovb'] as String, upload:true);
     if (_usesNutstoreWebDav) {
       if (!canUploadVault) return null;
       return _sendLockedPublication(epoch, location, payload);
@@ -1177,6 +1458,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final published = await _native('webdavPublish', payload);
     if (epoch != _epoch || !unlocked || settings['location'] != location || published['published'] != true) return null;
     remoteBackupPath = published['remote_backup_path']?.toString() ?? '';
+    monitor.stage('ack');
     progress = 'sync.progress.acknowledging';
     notifyListeners();
     await _agent({'type': 'sync_acknowledge', 'location': location, 'head': request['head']});
@@ -1185,7 +1467,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     return published;
   }
 
-  Future<void> _apply(int epoch, String planId, {bool automatic = false}) async {
+  Future<void> _apply(int epoch, String planId,
+      {bool automatic = false, Future<bool> Function()? reauthenticate}) async {
     final remote = _remote;
     final location = settings['location'];
     final block = _usesNutstoreWebDav ? await _nutstoreUploadBlock() : null;
@@ -1199,6 +1482,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         location is! String || remote['location'] != location) {
       throw AgentException('sync_error', 'sync.errors.previewExpired');
     }
+    monitor.stage('apply');
     progress = 'sync.progress.applying';
     notifyListeners();
     final tag = remote['etag'];
@@ -1220,22 +1504,51 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     } else {
       heldLock = null;
     }
-    if (epoch != _epoch || !unlocked || settings['location'] != location || preview['plan_id'] != planId) {
-      await heldLock?.release();
-      return;
-    }
+    bool current() => epoch == _epoch && unlocked && settings['location'] == location &&
+        preview['plan_id'] == planId;
+    var lockHandled = false;
     try {
-      final result = await _agent({'type': 'sync_apply', 'plan_id': planId,
-        'host_name': hostInfo['sync_host_name'] ?? ''});
-      if (epoch != _epoch || !unlocked) return;
+      if (!current()) return;
+      if (manualCloud && expectedHead != null) {
+        // The native plan chooses archive, read-only verification or no work. Never send a writable fallback.
+        try { await _native('s3ProtectPrevious', {'plan_id':planId,'location':location}); }
+        catch (_) { if (epoch==_epoch && preview['plan_id']==planId) { preview={}; _remote=null; } rethrow; }
+        if (!current()) return;
+      }
+      final host=hostInfo['sync_host_name']?.toString()??'';
+      // 两个阶段共享一次重新认证机会。只重试 Agent 在写入前明确拒绝的请求。
+      var retryAuth = automatic || !Platform.isMacOS ? null : reauthenticate;
+      Future<Map<String, dynamic>?> authorized(Future<Map<String, dynamic>> Function() action) async {
+        try {
+          return await action();
+        } on AgentException catch (error) {
+          final authenticate = retryAuth;
+          if (error.code != 'auth_required' || authenticate == null) rethrow;
+          retryAuth = null;
+          if (!current() || !await authenticate() || !current()) return null;
+          return action();
+        }
+      }
+      final saved = Platform.isMacOS ? await authorized(() => _backupStage(planId, host)) : null;
+      if (!current() || (Platform.isMacOS && saved == null)) return;
+      monitor.stage('apply');progress='sync.progress.applying';notifyListeners();
+      final request = {'type': saved==null?'sync_apply':'sync_apply_prepared', 'plan_id': planId,
+        if(saved!=null)'backup_ticket':saved['backup_ticket'], 'host_name':host};
+      final result = await authorized(() => _agent(request));
+      if (result == null || epoch != _epoch || !unlocked) return;
+      monitor.localBackup(result['local_backup_sample']);
       if (!automatic && _manualPreviewLocation == location) _manualPreviewLocation = null;
       preview = {};
       if (result['backup_path'] is String) {
         backupPath = result['backup_path'] as String;
+        backupKind = result['backup_kind']=='restore_point'?'restore_point':'ovb';
         final usage = result['backup_usage'];
         backupUsage = usage is Map ? Map<String, dynamic>.from(usage) : null;
       }
-      if (result['changed'] == true) AgentBridge.notifyVaultChanged();
+      if (result['changed'] == true) {
+        _ownChange = true;
+        try { AgentBridge.notifyVaultChanged(); } finally { _ownChange = false; }
+      }
       if (result['no_upload'] != true) {
         final published = await _sendPublication(epoch, location, {
           'etag': tag,
@@ -1249,13 +1562,20 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       } else if (heldLock != null) {
         await heldLock.release();
       }
+      lockHandled = true;
       await _completeSync(epoch, location, cleanupHead, cleanupTag,
         upToDate: result['no_upload'] == true && result['changed'] != true,
         gitIdentityPending: result['git_identity_update_pending'] == true);
     } catch (error) {
-      // release 会保留结果未明的写入所持有的锁。
-      try { await heldLock?.release(); } catch (_) {}
+      if (epoch == _epoch && unlocked && error is AgentException) {
+        monitor.localBackup(error.details?['local_backup_sample']);
+      }
       rethrow;
+    } finally {
+      // 包括备份后取消和会话失效。release 会保留 Head 写入结果未明的锁。
+      if (heldLock != null && !lockHandled) {
+        try { await heldLock.release(); } catch (_) {}
+      }
     }
   }
 
@@ -1278,15 +1598,18 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         unlocked &&
         connected &&
         canUploadVault &&
-        !_usesNutstoreWebDav &&
+        !_usesNutstoreWebDav && !manualCloud &&
         status['pending_upload'] == false &&
         cleanupHead is Map &&
         cleanupTag is String) {
       try {
+        monitor.stage('cleanup');
         progress = 'sync.progress.cleanup';
         notifyListeners();
+        final meter=monitor.cleanupMeter;
         final cleaned = await _native('webdavCleanup',
-            {'location': location, 'head': cleanupHead, 'etag': cleanupTag});
+            {'location': location, 'head': cleanupHead, 'etag': cleanupTag,
+             if (Platform.isMacOS && meter!=null) 'cleanup_meter':meter});
         if (epoch == _epoch && cleaned['completed'] == true) cleanupNotice = '';
       } catch (e) {
         if (epoch != _epoch || !unlocked) return;
@@ -1321,6 +1644,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     if (!settingsDownload) { settingsNotice = ''; return; }
     if (configured && epoch == _epoch && unlocked) {
       try {
+        monitor.stage('settings');
         progress = 'settings.sync.progress';
         notifyListeners();
         final result = await _native('webdavSyncSettings');
@@ -1364,11 +1688,23 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         if (epoch == _epoch) {
           settings = saved;
           _attention = false;
-          _due = DateTime.now();
+          _schedule.immediate();
         }
-      });
+      }, scheduleNext: false);
   Future<void> disconnect() => _run((epoch) async {
-        await _native('webdavRemove');
+        if (_usesNutstoreWebDav) {
+          final location = settings['location'];
+          final lock = await _locks();
+          if (await lock.headWritePending()) {
+            throw AgentException('sync_error', 'sync.lock.headPending');
+          }
+          if (epoch != _epoch || !unlocked || settings['location'] != location) return;
+          if (!await lock.releaseAfterDisable()) {
+            throw AgentException('sync_error', 'sync.lock.unknown');
+          }
+          if (epoch != _epoch || !unlocked || settings['location'] != location) return;
+        }
+        final removed = await _native('webdavRemove');
         if (epoch == _epoch) {
           settings = {};
           status = {};
@@ -1382,7 +1718,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           settingsNotice = '';
           templateError = '';
           templateUploadedAt = null;
-          lastResult = '';
+          lastResult = removed['credential_cleanup_pending'] == true ? tr('sync.s3.detachedCredentialNotice') : '';
         }
       });
 }
@@ -1964,8 +2300,8 @@ class WebDavSyncPage extends StatelessWidget {
   static Future<Map<String, dynamic>?> configurationDraft(BuildContext context, {bool bootstrap = false, Map<String, dynamic>? initialSettings}) async {
     final sync = WebDavSync.instance;
     final current = initialSettings ?? (bootstrap ? <String, dynamic>{} : sync.settings);
-    final stored = current['provider'] == googleDriveProvider ? <String, dynamic>{} : current;
-    var chosenPolicy = !bootstrap && sync.configured && !sync.usesGoogleDrive
+    final stored = [googleDriveProvider, awsS3Provider, revisionProvider].contains(current['provider']) ? <String, dynamic>{} : current;
+    var chosenPolicy = !bootstrap && sync.configured && !sync.usesGoogleDrive && !sync.manualCloud
       ? Map<String, dynamic>.from(sync.policy)
       : null;
     Future<bool> chooseWebDavPolicy(BuildContext context) async {
@@ -1987,7 +2323,7 @@ class WebDavSyncPage extends StatelessWidget {
     final dailyHistoryCount = TextEditingController(
         text: ((stored['daily_history_count'] as num?)?.toInt() ?? 5).toString());
     final driveAvailable = GoogleDriveSync.available;
-    final services = ['webdav', if (Platform.isMacOS || driveAvailable) googleDriveProvider];
+    final services = ['webdav', if (Platform.isMacOS || driveAvailable) googleDriveProvider, awsS3Provider,'dropbox',if(Platform.isMacOS)'cloudkit','onedrive'];
     const webDavDocs = {
       'custom': 'https://datatracker.ietf.org/doc/html/rfc4918',
       'nutstore': 'https://help.jianguoyun.com/?p=2064',
@@ -1995,14 +2331,17 @@ class WebDavSyncPage extends StatelessWidget {
       'owncloud': 'https://doc.owncloud.com/server/11.1/classic_ui/files/access_webdav.html',
     };
     const nutstoreAddress = 'https://dav.jianguoyun.com/dav/';
-    var service = driveAvailable && current['provider'] == googleDriveProvider ? googleDriveProvider : 'webdav';
+    var service = current['provider']==revisionProvider?current['channel'] as String:current['provider'] == awsS3Provider ? awsS3Provider : driveAvailable && current['provider'] == googleDriveProvider ? googleDriveProvider : 'webdav';
     var provider = current['provider']?.toString() ?? 'custom';
     if (!webDavDocs.containsKey(provider)) provider = 'custom';
     var filledNutstoreAddress = false;
     bool selectedGoogleDrive() => service == googleDriveProvider;
+    bool selectedS3() => service == awsS3Provider;
+    bool selectedRevision()=>service=='dropbox'||service=='cloudkit';
+    bool selectedCloud()=>selectedS3()||selectedRevision()||service=='onedrive';
     bool supportsAddressTemplate() => provider == 'nextcloud' || provider == 'owncloud';
     bool switchBlocked() =>
-        !bootstrap && sync.configured && (selectedGoogleDrive() != sync.usesGoogleDrive);
+        service!='onedrive' && !bootstrap && sync.configured && service != (sync.usesRevisionCloud?current['channel']:sync.usesS3 ? awsS3Provider : sync.usesGoogleDrive ? googleDriveProvider : 'webdav');
     Future<void> showWebDavDocs(BuildContext context, String selected) async {
       final url = webDavDocs[selected]!;
       var openFailed = false;
@@ -2220,7 +2559,7 @@ class WebDavSyncPage extends StatelessWidget {
                                                       enabled: v != googleDriveProvider || driveAvailable,
                                                       child: LText(v == googleDriveProvider
                                                           ? driveAvailable ? 'sync.providers.googleDrive' : 'sync.googleDrive.unavailableOption'
-                                                          : 'sync.providers.webdav',
+                                                          : const ['dropbox','cloudkit','onedrive'].contains(v)?'sync.providers.$v':v == awsS3Provider ? 'sync.providers.s3' : 'sync.providers.webdav',
                                                           style: v == googleDriveProvider && !driveAvailable
                                                             ? TextStyle(color: Theme.of(ctx).disabledColor) : null)))
                                                   .toList(),
@@ -2237,10 +2576,13 @@ class WebDavSyncPage extends StatelessWidget {
                                                 }
                                               })),
                                           const SizedBox(height: 18),
-                                          if (Platform.isMacOS && !driveAvailable)
+                                          if (Platform.isMacOS && !driveAvailable && !selectedCloud())
                                             const AppNotice('sync.googleDrive.buildConfig'),
                                           if (switchBlocked())
                                             AppNotice(tr('sync.configure.disconnectToSwitch'))
+                                          else if(selectedRevision()||service=='onedrive') LText('sync.info.$service')
+                                          else if (selectedS3())
+                                            LText(bootstrap ? 'sync.s3.bootstrapHelp' : 'sync.s3.manual')
                                           else if (selectedGoogleDrive())
                                             const LText('sync.googleDrive.permission')
                                           else ...[
@@ -2522,7 +2864,7 @@ class WebDavSyncPage extends StatelessWidget {
                                 },
                           child: LText(
                               testing ? 'sync.test.stop' : 'common.cancel')),
-                      if (!bootstrap && !selectedGoogleDrive() && !switchBlocked()) OutlinedButton.icon(
+                      if (!bootstrap && !selectedGoogleDrive() && !selectedCloud() && !switchBlocked()) OutlinedButton.icon(
                           onPressed: testing || confirmingSave
                               ? null
                               : () async {
@@ -2570,7 +2912,17 @@ class WebDavSyncPage extends StatelessWidget {
                                 },
                           icon: const Icon(Icons.network_check, size: 18),
                           label: const LText('sync.test.action')),
-                      if (selectedGoogleDrive() && !switchBlocked())
+                      if(service=='onedrive') FilledButton(onPressed:()=>oneDriveBackupPage(ctx,fresh:bootstrap),child:const Text('打开独立备份'))
+                      else if(selectedRevision() && !switchBlocked()) FilledButton(onPressed:confirmingSave?null:()async{setLocal(()=>confirmingSave=true);try{final v=await revisionConfiguration(ctx,RemoteChannel.values.byName(service),current,bootstrap:bootstrap);if(v!=null&&ctx.mounted&&(bootstrap||sync.unlocked))Navigator.pop(ctx,v);}finally{if(ctx.mounted)setLocal(()=>confirmingSave=false);}},child:const LText('common.continue'))
+                      else if (selectedS3() && !switchBlocked())
+                        FilledButton(onPressed: confirmingSave ? null : () async {
+                          setLocal(() => confirmingSave = true);
+                          try {
+                            final aws = await awsS3Configuration(ctx, current,bootstrap:bootstrap);
+                            if (aws != null && ctx.mounted && (bootstrap || sync.unlocked)) Navigator.pop(ctx, aws);
+                          } finally { if (ctx.mounted) setLocal(() => confirmingSave = false); }
+                        }, child: const LText('common.continue'))
+                      else if (selectedGoogleDrive() && !switchBlocked())
                         FilledButton(
                           onPressed: confirmingSave ? null : () async {
                             setLocal(() => confirmingSave = true);
@@ -2623,7 +2975,7 @@ class WebDavSyncPage extends StatelessWidget {
     }
     try {
       if (context.mounted) await sync.save(values);
-    } finally { values['password'] = ''; values.remove('drive_connection'); }
+    } finally { values['password'] = ''; values.remove('drive_connection'); values.remove('s3_credentials');values.remove('cloud_session'); }
   }
 
   Future<void> _initial(BuildContext context) async {
@@ -2706,7 +3058,8 @@ class WebDavSyncPage extends StatelessWidget {
     if (planId is! String || !sync.canApplyPreview) return;
     if (await requireTouchId(context, reason: 'sync.auth.apply') && context.mounted &&
         sync.preview['plan_id'] == planId && sync.canApplyPreview) {
-      await sync.apply(planId);
+      await sync.apply(planId, reauthenticate: () =>
+          requireTouchId(context, reason: 'sync.auth.apply', confirmAction: false));
       _showSyncResult(context);
     }
   }
@@ -2847,6 +3200,11 @@ class WebDavSyncPage extends StatelessWidget {
   }
 
   Future<void> _disconnect(BuildContext context) async {
+    if (sync.manualCloud && sync.status['pending_upload'] == true &&
+        sync.status['location'] == sync.settings['location']) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(tr('sync.s3.confirmPending'))));
+      return;
+    }
     if (await requireTouchId(context, reason: 'sync.auth.disconnect')) {
       await sync.disconnect();
     }
@@ -2928,7 +3286,13 @@ class WebDavSyncPage extends StatelessWidget {
         (
           'sync.actions.groupSync',
           [
-            if (sync.vaultDownload)
+            if (sync.vaultDownload && !sync.manualCloud)
+              OutlinedButton.icon(
+                icon:const Icon(Icons.fact_check_outlined),
+                onPressed:sync.busy || sync.scopesChanged ? null : sync.checkVersionOnly,
+                label:const LText('sync.versionCheck.action'),
+              ),
+            if (sync.vaultDownload && !sync.manualCloud)
               OutlinedButton(
                 onPressed: sync.busy || sync.scopesChanged ? null : sync.checkCompatibility,
                 child: const LText('sync.compatibility.check'),
@@ -2940,13 +3304,13 @@ class WebDavSyncPage extends StatelessWidget {
                     : () => sync.interact(() => _initial(context)),
                 child: const LText('sync.actions.reconnect'),
               ),
-            OutlinedButton(
+            if (!sync.manualCloud) OutlinedButton(
               onPressed: sync.busy || sync.scopesChanged ? null : () => sync.interact(() => _toggle(context)),
               child: LText(sync.settings['automatic'] == true ? 'sync.actions.pause' : 'sync.actions.resume'),
             ),
           ],
         ),
-      if (sync.configured)
+      if (sync.configured && !sync.manualCloud)
         (
           'sync.actions.groupStorage',
           [
@@ -3329,7 +3693,7 @@ class WebDavSyncPage extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
               children: [
                 AppPanel(
-                    title: tr(sync.usesGoogleDrive ? 'sync.providers.googleDrive' : 'sync.title'),
+                    title: tr(sync.usesRevisionCloud?'sync.providers.${sync.settings['channel']}':sync.usesS3 ? 'sync.s3.title' : sync.usesGoogleDrive ? 'sync.providers.googleDrive' : 'sync.title'),
                     icon: Icons.cloud_sync_outlined,
                     trailing: FilledButton.icon(
                         onPressed: !sync.unlocked || sync.busy || sync.scopesChanged || (sync.hasPreview && !sync.settingsDownload) || (sync.configured && !sync.anyDownload)
@@ -3354,6 +3718,14 @@ class WebDavSyncPage extends StatelessWidget {
                             AppNotice(unresolved.isEmpty ? tr('sync.result.needsReview')
                                 : tr('sync.diff.actionRequired', args: {'count': unresolved.length}), icon: Icons.compare_arrows),
                             Wrap(spacing: 12, runSpacing: 8, children: [
+                              if(Platform.isMacOS && !sync.manualCloud) OutlinedButton(
+                                onPressed: !sync.canApplyPreview ? null : () => sync.interact(() async {
+                                  final id=sync.preview['plan_id'];
+                                  if(id is String && await requireTouchId(context,reason:'sync.auth.apply') &&
+                                      context.mounted && sync.preview['plan_id']==id && sync.canApplyPreview) {
+                                    await sync.backupForPreview(id); if(context.mounted)_showSyncResult(context);
+                                  }
+                                }),child:const LText('sync.prewrite.action')),
                               FilledButton(onPressed: sync.canApplyPreview ? () => sync.interact(() => _apply(context)) : null,
                                   child: sync.preview['initial'] == true
                                       ? LText('sync.actions.applyWithStrategy',
@@ -3384,6 +3756,9 @@ class WebDavSyncPage extends StatelessWidget {
                             AppNotice(sync.failureMessage),
                             const SizedBox(height: 16)
                           ],
+                          if (sync.versionCheckResult.isNotEmpty) ...[
+                            AppNotice(sync.versionCheckResult), const SizedBox(height:16),
+                          ],
                           if (sync.compatibilityResult.isNotEmpty) ...[
                             AppNotice([
                               sync.compatibilityResult,
@@ -3403,7 +3778,7 @@ class WebDavSyncPage extends StatelessWidget {
                           LText(sync.configured && !sync.vaultDownload ? 'sync.scope.settingsOnly' : sync.connected
                               ? (sync.settings['automatic'] == true
                                   ? 'sync.status.automatic'
-                                  : 'sync.status.paused')
+                                  : sync.manualCloud ? 'sync.s3.status' : 'sync.status.paused')
                               : 'sync.status.notConnected',
                               style: Theme.of(context).textTheme.titleSmall),
                           if (sync.configured) ...[
@@ -3490,7 +3865,7 @@ class WebDavSyncPage extends StatelessWidget {
                           const SizedBox(height: 20),
                           _syncActionSections(context),
                         ])),
-                if (sync.unlocked && sync.configured && !sync.usesGoogleDrive) ...[
+                if (sync.unlocked && sync.configured && !sync.usesGoogleDrive && !sync.manualCloud) ...[
                   const SizedBox(height: 20),
                   AppPanel(
                     title: tr('sync.template.title'),
@@ -3540,6 +3915,7 @@ class WebDavSyncPage extends StatelessWidget {
                         child: SelectableText(sync.settings['root'].toString())),
                       if (sync.usesGoogleDrive)
                         AppFieldRow(label: tr('sync.googleDrive.folder'), child: Text(sync.settings['label'].toString()))
+                      else if (sync.manualCloud) const LText('sync.s3.manual')
                       else SyncScopeTable(policy: sync.scopeDraft ?? sync.policy,
                         onChanged: sync.busy || !sync.unlocked ? null : sync.updateScopes),
                       if (sync.scopesChanged) ...[
@@ -3563,6 +3939,8 @@ class WebDavSyncPage extends StatelessWidget {
                         const SizedBox(height: 12),
                         if (sync.usesGoogleDrive)
                           const LText('sync.googleDrive.retention', args: {'count': GoogleDriveSync.retainedSnapshots})
+                        else if(sync.usesRevisionCloud) const LText('sync.cloud.retention')
+                        else if (sync.usesS3) const LText('sync.s3.retention')
                         else LText('sync.cleanup.policy', args: {
                           'dailyCount': (sync.settings['daily_history_count'] as num?)?.toInt() ?? 5}),
                       ],
@@ -3646,6 +4024,7 @@ class WebDavSyncPage extends StatelessWidget {
                               _conflict(context, conflict),
                           ]))
                 ],
+                SyncMonitorPanel(sync.monitor),
                 if (sync.backupPath.isNotEmpty ||
                     sync.remoteBackupPath.isNotEmpty) ...[
                   const SizedBox(height: 20),
@@ -3656,11 +4035,11 @@ class WebDavSyncPage extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             if (sync.backupPath.isNotEmpty) ...[
-                              const LText('sync.backup.local'),
+                              LText(sync.backupKind=='restore_point'?'sync.backup.nativePoint':'sync.backup.local'),
                               const SizedBox(height: 8),
                               SelectableText(sync.backupPath),
                               if (sync.backupUsage case final usage?) ...[
-                                LText('sync.backup.usage', args: {
+                                LText(sync.backupKind=='restore_point'?'sync.backup.pointUsage':'sync.backup.usage', args: {
                                   'count': usage['count'],
                                   'mib': ((usage['bytes'] as num) / (1024 * 1024)).toStringAsFixed(1),
                                 }),

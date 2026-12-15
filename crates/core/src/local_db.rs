@@ -59,6 +59,7 @@ fn open_connection(path: &Path, key: &[u8; 32], create: bool) -> Result<Connecti
         initialize_schema(&conn)?;
     }
     ensure_runtime_extras(&conn)?;
+    crate::sync_revision::install(&conn)?;
     Ok(conn)
 }
 
@@ -185,6 +186,10 @@ fn backup_database(vault_dir: &Path, vmk: &[u8; 32], target: &Path) -> Result<Co
     src.execute_batch("PRAGMA wal_checkpoint(FULL);")
         .map_err(|e| CoreError::io(e.to_string()))?;
 
+    backup_connection(&src, &key, target)
+}
+
+fn backup_connection(src: &Connection, key: &[u8; 32], target: &Path) -> Result<Connection> {
     let mut dest = Connection::open(target).map_err(|e| CoreError::io(e.to_string()))?;
     apply_cipher_key(&mut dest, &key)?;
     let backup = Backup::new(&src, &mut dest).map_err(|e| CoreError::io(e.to_string()))?;
@@ -209,7 +214,23 @@ pub(crate) fn copy_database_for_migration(
 /// 一致性副本，用于不包含本机状态的导出和恢复点。
 pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>> {
     let tmp = tempfile::NamedTempFile::new().map_err(|e| CoreError::io(e.to_string()))?;
-    let dest = backup_database(vault_dir, vmk, tmp.path())?;
+    let (src, id) = open_database_with_id(vault_dir, vmk)?;
+    copy_sanitized_database(&src, vmk, &id, tmp.path())?;
+    // OVB callers need bytes; its bounded file-to-file step is shared with native restore points.
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(tmp.path())?.take(MAX_OVB_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_OVB_FILE_BYTES { return Err(CoreError::limit("database export")); }
+    Ok(bytes)
+}
+
+/// Destination is a new file in a caller-owned private staging directory. The SQLite backup
+/// includes committed WAL pages without checkpointing or otherwise changing the active DB.
+pub(crate) fn copy_sanitized_database(
+    src: &Connection, vmk: &[u8; 32], id: &Uuid, target: &Path,
+) -> Result<()> {
+    let key = derive_sqlcipher_key(vmk, id.as_bytes())?;
+    let dest = backup_connection(src, &key, target)?;
     // 删除后重写副本，避免本机使用痕迹残留在导出数据库的空闲页中。
     dest.execute_batch("PRAGMA secure_delete=ON;")?;
     dest.execute("DELETE FROM local_usage", [])?;
@@ -218,11 +239,9 @@ pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>
     dest.execute("DELETE FROM vault_settings WHERE key=?1", [crate::restore_point::SETTINGS_RESTORE_PRUNE_PENDING])?;
     dest.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(dest);
-    let bytes = fs::read(tmp.path()).map_err(|e| CoreError::io(e.to_string()))?;
-    if bytes.len() as u64 > MAX_OVB_FILE_BYTES {
-        return Err(CoreError::limit("database export"));
-    }
-    Ok(bytes)
+    let size = fs::metadata(target)?.len();
+    if size == 0 || size > MAX_OVB_FILE_BYTES { return Err(CoreError::limit("database export")); }
+    Ok(())
 }
 
 pub fn import_database_bytes(vault_dir: &Path, vmk: &[u8; 32], bytes: &[u8]) -> Result<()> {

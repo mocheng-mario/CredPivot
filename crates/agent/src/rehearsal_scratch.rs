@@ -11,6 +11,12 @@ use uuid::Uuid;
 
 const SPACE: &str = "credpivot-private-restore-rehearsals-v1";
 const MARK: &str = "owner-";
+#[derive(Clone,Copy,PartialEq)]
+enum Kind { Rehearsal, Cloud }
+impl Kind {
+    fn space(self)->&'static str {match self {Self::Rehearsal=>SPACE, Self::Cloud if credpivot_core::MACOS_DEBUG_BUILD=>"credpivot-debug-private-cloud-ciphertexts-v1", Self::Cloud=>"credpivot-private-cloud-ciphertexts-v1"}}
+    fn receipt(self,id:Uuid)->String {match self {Self::Rehearsal=>magic(id),Self::Cloud=>format!("CredPivot cloud ciphertext v1\n{id}\n")}}
+}
 fn magic(id: Uuid) -> String {
     format!("CredPivot restore rehearsal v1\n{id}\n")
 }
@@ -29,10 +35,14 @@ fn my_uid() -> u32 {
 struct Space {
     path: PathBuf,
     _lease: File,
+    kind: Kind,
 }
 impl Space {
     fn open(base: &Path, active: &Path, create: bool) -> io::Result<Option<Self>> {
-        let path = base.canonicalize()?.join(SPACE);
+        Self::open_for(base,active,create,Kind::Rehearsal)
+    }
+    fn open_for(base:&Path,active:&Path,create:bool,kind:Kind)->io::Result<Option<Self>> {
+        let path = base.canonicalize()?.join(kind.space());
         let active = match active.canonicalize() {
             Ok(p) => p,
             Err(e) if e.kind() == io::ErrorKind::NotFound && active.is_absolute() => {
@@ -67,6 +77,7 @@ impl Space {
             Ok(()) => Ok(Some(Self {
                 path,
                 _lease: lease,
+                kind,
             })),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),
@@ -84,7 +95,7 @@ impl Space {
         {
             return Ok(());
         }
-        let expected = magic(id);
+        let expected = self.kind.receipt(id);
         let mut found = Vec::new();
         OpenOptions::new()
             .read(true)
@@ -103,6 +114,20 @@ impl Space {
         }
         match fs::symlink_metadata(&dir) {
             Ok(m) if m.is_dir() && m.uid() == my_uid() && m.mode() & 0o777 == 0o700 => {
+                if self.kind==Kind::Cloud {
+                    // Only this one, precreated, private regular file belongs to us. Do not recurse
+                    // or unlink a symlink, hardlink, user export or foreign content. The lease guards cooperating writers.
+                    for entry in fs::read_dir(&dir)? {
+                        let e=entry?;if e.file_name()!="ciphertext"{return Err(invalid());}
+                        let m=fs::symlink_metadata(e.path())?;
+                        if !m.is_file() || m.uid()!=my_uid() || m.nlink()!=1 || m.mode()&0o777!=0o600{return Err(invalid());}
+                    }
+                    let file=dir.join("ciphertext");
+                    match fs::symlink_metadata(&file) {Ok(m) if m.is_file() && m.nlink()==1=>fs::remove_file(file)?,
+                        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(invalid())}
+                    fs::remove_dir(&dir)?;
+                    return fs::remove_file(marker)
+                }
                 // Never remove a manually placed backup or unrelated top-level directory. The
                 // restore routine uses only "vault" and its private publishing directory here.
                 for entry in fs::read_dir(&dir)? {
@@ -190,7 +215,10 @@ pub(crate) struct Work {
 }
 impl Work {
     pub(crate) fn new(base: &Path, active: &Path) -> io::Result<Self> {
-        let space = Space::open(base, active, true)?
+        Self::for_kind(base,active,Kind::Rehearsal)
+    }
+    fn for_kind(base:&Path,active:&Path,kind:Kind)->io::Result<Self>{
+        let space = Space::open_for(base, active, true,kind)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
         space.sweep()?;
         let id = Uuid::new_v4();
@@ -204,7 +232,7 @@ impl Work {
             .write(true)
             .mode(0o600)
             .open(&marker)?;
-        receipt.write_all(magic(id).as_bytes())?;
+        receipt.write_all(kind.receipt(id).as_bytes())?;
         receipt.sync_all()?;
         space._lease.sync_all()?;
         DirBuilder::new().mode(0o700).create(&path)?;
@@ -214,6 +242,12 @@ impl Work {
             path,
             closed: false,
         })
+    }
+    pub(crate) fn new_cloud(base:&Path,active:&Path)->io::Result<Self>{
+        let work=Self::for_kind(base,active,Kind::Cloud)?;
+        OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(work.path.join("ciphertext"))?;
+        Ok(work)
     }
     pub(crate) fn path(&self) -> &Path {
         &self.path
@@ -229,6 +263,13 @@ impl Work {
         Ok(())
     }
 }
+pub(crate) fn sweep_cloud(base:&Path,active:&Path)->io::Result<()> {
+    if let Some(space)=Space::open_for(base,active,false,Kind::Cloud)? {space.sweep()?;}
+    Ok(())
+}
+#[cfg(test)]
+#[path="cloud_scratch_tests.rs"]
+mod cloud_tests;
 #[cfg(test)]
 #[path = "rehearsal_scratch_tests.rs"]
 mod tests;

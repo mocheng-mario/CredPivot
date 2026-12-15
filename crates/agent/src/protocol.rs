@@ -4,6 +4,10 @@ use serde_json::Value;
 pub const PROTOCOL_VERSION: u32 = 2;
 pub const MIN_COMPATIBLE_PROTOCOL: u32 = 2;
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisconnectSession {pub vault_id:uuid::Uuid,pub generation:u64}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserKind {
@@ -88,6 +92,13 @@ pub enum AgentRequest {
         allow_background: bool,
     },
     SyncStatus,
+    SyncUnchanged {
+        location: String,
+        head: credpivot_core::sync::Head,
+        #[serde(default)] version_token: Option<String>,
+        #[serde(default)] download_only: bool,
+    },
+    SyncSessionWork { generation: u64, request: Box<AgentRequest> },
     SyncCompatibilityAccess {
         location: Option<String>,
         #[serde(default)]
@@ -100,6 +111,10 @@ pub enum AgentRequest {
         #[serde(default)]
         current: bool,
     },
+    CloudStageBegin { id: uuid::Uuid, generation: u64, #[serde(default)] empty: bool },
+    CloudStageEnd { id: uuid::Uuid },
+    SyncS3HistoryIntent { plan_id: String },
+    SyncS3Verify { proof: crate::s3_proof::Request },
     SyncVerifyHistory { location: String, heads: Vec<credpivot_core::sync::Head> },
     SyncPolicyGet { #[serde(default)] location: String },
     SyncPolicySet { #[serde(default)] location: String, policy: credpivot_core::sync_policy::SyncPolicy },
@@ -107,6 +122,8 @@ pub enum AgentRequest {
     SyncCancel,
     SyncPrepare {
         location: String,
+        #[serde(default)] s3_etag: Option<String>,
+        #[serde(default)] version_token: Option<String>,
         #[serde(default)] download_only: bool,
         #[serde(default)] legacy_head: bool,
         #[serde(default)] head: Option<credpivot_core::sync::Head>,
@@ -118,6 +135,8 @@ pub enum AgentRequest {
     SyncConflictPassword { plan_id: String, key: String, side: SyncConflictSide, password: String },
     SyncPreviewPage { plan_id: String, offset: usize, limit: usize },
     SyncApply { plan_id: String, #[serde(default)] host_name: String },
+    SyncBackupForPlan { plan_id: String, host_name: String },
+    SyncApplyPrepared { plan_id: String, host_name: String, backup_ticket: String },
     SyncPublishAuthorize {
         location: String,
         head: credpivot_core::sync::Head,
@@ -126,9 +145,16 @@ pub enum AgentRequest {
     },
     SyncAcknowledge { location: String, head: credpivot_core::sync::Head },
     SyncDisconnect,
+    SyncAwsS3Configure { settings: Option<credpivot_core::s3_settings::S3Settings>,
+        #[serde(default)] disconnect_location: Option<String>, #[serde(default)] disconnect_session:Option<DisconnectSession>,
+        #[serde(default)] bootstrap_head: Option<credpivot_core::sync::Head>, #[serde(default)] bootstrap_generation: Option<u64> },
+    SyncRevisionCloudConfigure {settings:Option<credpivot_core::s3_settings::RevisionCloudSettings>,
+        #[serde(default)] disconnect_location:Option<String>, #[serde(default)] disconnect_session:Option<DisconnectSession>,
+        #[serde(default)] bootstrap_head:Option<credpivot_core::sync::Head>,#[serde(default)] bootstrap_generation:Option<u64>},
     SyncGoogleDriveConfigure { settings: Option<credpivot_core::sync::GoogleDriveSettings> },
     SyncBootstrapPrepare { location: String, head: credpivot_core::sync::Head, remote_ovb: String, password: String },
     SyncBootstrapApply { plan_id: String },
+    SyncBootstrapActivate { plan_id: String },
     SyncBootstrapCancel,
     SyncBootstrapFinish { location: String, head: credpivot_core::sync::Head,
         #[serde(default)] template: Option<credpivot_core::settings_sync::TemplateSelection> },
@@ -171,7 +197,7 @@ pub enum AgentRequest {
         ttl_secs: u64,
     },
     Lock,
-    UnlockPassword { password: String },
+    UnlockPassword { password: String, #[serde(default)] expected_vault_id: Option<String>, #[serde(default)] expected_generation: Option<u64> },
     LocalUnlockPolicySet { policy: crate::vault_session::LocalUnlockPolicy },
     LocalUnlockMaterial,
     UnlockLocal {
@@ -456,7 +482,7 @@ pub enum AgentRequest {
         ovb_path: String,
         password: String,
     },
-    VaultRehearseOvb { ovb_path: String, vault_lock_generation: u64, credential: OvbRehearsalCredential },
+    VaultRehearseOvb { ovb_path: String, vault_lock_generation: u64, credential: OvbRehearsalCredential, #[serde(default)] backup_bytes:bool },
     VaultVerifyRecoveryKey { recovery_key: String },
     VaultResetRecoveryKey { password: String, recovery_key: String },
     VaultExportBundle { output_path: String, password: String },
@@ -483,7 +509,7 @@ pub enum AgentRequest {
 
 impl AgentRequest {
     pub(crate) fn is_read_only_vault_check(&self) -> bool {
-        self.is_sync_compatibility_request() || matches!(self, Self::RestorePointsList | Self::RestorePointVerify { .. }
+        self.is_sync_compatibility_request() || matches!(self, Self::SyncUnchanged { .. } | Self::DiagnosticGoogleDriveAuth { .. } | Self::RestorePointsList | Self::RestorePointVerify { .. }
             | Self::VaultRehearseOvb { .. } | Self::AppPasskey { validate_only: true, complete: false, .. })
     }
 
@@ -491,11 +517,13 @@ impl AgentRequest {
         matches!(self, Self::SyncCompatibilityAccess { .. } | Self::SyncCheckCompatibility { .. })
     }
 
-    /// Only standalone App requests whose worker releases the active vault and rechecks its session.
+    /// Release the runtime gate for long App workers and lightweight UI polling.
+    /// Mutating sync work still checks the captured generation inside its transaction lane.
     pub fn uses_concurrent_app_worker(&self) -> bool {
         #[cfg(not(target_os = "android"))]
         if self.is_ssh_auth_log() { return true; }
-        matches!(self, Self::VaultRehearseOvb { .. })
+        matches!(self, Self::VaultRehearseOvb { .. } | Self::SyncS3Verify { .. } | Self::SyncSessionWork { .. }
+            | Self::Ping | Self::Status | Self::SyncStatus | Self::SyncUnchanged {..} | Self::AppSettingsGet)
     }
 
     #[cfg(not(target_os = "android"))]
@@ -512,8 +540,14 @@ impl AgentRequest {
             Self::Status => "status",
             Self::AppOperation { .. } => "app_operation",
             Self::SyncStatus => "sync_status",
+            Self::SyncUnchanged { .. } => "sync_unchanged",
+            Self::SyncSessionWork { .. } => "sync_session_work",
             Self::SyncCompatibilityAccess { .. } => "sync_compatibility_access",
             Self::SyncCheckCompatibility { .. } => "sync_check_compatibility",
+            Self::CloudStageBegin {..} => "cloud_stage_begin",
+            Self::CloudStageEnd {..} => "cloud_stage_end",
+            Self::SyncS3HistoryIntent { .. } => "sync_s3_history_intent",
+            Self::SyncS3Verify { .. } => "sync_s3_verify",
             Self::SyncVerifyHistory { .. } => "sync_verify_history",
             Self::SyncPolicyGet { .. } => "sync_policy_get",
             Self::SyncPolicySet { .. } => "sync_policy_set",
@@ -524,12 +558,17 @@ impl AgentRequest {
             Self::SyncConflictPassword { .. } => "sync_conflict_password",
             Self::SyncPreviewPage { .. } => "sync_preview_page",
             Self::SyncApply { .. } => "sync_apply",
+            Self::SyncBackupForPlan { .. } => "sync_backup_for_plan",
+            Self::SyncApplyPrepared { .. } => "sync_apply_prepared",
             Self::SyncPublishAuthorize { .. } => "sync_publish_authorize",
             Self::SyncAcknowledge { .. } => "sync_acknowledge",
             Self::SyncDisconnect => "sync_disconnect",
+            Self::SyncRevisionCloudConfigure{..} => "sync_revision_cloud_configure",
+            Self::SyncAwsS3Configure { .. } => "sync_aws_s3_configure",
             Self::SyncGoogleDriveConfigure { .. } => "sync_google_drive_configure",
             Self::SyncBootstrapPrepare { .. } => "sync_bootstrap_prepare",
             Self::SyncBootstrapApply { .. } => "sync_bootstrap_apply",
+            Self::SyncBootstrapActivate { .. } => "sync_bootstrap_activate",
             Self::SyncBootstrapCancel => "sync_bootstrap_cancel",
             Self::SyncBootstrapFinish { .. } => "sync_bootstrap_finish",
             Self::SettingsTemplateGet => "settings_template_get",

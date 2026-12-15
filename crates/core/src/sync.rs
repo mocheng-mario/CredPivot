@@ -125,7 +125,7 @@ impl WebDavSettings {
         url::Url::parse(&self.root).is_ok_and(|root| root == server)
     }
 }
-const TABLES: &[&str] = &[
+pub(crate) const TABLES: &[&str] = &[
     "partitions",
     "credential_groups",
     "items",
@@ -298,11 +298,15 @@ pub fn bootstrap_prepare(location: &str, head: Head, bytes: Vec<u8>, password: &
     Ok(BootstrapPlan { id,location:location.into(),head,bytes,vmk,created:std::time::Instant::now(),summary })
 }
 
-pub fn bootstrap_finish(conn: &Connection, config: &CpvcConfig, vmk: &[u8;32], location: &str, head: &Head) -> Result<()> {
+pub fn verify_bootstrap_context(conn: &Connection, config: &CpvcConfig, vmk: &[u8;32], location: &str, head: &Head) -> Result<()> {
     let state = binding(conn)?.ok_or_else(invalid)?;
     if read_state::<bool>(conn,"bootstrap_pending")? != Some(true) || state.location != location || state.head.as_ref() != Some(head)
         || head.vault_id != config.vault_id || state.control_hash != control_hash(config)? { return Err(invalid()); }
-    verify_head(head, vmk)?;
+    verify_head(head, vmk)
+}
+
+pub fn bootstrap_finish(conn: &Connection, config: &CpvcConfig, vmk: &[u8;32], location: &str, head: &Head) -> Result<()> {
+    verify_bootstrap_context(conn, config, vmk, location, head)?;
     conn.execute("DELETE FROM sync_state WHERE key='bootstrap_pending'", [])?;
     Ok(())
 }
@@ -315,6 +319,9 @@ struct Pending {
     host_name: String,
     #[serde(default)]
     preserve_previous: bool,
+    // Written only after the Agent verified the archived parent using its own HTTPS connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    s3_protected_parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     drive_upload: Option<DriveUpload>,
 }
@@ -352,6 +359,10 @@ pub struct Plan {
     pub host_name: String,
     pub remote_host_name: String,
     pub preserve_previous: bool,
+    pub s3_preview_etag: Option<String>,
+    pub idle_preview_version: Option<(String, [u8; 32])>,
+    pub s3_preflight_ready: bool,
+    pub s3_protected_parent: Option<String>,
     pub password_updated: bool,
     pub independent_password_confirmed: bool,
     pub lineage_confirmation_required: bool,
@@ -576,9 +587,22 @@ pub fn copy_seen_versions(source: &Connection, target: &Connection) -> Result<()
     tx.commit()?;
     Ok(())
 }
+// Deserialize just the status fields straight from SQLite's borrowed TEXT. A status refresh
+// must not allocate baseline/pending Documents, even when a previous publication is large.
+fn status_row<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> Result<Option<T>> {
+    let mut stmt = conn.prepare("SELECT value FROM sync_state WHERE key=?1")?;
+    let mut rows = stmt.query([key])?;
+    let Some(row) = rows.next()? else { return Ok(None); };
+    let text = row.get_ref(0)?.as_str().map_err(|_| invalid())?;
+    serde_json::from_str(text).map(Some).map_err(|_| invalid())
+}
 pub fn status(conn: &Connection) -> Result<Value> {
-    let state = binding(conn)?;
-    let pending: Option<Pending> = read_state(conn, "pending")?;
+    #[derive(Deserialize)]
+    struct BindingInfo { location: String, head: Option<Head>, last_synced_ms: i64, #[serde(default)] host_name: String }
+    #[derive(Deserialize)]
+    struct PendingInfo { head: Head, #[serde(default)] drive_upload: Option<DriveUpload> }
+    let state: Option<BindingInfo> = status_row(conn,"binding")?;
+    let pending: Option<PendingInfo> = status_row(conn,"pending")?;
     Ok(
         json!({"connected":state.is_some() && read_state::<bool>(conn,"bootstrap_pending")? != Some(true),"location":state.as_ref().map(|s|&s.location),
         "last_synced_ms":state.as_ref().map(|s|s.last_synced_ms),"pending_upload":pending.is_some(),
@@ -590,6 +614,23 @@ pub fn status(conn: &Connection) -> Result<Value> {
         "remote_host_name":state.as_ref().map(|s|&s.host_name)}),
     )
 }
+/// 应用连接跨库保留。断开时只清理当前库中属于该位置的同步记录。
+pub fn disconnect_location(conn: &Connection, location: &str, verified_cloud: bool) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Target { location: String }
+    let target = status_row::<Target>(conn, "binding")?;
+    // 切库后只解除应用配置，另一位置的待发布记录须原样保留，也不能阻止重新连接它。
+    if target.as_ref().is_some_and(|target| target.location != location) {
+        return Ok(());
+    }
+    if verified_cloud {
+        let pending: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_state WHERE key='pending')", [], |r| r.get(0))?;
+        if pending { return Err(CoreError::format("sync.s3.confirmPending")); }
+    }
+    if target.is_none() { return Ok(()); }
+    disconnect(conn)
+}
+
 pub fn disconnect(conn: &Connection) -> Result<()> {
     conn.execute(
         "DELETE FROM sync_state WHERE key IN ('binding','pending','bootstrap_pending','download_local_changes')",
@@ -1105,6 +1146,13 @@ fn sign_head(head: &Head, vmk: &[u8; 32]) -> Result<String> {
     mac.update(&encoded(&unsigned)?);
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
+/// Idle receipts only cover Heads signed by the current key of this vault.
+pub fn verify_idle_head(head: &Head, vmk: &[u8; 32], vault_id: Uuid) -> Result<()> {
+    validate_head(head)?;
+    if head.vault_id != vault_id.to_string() { return Err(invalid()); }
+    verify_head(head, vmk)
+}
+
 fn verify_head(head: &Head, vmk: &[u8; 32]) -> Result<()> {
     let expected = hex::decode(&head.mac).map_err(|_| invalid())?;
     let mut unsigned = head.clone();
@@ -1633,6 +1681,10 @@ pub fn prepare(
         host_name: String::new(),
         remote_host_name,
         preserve_previous,
+        s3_preview_etag: None,
+        idle_preview_version: None,
+        s3_preflight_ready: false,
+        s3_protected_parent: None,
         password_updated,
         independent_password_confirmed,
         lineage_confirmation_required,
@@ -1730,6 +1782,7 @@ impl Plan {
         (!password.is_empty()).then_some(password)
     }
     pub fn resolve(&mut self, decisions: BTreeMap<String, String>) -> Result<()> {
+        self.s3_preflight_ready = false;
         if decisions.keys().any(|k| !self.conflicts.contains(k))
             || decisions.values().any(|v| v != "local" && v != "remote")
         {
@@ -2270,9 +2323,20 @@ pub fn apply_document(conn: &Connection, doc: &Document) -> Result<()> {
     Ok(())
 }
 
+pub fn guarded_write(conn:&Connection, versions:Option<(i64,i64)>) -> Result<rusqlite::Transaction<'_>> {
+    let Some(expected)=versions else {return Ok(conn.unchecked_transaction()?)};
+    let tx=rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
+    let actual=tx.query_row("SELECT (SELECT data_version FROM pragma_data_version),total_changes()",[],
+        |row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)))?;
+    if actual!=expected {return Err(CoreError::format("sync.errors.localChanged"));}
+    Ok(tx)
+}
 pub fn apply_plan(conn: &Connection, plan: &Plan, head: &Head) -> Result<()> {
+    apply_plan_guarded(conn,plan,head,None)
+}
+pub fn apply_plan_guarded(conn:&Connection,plan:&Plan,head:&Head,versions:Option<(i64,i64)>)->Result<()> {
     validate_document(&plan.result)?;
-    let tx = conn.unchecked_transaction()?;
+    let tx = guarded_write(conn,versions)?;
     apply_contents(&tx, &plan.result)?;
     store_applied(&tx, plan, head)?;
     tx.commit()?;
@@ -2312,12 +2376,16 @@ pub fn store_applied(conn: &Connection, plan: &Plan, published_head: &Head) -> R
             document: plan.result.clone(),
             host_name: plan.host_name.clone(),
             preserve_previous: plan.preserve_previous,
+            s3_protected_parent: plan.s3_protected_parent.clone(),
             drive_upload: None,
         },
     )
 }
 pub fn store_pending(conn: &Connection, plan: &Plan, head: &Head) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    store_pending_guarded(conn,plan,head,None)
+}
+pub fn store_pending_guarded(conn:&Connection,plan:&Plan,head:&Head,versions:Option<(i64,i64)>)->Result<()> {
+    let tx = guarded_write(conn,versions)?;
     store_applied(&tx, plan, head)?;
     tx.commit()?;
     Ok(())
@@ -2351,6 +2419,18 @@ pub fn authorize_publish(conn: &Connection, config: &CpvcConfig, location: &str,
         return Err(CoreError::Conflict);
     }
     Ok(preserve_previous)
+}
+
+/// Only control fields from the encrypted pending row; never deserialize its whole document.
+pub fn s3_pending(conn: &Connection, location: &str) -> Result<Option<(Head, Option<Head>, Option<String>)>> {
+    let fields: Option<(String, Option<String>, Option<String>)> = conn.query_row(
+        "SELECT json_extract(p.value,'$.head'), json_extract(b.value,'$.head'),
+                json_extract(p.value,'$.s3_protected_parent')
+         FROM sync_state p JOIN sync_state b ON b.key='binding'
+         WHERE p.key='pending' AND json_extract(b.value,'$.location')=?1", [location],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    fields.map(|(head, previous, marker)| Ok((serde_json::from_str(&head).map_err(|_| invalid())?,
+        previous.map(|h| serde_json::from_str(&h).map_err(|_| invalid())).transpose()?, marker))).transpose()
 }
 
 pub fn remember_drive_upload(conn: &Connection, upload: &DriveUpload) -> Result<()> {
@@ -2411,8 +2491,21 @@ pub fn acknowledge_observed(conn: &Connection, config: &CpvcConfig, location: &s
     Ok(false)
 }
 pub fn store_current(conn: &Connection, plan: &Plan) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    store_current_guarded(conn,plan,None)
+}
+pub fn store_current_guarded(conn:&Connection,plan:&Plan,versions:Option<(i64,i64)>)->Result<()> {
+    store_current_guarded_with(conn, plan, versions, |_| Ok(()))
+}
+
+pub fn store_current_guarded_with(
+    conn: &Connection,
+    plan: &Plan,
+    versions: Option<(i64, i64)>,
+    after_store: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    let tx = guarded_write(conn, versions)?;
     store_current_contents(&tx, plan)?;
+    after_store(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -2452,8 +2545,11 @@ fn store_current_contents(conn: &Connection, plan: &Plan) -> Result<()> {
 
 pub use crate::sync_backup_retention::BackupUsage;
 
+#[derive(Debug)]
 pub struct LocalSyncBackup {
     pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
     /// None means the archive was verified but usage could not be measured.
     pub usage: Option<BackupUsage>,
 }
@@ -2464,16 +2560,26 @@ pub fn backup(dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<String> {
 }
 
 pub fn backup_with_retention(dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<LocalSyncBackup> {
+    backup_with_observer(dir, vmk, || {})
+}
+
+/// Passive local diagnostics: observers receive no data, keys, identifiers or paths.
+pub fn backup_with_observer(
+    dir: &Path, vmk: &Zeroizing<[u8; 32]>, mut sample: impl FnMut(),
+) -> Result<LocalSyncBackup> {
     let config = crate::read_vault_json(dir)?;
     config.verify_mac(vmk)?;
     let plain = Zeroizing::new(crate::snapshot::pack_snapshot_from_dir(dir, vmk)?);
+    sample();
     let id = Uuid::parse_str(&config.vault_id).map_err(|_| invalid())?;
     let bytes = crate::build_ovb_file(vmk, &id, config.key_slots.clone(), &plain)?;
     let (header, aad, cipher) = crate::parse_ovb_with_aad(&bytes)?;
     let verified = Zeroizing::new(crate::decrypt_snapshot(vmk, &header, &aad, &cipher)?);
+    sample();
     if *verified != *plain {
         return Err(CoreError::Auth);
     }
+    drop(verified); drop(plain); drop(cipher);
     let backup_dir = dir.join("sync-backups");
     match std::fs::symlink_metadata(&backup_dir) {
         Ok(meta) if meta.is_dir() => (),
@@ -2486,14 +2592,26 @@ pub fn backup_with_retention(dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<Lo
         Uuid::new_v4()
     ));
     crate::write_file_atomic(&path, &bytes)?;
-    if digest(&std::fs::read(&path).map_err(|_| CoreError::io("sync.errors.backup"))?)
-        != digest(&bytes)
-    {
+    let on_disk_digest = {
+        use std::io::Read;
+        let mut file=std::fs::File::open(&path).map_err(|_|CoreError::io("sync.errors.backup"))?;
+        let mut hash=Sha256::new(); let mut buf=[0u8;64*1024]; let mut left=bytes.len();
+        sample();
+        while left>0 {
+            let want=left.min(buf.len());
+            let n=file.read(&mut buf[..want]).map_err(|_|CoreError::io("sync.errors.backup"))?;
+            if n==0 {return Err(CoreError::Auth);} hash.update(&buf[..n]); left-=n;
+        }
+        if file.read(&mut buf[..1]).map_err(|_|CoreError::io("sync.errors.backup"))?!=0 {return Err(CoreError::Auth);}
+        hex::encode(hash.finalize())
+    };
+    if on_disk_digest != digest(&bytes) {
         return Err(CoreError::Auth);
     }
     // Never rotate history before the replacement has passed on-disk verification.
     let usage = crate::sync_backup_retention::retain_verified(&path).ok();
-    Ok(LocalSyncBackup { path: path.to_string_lossy().into_owned(), usage })
+    Ok(LocalSyncBackup { path: path.to_string_lossy().into_owned(), sha256: on_disk_digest,
+        bytes: bytes.len() as u64, usage })
 }
 
 /// WebDAV OVB 同样支持独立恢复；不可将同步对象当作数据库文件直接覆盖。

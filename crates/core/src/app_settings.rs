@@ -49,6 +49,10 @@ pub struct AppSettings {
     pub webdav: Option<crate::sync::WebDavSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub google_drive: Option<crate::sync::GoogleDriveSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aws_s3: Option<crate::s3_settings::S3Settings>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub revision_cloud: Option<crate::s3_settings::RevisionCloudSettings>,
     // 每台设备独立保存各保险库的同步来源名，不通过业务快照覆盖其他设备的名称。
     pub sync_host_names: std::collections::BTreeMap<String, String>,
 }
@@ -92,15 +96,20 @@ impl Default for AppSettings {
             vault_directory: None,
             webdav: None,
             google_drive: None,
+            aws_s3: None,
+            revision_cloud: None,
             sync_host_names: std::collections::BTreeMap::new(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn verified_object_location(&self)->Option<&str>{self.aws_s3.as_ref().filter(|s|s.valid()).map(|s|s.location.as_str()).or_else(||self.revision_cloud.as_ref().filter(|s|s.valid()).map(|s|s.location.as_str()))}
     pub fn sync_location(&self) -> Option<&str> {
         self.webdav.as_ref().map(|config| config.location.as_str())
             .or_else(|| self.google_drive.as_ref().map(|config| config.location.as_str()))
+            .or_else(|| self.aws_s3.as_ref().map(|config| config.location.as_str()))
+            .or_else(|| self.revision_cloud.as_ref().map(|c|c.location.as_str()))
     }
 
     pub fn validate(&self) -> io::Result<()> {
@@ -131,7 +140,9 @@ impl AppSettings {
             && self.language.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
             && self.webdav.as_ref().is_none_or(|s| s.valid())
             && self.google_drive.as_ref().is_none_or(|s| s.valid())
-            && (self.webdav.is_none() || self.google_drive.is_none())
+            && self.aws_s3.as_ref().is_none_or(|s| s.valid())
+            && self.revision_cloud.as_ref().is_none_or(|c|c.valid())
+            && [self.webdav.is_some(), self.google_drive.is_some(), self.aws_s3.is_some(),self.revision_cloud.is_some()].into_iter().filter(|b| *b).count() <= 1
             && self.sync_host_names.len() <= 128
             && self.sync_host_names.iter().all(|(id, name)| {
                 uuid::Uuid::parse_str(id).is_ok() && crate::sync::valid_host_name(name)

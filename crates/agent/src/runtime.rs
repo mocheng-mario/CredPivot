@@ -73,6 +73,10 @@ impl AgentRuntime {
             crate::diagnostics::warn("backup", "temporary rehearsal cleanup incomplete; will retry");
         }
 
+        if crate::rehearsal_scratch::sweep_cloud(&std::env::temp_dir(), &crate::paths::vault_data_dir()).is_err() {
+            crate::diagnostics::warn("cloud", "private ciphertext cleanup incomplete; will retry");
+        }
+
         // 手机端没有 Chrome Native Host 或桌面 SSH Agent，不创建外部 socket。
         #[cfg(not(target_os = "android"))]
         let (ipc_listener, ssh_listener) = {

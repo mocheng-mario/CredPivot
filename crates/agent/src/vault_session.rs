@@ -52,6 +52,10 @@ impl std::fmt::Debug for VaultSession {
 
 pub struct VaultSession {
     pub(crate) rehearsal_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) verified_idle: Option<crate::sync_idle::Receipt>,
+    pub(crate) prepared_backup: Option<crate::sync_backup_stage::Receipt>,
+    pub(crate) latest_checkpoint: Option<crate::sync_checkpoint::Point>,
+    pub(crate) s3_receipt: Option<crate::s3_proof::Receipt>,
     pub(crate) bootstrap_plan: Option<credpivot_core::sync::BootstrapPlan>,
     pub(crate) sync_plan: Option<credpivot_core::sync::Plan>,
     pub vault_dir: PathBuf,
@@ -112,6 +116,10 @@ impl VaultSession {
         let settings = credpivot_core::effective_app_settings();
         Self {
             rehearsal_epoch: Default::default(),
+            verified_idle: None,
+            prepared_backup: None,
+            latest_checkpoint: None,
+            s3_receipt: None,
             bootstrap_plan: None,
             sync_plan: None,
             vault_dir,
@@ -163,10 +171,14 @@ impl VaultSession {
     }
 
     fn abort_partial_unlock(&mut self) {
+        self.s3_receipt = None;
         self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();
         self.app_operations_foreground = false;
         self.terminal_connections.clear();
+        self.verified_idle = None;
+        self.prepared_backup = None;
+        self.latest_checkpoint = None;
         self.sync_plan = None;
         self.passkey_requests.clear();
         self.browser_mfa_requests.clear();
@@ -185,9 +197,16 @@ impl VaultSession {
             .db
             .as_ref()
             .ok_or_else(|| AgentError::Vault("database not attached".into()))?;
-        let _ = db
-            .try_restore_point_if_due(&self.vault_dir, &**vmk)
-            .map_err(|e| AgentError::Vault(e.to_string()))?;
+        if credpivot_core::should_create_restore_point(db.conn()) {
+            let versions=credpivot_core::checkpoint_versions(db.conn()).map_err(|e|AgentError::Vault(e.to_string()))?;
+            // Cache only process-local integrity evidence for this exact protected preimage.
+            self.latest_checkpoint=crate::sync_checkpoint::capture(&self.vault_dir,vmk,db,
+                self.rehearsal_epoch.load(std::sync::atomic::Ordering::Acquire),versions,false,None,||{})
+                .map_err(|e|AgentError::Vault(e.to_string()))?;
+            if self.latest_checkpoint.is_none(){
+                crate::diagnostics::warn("backup","scheduled point verified without reusable sync evidence");
+            }
+        }
         Ok(())
     }
 
@@ -329,11 +348,15 @@ impl VaultSession {
 
     /// 丢掉内存中的密钥，不写恢复点。重置前使用，避免把即将删除的库再备份一份。
     pub fn discard_secrets(&mut self) {
+        self.s3_receipt = None;
         self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();
         self.app_operations_foreground = false;
         self.terminal_connections.clear();
         self.bootstrap_plan = None;
+        self.verified_idle = None;
+        self.prepared_backup = None;
+        self.latest_checkpoint = None;
         self.sync_plan = None;
         self.passkey_requests.clear();
         self.browser_mfa_requests.clear();
@@ -350,11 +373,15 @@ impl VaultSession {
     }
 
     pub fn lock(&mut self) {
+        self.s3_receipt = None;
         self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();
         self.app_operations_foreground = false;
         self.terminal_connections.clear();
         self.bootstrap_plan = None;
+        self.verified_idle = None;
+        self.prepared_backup = None;
+        self.latest_checkpoint = None;
         self.sync_plan = None;
         self.passkey_requests.clear();
         self.browser_mfa_requests.clear();
@@ -560,10 +587,15 @@ impl VaultSession {
             && self.sensitive_authenticated_at.is_some_and(|t| t.elapsed() < Duration::from_secs(self.settings.sensitive_auth_seconds))
     }
 
+    pub(crate) fn sensitive_handoff_available(&self) -> bool {
+        if self.settings.sensitive_auth_seconds > 0 { return self.sensitive_auth_active(); }
+        self.unlocked && !self.master_password_required()
+            && self.sensitive_authenticated_at.is_some_and(|t| t.elapsed() < SENSITIVE_REQUEST_HANDOFF)
+    }
+
     pub fn authorize_sensitive_operation(&mut self) -> bool {
         if self.settings.sensitive_auth_seconds > 0 { return self.sensitive_auth_active(); }
-        let authorized = self.unlocked && !self.master_password_required()
-            && self.sensitive_authenticated_at.is_some_and(|t| t.elapsed() < SENSITIVE_REQUEST_HANDOFF);
+        let authorized = self.sensitive_handoff_available();
         // 0 秒表示只允许刚刚确认的这一个请求，不能作为下一次操作的复用凭据。
         self.sensitive_authenticated_at = None;
         authorized
@@ -575,6 +607,9 @@ impl VaultSession {
         }
         credpivot_core::validate_new_master_password(new)
             .map_err(|error| AgentError::Vault(error.to_string()))?;
+        self.verified_idle = None;
+        self.prepared_backup = None;
+        self.latest_checkpoint = None;
         self.sync_plan = None;
         let prior_vmk = self.vmk.clone();
         self.db = None;
@@ -628,6 +663,9 @@ impl VaultSession {
 
     pub fn reset_recovery_key(&mut self, password: &str, recovery_key: &str) -> Result<String> {
         self.verify_master_password(password)?;
+        self.verified_idle = None;
+        self.prepared_backup = None;
+        self.latest_checkpoint = None;
         self.sync_plan = None;
         let key = credpivot_core::reset_recovery_key_in_dir(&self.vault_dir, password, recovery_key)
             .map_err(|e| AgentError::Vault(e.to_string()))?;
@@ -1020,7 +1058,7 @@ impl VaultSession {
         Ok(points.into_iter().map(|point| {
             let same_generation = read_vault_json(&point.path)
                 .and_then(|cfg| cfg.verify_mac(&**vmk)).is_ok();
-            serde_json::json!({"created_at_ms":point.created_at_ms,"path":point.path,"requires_password":!same_generation})
+            serde_json::json!({"created_at_ms":point.created_at_ms,"path":point.path,"pre_sync":point.pre_sync,"requires_password":!same_generation})
         }).collect())
     }
 

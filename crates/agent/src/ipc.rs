@@ -456,6 +456,14 @@ pub async fn handle_request(
             return AgentResponse::err("browser_integration_disabled", "CredPivot 已暂停浏览器连接，请在 Mac App 中开启");
         }
     }
+    let (req, sync_generation) = match req {
+        AgentRequest::SyncSessionWork { generation, request } if peer.is_app() &&
+            matches!(&*request, AgentRequest::SyncPrepare {..} | AgentRequest::SyncApply {..}
+                | AgentRequest::SyncBackupForPlan {..} | AgentRequest::SyncApplyPrepared {..}) => (*request, Some(generation)),
+        AgentRequest::SyncSessionWork { .. } | AgentRequest::SyncBackupForPlan { .. }
+        | AgentRequest::SyncApplyPrepared { .. } => return AgentResponse::err("forbidden", "session-bound sync worker required"),
+        request => (request,None),
+    };
     let (req, partition, save_vault) = match req {
         AgentRequest::PartitionRequest { partition_id, request } => {
             if !peer.is_app() { return AgentResponse::err("forbidden","partition scope is App-only"); }
@@ -524,7 +532,7 @@ pub async fn handle_request(
             | credpivot_core::VaultAction::PartitionCreate {..} | credpivot_core::VaultAction::PartitionRename {..}
             | credpivot_core::VaultAction::PartitionDelete {..} | credpivot_core::VaultAction::PartitionReorder {..}
             | credpivot_core::VaultAction::PartitionMoveApply {..} | credpivot_core::VaultAction::GroupRename {..}));
-    let mut response = handle_request_inner(st, req, peer, partition.as_deref(), save_vault.as_ref()).await;
+    let mut response = handle_request_inner(st, req, peer, partition.as_deref(), save_vault.as_ref(), sync_generation).await;
     if let AgentResponse::Ok {payload,..}=&mut response {
         let v=st.vault.lock().await;
         if let Some(db)=v.db.as_ref() {
@@ -623,6 +631,7 @@ async fn handle_request_inner(
     peer: RequestPeerContext,
     partition: Option<&str>,
     save_vault: Option<&crate::protocol::AndroidSaveVault>,
+    sync_generation: Option<u64>,
 ) -> AgentResponse {
     if st.shutting_down {
         return AgentResponse::err("shutting_down", "agent is shutting down");
@@ -637,15 +646,16 @@ async fn handle_request_inner(
         | AgentRequest::SettingsTemplateGet | AgentRequest::SettingsTemplatePreview { .. }
         | AgentRequest::AppAutofillLogin { .. }
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
-        | AgentRequest::SyncStatus | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
-        | AgentRequest::SyncVerifyHistory { .. }
+        | AgentRequest::SyncStatus | AgentRequest::SyncUnchanged { .. } | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
+        | AgentRequest::SyncVerifyHistory { .. } | AgentRequest::SyncS3HistoryIntent { .. }
         | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
         | AgentRequest::SyncPreviewPage { .. }
         | AgentRequest::SyncConflictPassword { .. }
-        | AgentRequest::SyncGoogleDriveConfigure { .. }
+        | AgentRequest::SyncGoogleDriveConfigure { .. } | AgentRequest::SyncAwsS3Configure { .. } | AgentRequest::SyncRevisionCloudConfigure{..}
         | AgentRequest::DiagnosticGoogleDriveAuth { .. }
-        | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect
-        | AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
+        | AgentRequest::SyncApply { .. } | AgentRequest::SyncBackupForPlan { .. } | AgentRequest::SyncApplyPrepared { .. }
+        | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect
+        | AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapActivate { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
         | AgentRequest::VaultManage { .. } | AgentRequest::AppCredentialPasswordUpdate { .. } | AgentRequest::AppPasskey { .. }
         | AgentRequest::SshAuthorizationsPending | AgentRequest::SshAuthorizationResolve { .. }
         | AgentRequest::TerminalConnectPending | AgentRequest::TerminalConnectResolve { .. }
@@ -661,7 +671,8 @@ async fn handle_request_inner(
         return AgentResponse::err("forbidden", "authentication control is App-only");
     }
     // 连接、取消及周期状态查询必须保持轻量；恢复点已有独立定时任务，不能挡住验证弹窗。
-    if !req.is_read_only_vault_check() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::AppOperation { .. } | AgentRequest::SyncStatus | AgentRequest::AppSettingsGet
+    if !req.is_read_only_vault_check() && !matches!(&req, AgentRequest::Ping | AgentRequest::Status | AgentRequest::AppOperation { .. } | AgentRequest::SyncStatus | AgentRequest::SyncUnchanged { .. } | AgentRequest::AppSettingsGet
+        | AgentRequest::SyncBackupForPlan { .. } | AgentRequest::SyncApplyPrepared { .. }
         | AgentRequest::DiagnosticGoogleDriveAuth { .. }
         | AgentRequest::SyncPolicyGet { .. } | AgentRequest::SyncPolicySet { .. }
         | AgentRequest::SettingsSyncGet { .. } | AgentRequest::SettingsSyncApply { .. } | AgentRequest::BrowserSettingsSync { .. }
@@ -789,22 +800,32 @@ async fn handle_request_inner(
         request @ (AgentRequest::BrowserClipboardCopy { .. } | AgentRequest::BrowserClipboardStatus { .. }
             | AgentRequest::BrowserClipboardTake | AgentRequest::BrowserClipboardDone { .. }) =>
             crate::browser_clipboard::handle(request, peer),
-        AgentRequest::PartitionRequest { .. } | AgentRequest::AndroidPasswordSave { .. } =>
+        AgentRequest::SyncSessionWork { .. } | AgentRequest::PartitionRequest { .. } | AgentRequest::AndroidPasswordSave { .. } =>
             AgentResponse::err("bad_args", "nested partition scope is not supported"),
-        request @ (AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
-            | AgentRequest::SyncStatus | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
-            | AgentRequest::SyncVerifyHistory { .. }
+        request @ (AgentRequest::SyncBootstrapPrepare { .. } | AgentRequest::SyncBootstrapApply { .. } | AgentRequest::SyncBootstrapActivate { .. } | AgentRequest::SyncBootstrapCancel | AgentRequest::SyncBootstrapFinish { .. }
+            | AgentRequest::SyncStatus | AgentRequest::SyncUnchanged { .. } | AgentRequest::SyncCompatibilityAccess { .. } | AgentRequest::SyncCheckCompatibility { .. }
+            | AgentRequest::SyncVerifyHistory { .. } | AgentRequest::SyncS3HistoryIntent { .. }
             | AgentRequest::SyncControlAuthorize | AgentRequest::SyncCancel | AgentRequest::SyncPrepare { .. } | AgentRequest::SyncResolve { .. }
             | AgentRequest::SyncPreviewPage { .. }
             | AgentRequest::SyncConflictPassword { .. }
-            | AgentRequest::SyncGoogleDriveConfigure { .. }
-            | AgentRequest::SyncApply { .. } | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect) => {
-            let applies=matches!(&request,AgentRequest::SyncApply { .. });
+            | AgentRequest::SyncGoogleDriveConfigure { .. } | AgentRequest::SyncAwsS3Configure { .. } | AgentRequest::SyncRevisionCloudConfigure{..}
+            | AgentRequest::SyncApply { .. } | AgentRequest::SyncApplyPrepared { .. } | AgentRequest::SyncBackupForPlan { .. }
+            | AgentRequest::SyncPublishAuthorize { .. } | AgentRequest::SyncAcknowledge { .. } | AgentRequest::SyncDisconnect) => {
+            let applies=matches!(&request,AgentRequest::SyncApply { .. } | AgentRequest::SyncApplyPrepared { .. });
+            let needs_sample=applies || matches!(&request,AgentRequest::SyncBackupForPlan {..});
             let reveals=matches!(&request,AgentRequest::SyncConflictPassword { .. });
             let mut vault=st.vault.lock().await;
-            let result=crate::sync::handle(&mut vault,request);
+            if sync_generation.is_some_and(|g|!vault.unlocked || crate::paths::read_vault_lock_generation() != g) {
+                return AgentResponse::err("locked", "stale sync session");
+            }
+            let mut backup_sample = None;
+            let observe = if needs_sample && peer.is_app() { Some(&mut backup_sample) } else { None };
+            let result=crate::sync::handle_observed(&mut vault,request,observe);
             let locked = !vault.unlocked;
             drop(vault);
+            if result.as_ref().is_ok_and(|payload| payload["bootstrap_activated"] == true) {
+                revoke_extension_gate(st); st.pending_fills.clear(); st.pending_ssh_sessions.clear();
+            }
             if result.as_ref().is_ok_and(|payload| payload["template_applied"] == true) {
                 revoke_extension_gate(st);
                 st.pending_ssh_sessions.clear();
@@ -814,7 +835,7 @@ async fn handle_request_inner(
                 st.pending_fills.clear(); st.pending_ssh_sessions.clear();
                 if locked || result.as_ref().is_ok_and(|p|p["vault_switched"]==true) { revoke_extension_gate(st); }
             }
-            match result {
+            let mut reply = match result {
                 Ok(payload)=>AgentResponse::ok(payload),
                 Err(AgentError::Locked)=>AgentResponse::err("locked","vault locked"),
                 Err(AgentError::Protocol(message)) if message=="auth_required"=>AgentResponse::err("auth_required","identity verification required"),
@@ -824,7 +845,18 @@ async fn handle_request_inner(
                 Err(AgentError::SyncSchemaMismatch { local, remote }) => AgentResponse::err_with_details(
                     "sync_error", "sync.errors.schemaVersion", json!({"local_schema_version":local,"remote_schema_version":remote})),
                 Err(_)=>AgentResponse::err("sync_error","sync.errors.operation"),
+            };
+            if let Some(sample) = backup_sample {
+                match &mut reply {
+                    AgentResponse::Ok { payload, .. } => payload["local_backup_sample"] = json!(sample),
+                    AgentResponse::Err { code, details, .. } if code != "locked" => {
+                        let fields = details.get_or_insert_with(|| json!({}));
+                        fields["local_backup_sample"] = json!(sample);
+                    }
+                    _ => {}
+                }
             }
+            reply
         }
         AgentRequest::BrowserRequest { .. } => AgentResponse::err("forbidden", "nested browser request"),
         AgentRequest::Ping => AgentResponse::ok(json!({ "pong": true })),
@@ -1321,6 +1353,9 @@ async fn handle_request_inner(
             let mut v = st.vault.lock().await;
             let old = credpivot_core::effective_app_settings();
             settings.google_drive = old.google_drive.clone();
+            // Local binding may only change through the dedicated, authenticated transaction.
+            settings.aws_s3 = old.aws_s3.clone();
+            settings.revision_cloud=old.revision_cloud.clone();
             settings.legacy_chrome_extension_id = old.legacy_chrome_extension_id.clone();
             if let Err(e) = settings.validate() { return AgentResponse::err("bad_settings", e.to_string()); }
             if old.vault_directory != settings.vault_directory {
@@ -1524,8 +1559,17 @@ async fn handle_request_inner(
             st.pending_ssh_sessions.clear();
             AgentResponse::ok(json!({ "locked": true }))
         }
-        AgentRequest::UnlockPassword { password } => {
-            match st.vault.lock().await.unlock_password(&password) {
+        AgentRequest::UnlockPassword { password, expected_vault_id, expected_generation } => {
+            let mut vault = st.vault.lock().await;
+            // A slow recovery may return after another vault has been selected or locked.
+            if expected_vault_id.is_some() || expected_generation.is_some() {
+                if expected_generation != Some(crate::paths::read_vault_lock_generation())
+                    || expected_vault_id.as_deref() != credpivot_core::read_vault_json(&vault.vault_dir).ok().map(|v|v.vault_id).as_deref()
+                    || expected_vault_id.is_none() {
+                    return AgentResponse::err("locked", "Restored session changed");
+                }
+            }
+            match vault.unlock_password(&password) {
                 Ok(()) => AgentResponse::ok(json!({ "unlocked": true })),
                 Err(e) => AgentResponse::err("bad_unlock", e.to_string()),
             }
@@ -2572,6 +2616,8 @@ async fn handle_request_inner(
             }
         }
         // The only supported entry is the direct in-process App request, never a socket or a wrapped request.
+        AgentRequest::CloudStageBegin{..}|AgentRequest::CloudStageEnd{..}=>AgentResponse::err("forbidden","App-only private staging"),
+        AgentRequest::SyncS3Verify { .. } => AgentResponse::err("forbidden", "App-only verification"),
         AgentRequest::VaultRehearseOvb { .. } => AgentResponse::err("forbidden", "App-only rehearsal"),
         AgentRequest::VaultVerifyOvb { ovb_path, password } => {
             let v = st.vault.lock().await;

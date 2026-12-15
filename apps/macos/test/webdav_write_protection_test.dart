@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:credpivot_macos/agent_bridge.dart';
 import 'package:credpivot_macos/android_webdav.dart';
 import 'package:credpivot_macos/sync_scopes.dart';
 import 'package:credpivot_macos/webdav_sync.dart';
@@ -33,6 +34,45 @@ void main() {
     expect(generated.exitCode, 0, reason: '${generated.stderr}');
     serverContext = SecurityContext()..useCertificateChain(cert)..usePrivateKey(key);
     certificatePem = await File(cert).readAsString();
+  });
+
+  test('head-only WebDAV on loopback HTTPS reads exactly the index, including missing index',() async {
+    final server=await HttpServer.bindSecure(InternetAddress.loopbackIPv4,0,serverContext);
+    addTearDown(()=>server.close(force:true));
+    addTearDown(()=>messenger.setMockMethodCallHandler(channel,null));
+    final paths=<String>[];
+    bool present=true;
+    final head={'format':'credpivot-sync','version':1,'snapshot':'snapshots/credpivot_test.ovb',
+      'revision':'synthetic-version','sha256':'1'*64};
+    server.listen((req) async {
+      paths.add('${req.method} ${req.uri.path}');
+      if(req.uri.path!='/dav/head.json' || req.method!='GET'){req.response.statusCode=405;}
+      else if(!present){req.response.statusCode=404;}
+      else{req.response.headers.set('etag','"test-1"');req.response.write(jsonEncode(head));}
+      await req.response.close();
+    });
+    final config={'root':'https://127.0.0.1:${server.port}/dav/', 'location':'a'*64,'username':'synthetic','provider':'custom'};
+    final policy=defaultSyncScopes();
+    messenger.setMockMethodCallHandler(channel,(c)async{
+      if(c.method=='agentRequest'){
+        final req=jsonDecode(c.arguments as String) as Map;
+        expect(req['type'],'sync_compatibility_access');
+        return jsonEncode({'type':'ok','payload':{'webdav':config,'policy':policy}});
+      }
+      if(c.method=='androidSecureReadForSyncCheck')return 'test-only';
+      throw StateError('unexpected native operation: ${c.method}');
+    });
+    await HttpOverrides.runZoned(()async{
+      final transport=AndroidWebDav();
+      await expectLater(transport.invoke('webdavRead',{'head_only':true,'expected_location':'other'}),
+          throwsA(isA<PlatformException>().having((e)=>e.code,'scope','sync.errors.configuration')));
+      expect(paths,isEmpty,reason:'a changed binding must be rejected before any HTTP request');
+      final read=await transport.invoke('webdavRead',{'head_only':true,'expected_location':config['location']});
+      expect(read['head'],head);expect(read['head_only'],true);expect(read.containsKey('remote_ovb'),false);
+      present=false;expect((await transport.invoke('webdavRead',{'head_only':true}))['empty'],true);
+      expect(paths,['GET /dav/head.json','GET /dav/head.json']);
+    },createHttpClient:(_)=>_RealHttp().createHttpClient(SecurityContext())..findProxy=((_)=>'DIRECT')
+      ..badCertificateCallback=(cert,host,port)=>host=='127.0.0.1' && port==server.port && cert.pem.trim()==certificatePem.trim());
   });
 
   for (final initialRace in Race.values) {
@@ -135,31 +175,41 @@ void main() {
     messenger.setMockMethodCallHandler(channel, (call) async {
       requests.add(call.method);
       switch (call.method) {
+        case 'beginVaultOperation': return 'synthetic-webdav-session';
+        case 'endVaultOperation': return null;
         case 'syncHostInfo': return <String, dynamic>{};
         case 'webdavSettings': return {'location': 'test', 'writes_paused': true};
         case 'webdavRead': return {'location': 'test', 'head': {'revision': 'r1'}};
+        case 'syncMemorySample': return null;
+        case 'sessionSyncWork':
         case 'agentRequest':
-          final request = jsonDecode(call.arguments as String) as Map;
+          final worker=call.method=='sessionSyncWork';
+          final request = worker ? (call.arguments as Map)['request'] as Map : jsonDecode(call.arguments as String) as Map;
           final type = request['type'] as String;
           requests.add(type);
           final payload = switch (type) {
+            'status' => {'unlocked': true, 'vault_lock_generation': 1},
             'app_settings_get' => {'settings': <String, dynamic>{}},
             'sync_policy_get' => {'policy': defaultSyncScopes()},
             'sync_status' => {'connected': true, 'location': 'test'},
             'sync_prepare' => request['download_only'] == true
                 ? {'plan_id': 'read-only'} : throw StateError('Upload plan requested'),
-            'sync_apply' => {'no_upload': true, 'changed': false},
+            'sync_backup_for_plan' => {'backup_ticket':'test-ticket','backup_required':true},
+            'sync_apply' || 'sync_apply_prepared' => {'no_upload': true, 'changed': false},
             _ => throw StateError('Unexpected request $type'),
           };
-          return jsonEncode({'type': 'ok', 'payload': payload});
+          final result={'type':'ok','payload':payload};
+          return worker ? result : jsonEncode(result);
         default: throw StateError('Unexpected call ${call.method}');
       }
     });
+    // The macOS operation guard requires the generation from an actual status reply.
+    await AgentBridge.request({'type': 'status'});
     await sync.check();
     expect(sync.error, isEmpty);
     expect(sync.writesPaused, true);
     expect(sync.lastResult, 'sync.status.downloadChecked');
-    expect(requests, contains('sync_apply'));
+    expect(requests, containsAllInOrder(['sync_backup_for_plan','sync_apply_prepared']));
     expect(requests, isNot(contains('webdavPublish')));
   });
 }

@@ -79,9 +79,17 @@ internal object NativeAgent {
         return owner
     }
 
-    // This is the only unlocked JNI exchange. Never route a general or wrapped request here.
+    // These two exact app-only requests release the process monitor. Never route a wrapped request here.
     fun rehearse(body: JSONObject): String {
         require(body.optString("type") == "vault_rehearse_ovb" && body.has("vault_lock_generation"))
+        val owner = synchronized(this) { authorizedOwner() }
+        val response = exchange(body.toString())
+        if (!isActive(owner)) throw uiSessionEnded()
+        return response
+    }
+
+    fun verifyS3Read(body: JSONObject): String {
+        require(body.optString("type") == "sync_s3_verify" && body.optJSONObject("proof") != null)
         val owner = synchronized(this) { authorizedOwner() }
         val response = exchange(body.toString())
         if (!isActive(owner)) throw uiSessionEnded()
@@ -135,6 +143,8 @@ internal object NativeAgent {
         return try { response.toString(Charsets.UTF_8) } finally { response.fill(0) }
     }
 
+    // Only release a previously issued private staging ticket; never accept a path, vault operation or arbitrary request.
+    fun endCloudTransfer(id: String) { payload(JSONObject(exchange(JSONObject().put("type","cloud_stage_end").put("id",id).toString()))) }
     fun call(type: String, vararg values: Pair<String, Any?>): JSONObject = call(JSONObject(mapOf("type" to type, *values)))
 
     fun call(body: JSONObject): JSONObject {

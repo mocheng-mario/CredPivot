@@ -30,6 +30,12 @@ fn ffi_json(operation: impl FnOnce() -> *mut c_char) -> *mut c_char {
     catch_ffi(operation).unwrap_or_else(|_| json_err("internal ffi panic"))
 }
 
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub extern "C" fn credpivot_install_private_ck_reader(reader: credpivot_agent::CloudKitReader) {
+    let _ = catch_ffi(|| credpivot_agent::register_cloudkit_reader(reader));
+}
+
 #[no_mangle]
 pub extern "C" fn credpivot_macos_debug_build() -> i32 {
     ffi_status(|| i32::from(credpivot_agent::MACOS_DEBUG_BUILD))

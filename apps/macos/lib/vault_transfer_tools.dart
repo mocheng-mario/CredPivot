@@ -521,6 +521,7 @@ class _VaultTransferPageState extends State<VaultTransferPage> {
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.restore_rounded),
                     title: Text(displayDateTime(point['created_at_ms'])),
+                    subtitle: point['pre_sync']==true ? const LText('restorePoint.preSync') : null,
                     trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                       TextButton(
                         onPressed: _busy ? null : () => _run(() => _verifyRestorePoint(point)),

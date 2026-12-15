@@ -325,6 +325,8 @@ fn restore_preferences(settings: BackupSettings) -> Result<()> {
     app.legacy_chrome_extension_id = current.legacy_chrome_extension_id;
     app.webdav = current.webdav;
     app.google_drive = current.google_drive;
+    app.aws_s3 = current.aws_s3;
+    app.revision_cloud = current.revision_cloud;
     app.sync_host_names = current.sync_host_names;
     app.launch_at_login = current.launch_at_login;
     app.validate().map_err(invalid)?;

@@ -15,7 +15,7 @@ const CANCELLED: &str = "rehearsal_cancelled";
 const SCRATCH: &str = "vaultTransfer.rehearseScratch";
 const CLEANUP: &str = "vaultTransfer.rehearseCleanup";
 
-pub(crate) async fn respond(state: &Arc<Mutex<IpcState>>, path: String, generation: u64, credential: OvbRehearsalCredential) -> AgentResponse {
+pub(crate) async fn respond(state: &Arc<Mutex<IpcState>>, path: String, generation: u64, credential: OvbRehearsalCredential, backup_bytes:bool) -> AgentResponse {
     let vault = {
         let st = state.lock().await;
         if st.shutting_down { return AgentResponse::err("shutting_down", "vaultTransfer.rehearseFailed"); }
@@ -37,7 +37,7 @@ pub(crate) async fn respond(state: &Arc<Mutex<IpcState>>, path: String, generati
     };
     let outcome = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        run_checked(Path::new(&path), expected, &active, &std::env::temp_dir(), credential,
+        verified_backup(Path::new(&path), expected, &active, &std::env::temp_dir(), credential,backup_bytes,
             || epoch.load(std::sync::atomic::Ordering::Acquire) != ticket)
     }).await;
     let v = vault.lock().await;
@@ -47,7 +47,8 @@ pub(crate) async fn respond(state: &Arc<Mutex<IpcState>>, path: String, generati
         return AgentResponse::err(CANCELLED, "common.unlockFirst");
     }
     match outcome {
-        Ok(Ok(method)) => AgentResponse::ok(json!({"restored":true,"method":method})),
+        Ok(Ok((method,Some(cipher))))=>{drop(v);let mut out=json!({"restored":true,"method":method});out["verified_ovb"]=serde_json::Value::String(cipher);AgentResponse::ok(out)},
+        Ok(Ok((method,None))) => AgentResponse::ok(json!({"restored":true,"method":method})),
         Ok(Err(CANCELLED)) => AgentResponse::err(CANCELLED, "common.unlockFirst"),
         Ok(Err(key)) => AgentResponse::err("ovb_rehearsal", key),
         Err(_) => AgentResponse::err("ovb_rehearsal", RESTORE),
@@ -87,10 +88,21 @@ fn read_selected(source: &Path) -> Result<Vec<u8>, &'static str> {
     { credpivot_core::read_ovb_file(source).map_err(|_| SOURCE) }
 }
 
-fn run_checked(source: &Path, expected: Uuid, active: &Path, scratch_root: &Path, mut credential: OvbRehearsalCredential,
-    cancelled: impl Fn() -> bool) -> Result<&'static str, &'static str> {
+#[cfg(test)]
+fn run_checked(source:&Path,expected:Uuid,active:&Path,scratch_root:&Path,credential:OvbRehearsalCredential,cancelled:impl Fn()->bool)->Result<&'static str,&'static str>{
+    verified_backup(source,expected,active,scratch_root,credential,false,cancelled).map(|v|v.0)
+}
+fn verified_backup(source:&Path,expected:Uuid,active:&Path,scratch_root:&Path,mut credential:OvbRehearsalCredential,include:bool,cancelled:impl Fn()->bool)->Result<(&'static str,Option<String>),&'static str>{
     if cancelled() { return Err(CANCELLED); }
-    let archive = read_selected(source)?;
+    let archive=if include {
+        #[cfg(not(target_os="android"))] {
+         use std::io::Read;let f=std::fs::File::open(source).map_err(|_|SOURCE)?;let stat=f.metadata().map_err(|_|SOURCE)?;
+         if !stat.is_file()||stat.len()>credpivot_core::sync::MAX_SYNC_BYTES as u64{return Err(SOURCE);}
+         let mut bytes=Vec::new();f.take(credpivot_core::sync::MAX_SYNC_BYTES as u64+1).read_to_end(&mut bytes).map_err(|_|SOURCE)?;bytes
+        }
+        #[cfg(target_os="android")] {read_selected(source)?}
+    }else{read_selected(source)?};
+    if include&&archive.len()>credpivot_core::sync::MAX_SYNC_BYTES{return Err(SOURCE);}
     if cancelled() { return Err(CANCELLED); }
     if parse_ovb_header(&archive).map_err(|_| SOURCE)?.vault_id != expected { return Err(FOREIGN); }
     let (method, unlock) = match &mut credential {
@@ -117,7 +129,9 @@ fn run_checked(source: &Path, expected: Uuid, active: &Path, scratch_root: &Path
     })();
     // Never report success unless checked cleanup completed. The receipt also survives process death.
     work.close().map_err(|_| CLEANUP)?;
-    outcome
+    let method=outcome?; if cancelled(){return Err(CANCELLED);}
+    use base64::Engine as _;
+    Ok((method,include.then(||base64::engine::general_purpose::STANDARD.encode(&archive))))
 }
 
 #[cfg(test)]
@@ -163,6 +177,13 @@ mod tests {
         fs::write(&archive, export_ovb_from_dir(&active, PASSWORD).unwrap()).unwrap();
         let before = snapshot(&active);
         let before_file = fs::read(&archive).unwrap();
+        let exported=verified_backup(&archive,id,&active,&scratch,OvbRehearsalCredential::MasterPassword(PASSWORD.into()),true,||false).unwrap();
+        assert_eq!(exported.0,"master_password");
+        use base64::Engine as _;
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(exported.1.unwrap()).unwrap(),before_file);
+        assert!(verified_backup(&archive,id,&active,&scratch,OvbRehearsalCredential::MasterPassword("incorrect-fixture".into()),true,||false).is_err());
+        assert!(verified_backup(&archive,id,&active,&scratch,OvbRehearsalCredential::MasterPassword(PASSWORD.into()),true,||true).is_err());
+        assert_eq!(snapshot(&active),before);assert!(scratch_empty(&scratch));
         let wrong_key = credpivot_core::generate_recovery_key().1;
         for (credential, expected) in [
             (OvbRehearsalCredential::MasterPassword(PASSWORD.into()), Ok("master_password")),

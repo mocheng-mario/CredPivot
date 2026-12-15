@@ -27,6 +27,8 @@ pub mod passkey;
 mod recovery_key;
 mod snapshot;
 pub mod sync;
+pub mod sync_revision;
+pub mod s3_settings;
 mod sync_backup_retention;
 mod vault_db;
 mod vault_init;
@@ -66,6 +68,7 @@ pub use repo_m2::{
     SecuritySummary, SshKeyListRow, SshKeyRecord, TotpListRow, TotpRevealRow,
 };
 pub use restore_point::{
+    checkpoint_versions, create_verified_point, CapturedPoint, PRE_SYNC_MARKER,
     create_restore_point, create_restore_point_for_risky_op, create_restore_point_if_due,
     list_restore_points, mark_restore_dirty, retry_restore_point_pruning, should_create_restore_point, RestorePointInfo,
     MAX_RESTORE_POINTS, RESTORE_POINTS_DIR,

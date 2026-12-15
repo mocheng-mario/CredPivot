@@ -27,8 +27,15 @@ mod terminal_connect;
 mod vault_session;
 mod vault_bundle;
 mod ovb_rehearsal;
+mod s3_proof;
+#[cfg(target_os="macos")] pub use s3_proof::{CloudKitReader,register_cloudkit_reader};
 mod rehearsal_scratch;
+mod cloud_scratch;
 mod sync;
+mod sync_idle;
+mod sync_backup_sample;
+mod sync_backup_stage;
+mod sync_checkpoint;
 
 pub use client::{call_agent, call_in_process};
 pub use credpivot_core::MACOS_DEBUG_BUILD;

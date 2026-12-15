@@ -1,4 +1,5 @@
 import Cocoa
+import CloudKit
 import Vision
 import Darwin
 import notify
@@ -10,6 +11,108 @@ import LocalAuthentication
 import Security
 import ServiceManagement
 
+// Native CloudKit is opt-in. Merely building this source neither selects a team nor enables a capability.
+private enum CPPrivateCloud {
+  struct Failure: Error {let code:String;init(_ c:String){code=c}}
+  static func containers()->[String] {
+    var myself:SecCode?;var signed:SecStaticCode?;var info:CFDictionary?
+    guard SecCodeCopySelf([], &myself)==errSecSuccess,let myself,
+      SecCodeCopyStaticCode(myself, [], &signed)==errSecSuccess,let signed,
+      SecCodeCopySigningInformation(signed, SecCSFlags(rawValue:kSecCSSigningInformation), &info)==errSecSuccess,
+      let ent=(info as? [String:Any])?[kSecCodeInfoEntitlementsDict as String] as? [String:Any],
+      (ent["com.apple.developer.icloud-services"] as? [String])?.contains("CloudKit")==true else{return []}
+    return (ent["com.apple.developer.icloud-container-identifiers"] as? [String] ?? []).filter{$0.range(of:"^iCloud\\.[A-Za-z0-9.-]{1,168}$",options:.regularExpression) != nil}
+  }
+  static func session(_ fresh:Bool,_ epoch:Int64)->Bool{
+    guard let s=LocalVaultUnlock.request(["type":"status"]), (s["vault_lock_generation"] as? NSNumber)?.int64Value==epoch else{return false}
+    return fresh ? s["vault_exists"] as? Bool==false && s["unlocked"] as? Bool==false : s["unlocked"] as? Bool==true
+  }
+  static func tag(_ r:CKRecord)throws->String{guard let x=r.recordChangeTag,!x.isEmpty,x.utf8.count<=256 else{throw Failure("integrity")};return x}
+  static func code(_ e:Error)->String{
+    if let f=e as? Failure{return f.code};switch (e as? CKError)?.code{
+    case .serverRecordChanged,.batchRequestFailed,.constraintViolation:return "conflict"
+    case .permissionFailure,.notAuthenticated,.missingEntitlement:return "denied"
+    default:return "network"}
+  }
+  static func run(_ op:String,_ a:[String:Any]) async throws->Any {
+    let ids=containers()
+    if op=="cloudKitContainers" {return ids}
+    guard let name=a["app"] as? String,ids.contains(name),let epoch=(a["generation"] as? NSNumber)?.int64Value else{throw Failure("capability")}
+    let fresh=a["bootstrap"] as? Bool==true
+    guard session(fresh,epoch) else{throw Failure("cancelled")}
+    let con=CKContainer(identifier:name)
+    guard try await con.accountStatus() == .available else{throw Failure("denied")}
+    let owner=try await con.userRecordID().recordName, db=con.privateCloudDatabase
+    if op=="cloudKitIdentity"{guard session(fresh,epoch) else{throw Failure("cancelled")};return owner}
+    guard !owner.isEmpty,a["owner"] as? String==owner,let key=a["key"] as? String,key.utf8.count<=200,
+          key=="head.json" || key.range(of:"^snapshots/credpivot_[A-Za-z0-9_-]{1,140}\\.ovb$",options:.regularExpression) != nil ||
+          key.range(of:"^history/protected/v1/[a-f0-9]{64}/(head\\.json|snapshot\\.ovb)$",options:.regularExpression) != nil else{throw Failure("identity")}
+    let id=CKRecord.ID(recordName:"cp-v1-"+SHA256.hash(data:Data(key.utf8)).map{String(format:"%02x",$0)}.joined())
+    let limit=key.hasSuffix(".json") ? 65536 : 64*1024*1024
+    var prior:CKRecord?
+    do{prior=try await db.record(for:id)}catch{if (error as? CKError)?.code != .unknownItem{throw error}}
+    guard session(fresh,epoch) else{throw Failure("cancelled")}
+    if op=="cloudKitRead" {
+      guard let r=prior else{return ["missing":true]}
+      guard r.recordType=="CredPivotObject",let asset=r["payload"] as? CKAsset,let url=asset.fileURL,let size=(try FileManager.default.attributesOfItem(atPath:url.path)[.size] as? NSNumber)?.intValue,
+            size>0,size<=limit else{throw Failure("integrity")}
+      let data=try Data(contentsOf:url,options:.mappedIfSafe)
+      guard data.count==size,session(fresh,epoch),try await con.userRecordID().recordName==owner else{throw Failure("cancelled")}
+      return ["revision":try tag(r),"bytes":FlutterStandardTypedData(bytes:data)]
+    }
+    guard op=="cloudKitPut",!fresh,let data=(a["bytes"] as? FlutterStandardTypedData)?.data,!data.isEmpty,data.count<=limit else{throw Failure("size")}
+    let r:CKRecord
+    if let expected=a["expected"] as? String {
+      guard let p=prior,p.recordType=="CredPivotObject",try tag(p)==expected else{throw Failure("conflict")};r=p
+    }else{guard prior==nil else{throw Failure("conflict")};r=CKRecord(recordType:"CredPivotObject",recordID:id)}
+    let stageID=UUID().uuidString.lowercased()
+    defer {if LocalVaultUnlock.request(["type":"cloud_stage_end","id":stageID])?["released"] as? Bool != true {
+      NSLog("CredPivot: private ciphertext cleanup incomplete; will retry")
+    }}
+    guard let stage=LocalVaultUnlock.request(["type":"cloud_stage_begin","id":stageID,"generation":epoch,"empty":false]),
+          stage["id"] as? String==stageID,let path=stage["path"] as? String else {throw Failure("staging")}
+    let url=URL(fileURLWithPath:path),fd=Darwin.open(path,O_WRONLY|O_TRUNC|O_NOFOLLOW|O_CLOEXEC)
+    guard fd>=0 else{throw Failure("staging")}
+    let output=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+    do{try output.write(contentsOf:data);try output.close()}catch{try? output.close();throw Failure("staging")}
+    r["payload"]=CKAsset(fileURL:url)
+    guard try await con.userRecordID().recordName==owner,session(false,epoch),!Task.isCancelled else{throw Failure("cancelled")}
+    let committed:CKRecord
+    do {
+      let saved=try await db.modifyRecords(saving:[r],deleting:[],savePolicy:.ifServerRecordUnchanged,atomically:false)
+      guard let result=saved.saveResults[id] else{throw Failure("uncertain")};committed=try result.get()
+    }catch{let reason=code(error);throw Failure(reason=="network" ? "uncertain" : reason)}
+    guard session(false,epoch) else{throw Failure("uncertain")}
+    return ["revision":try tag(committed)]
+  }
+}
+
+private typealias CPCloudReader = @convention(c)(UnsafePointer<UInt8>?,Int,UnsafeMutablePointer<UInt8>?,Int,UInt32)->Int
+@_silgen_name("credpivot_install_private_ck_reader")
+private func installCPCloudReader(_ cb:CPCloudReader)
+private final class CPReadOnlyBox: @unchecked Sendable {
+  let lock=NSLock();private var value:Data?
+  func set(_ d:Data){lock.lock();defer{lock.unlock()};value=d}
+  func take()->Data?{lock.lock();defer{lock.unlock()};return value}
+}
+func installPrivateCloudVerifier() {
+  installCPCloudReader { input,n,out,capacity,timeout in
+    guard let input,let out,n>0,n<=4096,capacity>0,timeout>0,timeout<=20000,
+      let m=(try? JSONSerialization.jsonObject(with:Data(bytes:input,count:n))) as? [String:Any],
+      let key=m["key"] as? String else{return -1}
+    let box=CPReadOnlyBox(), done=DispatchSemaphore(value:0)
+    // No pointers cross the async boundary; after timeout a late completion cannot touch Rust memory.
+    let task=Task.detached {defer{done.signal()};do{
+      guard let reply=try await CPPrivateCloud.run("cloudKitRead",m) as? [String:Any],
+            let rev=reply["revision"] as? String,let bytes=(reply["bytes"] as? FlutterStandardTypedData)?.data,!bytes.isEmpty else{return}
+      var proof:[String:Any]=["revision":rev,"size":bytes.count,"sha256":SHA256.hash(data:bytes).map{String(format:"%02x",$0)}.joined()]
+      if key.hasSuffix(".json"){guard bytes.count<=65536 else{return};proof["body"]=bytes.base64EncodedString()}
+      box.set(try JSONSerialization.data(withJSONObject:proof))
+    }catch{}}
+    guard done.wait(timeout:.now() + .milliseconds(Int(timeout))) == .success else{task.cancel();return -1}
+    guard let d=box.take(),d.count<=capacity else{return -1};d.copyBytes(to:out,count:d.count);return d.count
+  }
+}
 // MARK: - WebDAV 密文传输。认证信息不写入 settings.json、保险库或诊断日志。
 
 private struct WebDAVFailure: Error {
@@ -109,10 +212,14 @@ private final class SyncHTTPTransfer: NSObject, URLSessionDataDelegate {
   private var failure: Error?
   private let limit: Int
   private let recordsProxyRoute: Bool
+  private let cleanupContext: (Int, CleanupHTTPRole)?
+  private var cleanupAttempt: CleanupHTTPAttempt?
+  private var networkAttempt: CleanupHTTPAttempt?
   private var session: URLSession?
   private let sessionLock = NSLock()
   private var cancelled = false
-  init(limit: Int, recordsProxyRoute: Bool = false) {
+  init(limit: Int, recordsProxyRoute: Bool = false, cleanupContext: (Int, CleanupHTTPRole)? = nil) {
+    self.cleanupContext = cleanupContext
     self.limit = limit
     self.recordsProxyRoute = recordsProxyRoute
   }
@@ -143,7 +250,12 @@ private final class SyncHTTPTransfer: NSObject, URLSessionDataDelegate {
         }
         self.continuation = continuation
         self.session = session
-        session.dataTask(with: request).resume()
+        let task = session.dataTask(with: request)
+        if let (id, role) = self.cleanupContext { self.cleanupAttempt = CleanupHTTPAttempt(id: id, role: role) }
+        if let run = SyncMemorySamples.shared.activeRun() {
+          self.networkAttempt = CleanupHTTPAttempt(id: run, role: self.cleanupContext?.1 ?? .metadata)
+        }
+        task.resume()
         self.sessionLock.unlock()
       }
     }, onCancel: { self.cancel() })
@@ -159,6 +271,7 @@ private final class SyncHTTPTransfer: NSObject, URLSessionDataDelegate {
   }
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                   completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    if response is HTTPURLResponse { cleanupAttempt?.headers(); networkAttempt?.headers() }
     guard let response = response as? HTTPURLResponse,
           response.expectedContentLength <= Int64(limit) else {
       failure = Failure.responseTooLarge
@@ -169,6 +282,7 @@ private final class SyncHTTPTransfer: NSObject, URLSessionDataDelegate {
     completionHandler(.allow)
   }
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    cleanupAttempt?.data(data.count); networkAttempt?.data(data.count)
     guard data.count <= limit - buffer.count else {
       failure = Failure.responseTooLarge
       dataTask.cancel()
@@ -184,6 +298,15 @@ private final class SyncHTTPTransfer: NSObject, URLSessionDataDelegate {
     Self.googleDriveLog.notice("host=\(host, privacy: .public) route=\(route, privacy: .public) http_status=\(status, privacy: .public)")
   }
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    let interrupted = failure != nil || error != nil || response == nil
+    if let sample = cleanupAttempt?.finish(sent: task.countOfBytesSent, interrupted: interrupted) {
+      SyncMemorySamples.shared.recordCleanup(sample)
+      cleanupAttempt = nil
+    }
+    if let sample = networkAttempt?.finish(sent: task.countOfBytesSent, interrupted: interrupted) {
+      SyncMemorySamples.shared.recordNetwork(sample)
+      networkAttempt = nil
+    }
     let continuation = self.continuation
     self.continuation = nil
     if let error = failure ?? error { continuation?.resume(throwing: error) }
@@ -220,7 +343,13 @@ private enum GoogleDriveRequestError: Error { case rejected }
   func perform(_ args: [String: Any], generation requestGeneration: Int) async throws -> [String: Any] {
     guard requestGeneration == generation else { throw CancellationError() }
     let request = try makeRequest(args)
-    let transfer = SyncHTTPTransfer(limit: try responseLimit(args), recordsProxyRoute: true)
+    var context: (Int, CleanupHTTPRole)?
+    if let run = args["cleanup_meter"] as? Int, run > 0,
+       let role = (args["cleanup_role"] as? String).flatMap(CleanupHTTPRole.init(rawValue:)) {
+      // Suppress sensitive auth body sizes even if an incorrect role is supplied.
+      context = (run, request.url?.host == "oauth2.googleapis.com" ? .auth : role)
+    }
+    let transfer = SyncHTTPTransfer(limit: try responseLimit(args), recordsProxyRoute: true, cleanupContext: context)
     let id = UUID()
     transfers[id] = transfer
     defer { transfers.removeValue(forKey: id) }
@@ -756,7 +885,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     }
     let request = prepared.request, location = prepared.location
     let id = UUID(), currentGeneration = generation
-    let transfer = WebDAVTransfer(limit:limit); transfers[id] = transfer
+    let context = (config["_cleanup_meter"] as? Int).map { ($0,CleanupHTTPRole.webDAV(method:method,path:path)) }
+    let transfer = WebDAVTransfer(limit:limit,cleanupContext:context); transfers[id] = transfer
     defer { transfers.removeValue(forKey:id) }
     let reply: WebDAVTransfer.Reply
     do { reply = try await transfer.run(request,lockCommit:lockCommit) }
@@ -1227,7 +1357,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     return (sequence,head,reply)
   }
 
-  private func read(_ config: [String: Any], knownETag: String?) async throws -> [String: Any] {
+  private func read(_ config: [String: Any], knownETag: String?, headOnly: Bool = false) async throws -> [String: Any] {
     for attempt in 0..<3 {
       let bootstrap = config["_bootstrap_read_only"] as? Bool == true
       guard let current = try await currentCommit(config) else {
@@ -1244,6 +1374,11 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         tag = try? commitToken(current)
       }
       else { tag = try commitToken(current) }
+      if headOnly {
+        var answer: [String:Any] = ["head_only":true,"head":head,"location":config["location"] ?? ""]
+        if let tag { answer["etag"] = tag }
+        return answer
+      }
       if let tag, attempt == 0, knownETag == tag {
         return ["not_modified":true,"location":config["location"] ?? ""]
       }
@@ -2372,7 +2507,9 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     let deletion = AppDelegate.isDebugBuild && call.method == "webdavStorage" && deleteCount > 0
       ? RemoteStorageDeleteLog(provider:"webdav", attempt:UUID().uuidString) : nil
     deletion?.record("start", count:deleteCount)
-    let compatibilityOnly = call.method == "webdavRead" && args["compatibility_only"] as? Bool == true
+    // Both checks must bypass the normal transfer lane's retryProbeCleanup.
+    let headOnly = call.method == "webdavRead" && args["head_only"] as? Bool == true
+    let compatibilityOnly = call.method == "webdavRead" && (headOnly || args["compatibility_only"] as? Bool == true)
     let remoteVersionOnly = call.method == "webdavReadRemoteVersion"
     let bootstrap = ["webdavBootstrapRead", "webdavBootstrapTemplate"].contains(call.method)
     if bootstrap {
@@ -2420,10 +2557,13 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
           guard var config = access["webdav"] as? [String: Any], let policy = access["policy"] else {
             throw WebDAVFailure("sync.errors.configuration")
           }
+          if headOnly, let expected=args["expected_location"] as? String, config["location"] as? String != expected {
+            throw WebDAVFailure("sync.errors.configuration")
+          }
           config["_compatibility_only"] = true
           config["_sync_policy"] = policy
           config["_transfer_generation"] = generation
-          result(try await read(config, knownETag: nil)); return
+          result(try await read(config, knownETag: nil, headOnly: headOnly)); return
         }
         if bootstrap {
           let next = try normalized(args)
@@ -2540,6 +2680,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         guard var config = settings() else { throw WebDAVFailure("sync.errors.configuration") }
         config["_transfer_generation"] = generation
         if let deletion { config["_remote_delete_log"] = deletion }
+        if call.method == "webdavCleanup", let id=args["cleanup_meter"] as? Int, id>0 { config["_cleanup_meter"]=id }
         if call.method != "webdavStorage", call.method != "webdavResumeMoves",
            try scopeAllowed(config,writing:true) {
           // 旧版未决发布仍可能引用 .credpivot-probe-<revision>。
@@ -2549,7 +2690,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
         case "webdavProbe":
           if WebDAVProviderPolicy.forCleanupDelete(config) == .nutstore { throw WebDAVFailure("sync.lock.disabled") }
           writeCapabilities = try await probe(config); result(["ok":true])
-        case "webdavRead": result(try await read(config, knownETag: args["etag"] as? String))
+        case "webdavRead": result(try await read(config, knownETag: args["etag"] as? String, headOnly: args["head_only"] as? Bool == true))
         case "webdavLockHttp": result(try await lockRequest(config, args:args))
         case "webdavPublish": result(try await publish(config,args:args))
         case "webdavCleanup": result(try await cleanup(config,args:args))
@@ -3189,6 +3330,7 @@ final class CredPivotPlatform: NSObject {
     NotificationCenter.default.post(name: .credPivotVaultLocked, object: nil)
   }
 
+  private static let cloudKeyQueue=DispatchQueue(label:"io.credpivot.cloud-keychain")
   private func agentIsUnlocked() -> Bool {
     let resp = credpivotAgentRequestJsonString(#"{"type":"status"}"#)
     return resp.contains("\"unlocked\":true")
@@ -3264,6 +3406,13 @@ final class CredPivotPlatform: NSObject {
       result(nil)
     case "webdavBootstrapRead", "webdavBootstrapTemplate", "webdavPublishTemplate", "webdavSettings", "webdavSave", "webdavTest", "webdavRead", "webdavReadRemoteVersion", "webdavLockHttp", "webdavPublish", "webdavProbe", "webdavRemove", "webdavCleanup", "webdavStorage", "webdavResumeMoves", "webdavSyncSettings":
       Task { @MainActor in CredPivotWebDAV.shared.handle(call, result:result) }
+    case "cloudCredentialSigningReady":
+      // Inspect only this running binary's signature, before asking for secrets or creating a local vault.
+      result(CPSystemCloudSlots.signedGroup() != nil)
+    case "cloudKitContainers","cloudKitIdentity","cloudKitRead","cloudKitPut":
+      let method=call.method, args=call.arguments as? [String:Any] ?? [:]
+      Task.detached {do{let value=try await CPPrivateCloud.run(method,args);DispatchQueue.main.async {result(value)}}
+        catch{let c=CPPrivateCloud.code(error);DispatchQueue.main.async {result(FlutterError(code:c,message:nil,details:nil))}}}
     case "openHttpsUrl":
       guard let address = call.arguments as? String, let url = URL(string: address),
             url.scheme == "https", let host = url.host, !host.isEmpty,
@@ -3322,6 +3471,70 @@ final class CredPivotPlatform: NSObject {
         result(FlutterError(code: "bad_args", message: nil, details: nil)); return
       }
       result(SHA256.hash(data: bytes.data).map { String(format: "%02x", $0) }.joined())
+    case "s3ReadCredentials", "s3StoreCredentials", "s3ForgetCredentials", "cloudReadCredential", "cloudStoreCredential", "cloudForgetCredential":
+      guard agentIsUnlocked(), let args = call.arguments as? [String:Any],
+            let loc = args["location"] as? String, loc.utf8.count == 64,
+            loc.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+            let payload = LocalVaultUnlock.request(["type":"app_settings_get"]),
+            (payload["warning"] as? String ?? "").isEmpty,
+            let config = payload["settings"] as? [String:Any] else {
+        result(FlutterError(code:"sync.errors.locked",message:nil,details:nil)); return
+      }
+      if args["expected_vault_id"] != nil || args["expected_generation"] != nil {
+        guard let id=args["expected_vault_id"] as? String, let gen=args["expected_generation"] as? NSNumber,
+              let status=LocalVaultUnlock.request(["type":"status"]), status["unlocked"] as? Bool == true,
+              status["vault_id"] as? String == id, status["vault_lock_generation"] as? NSNumber == gen else {
+          result(FlutterError(code:"sync.errors.locked",message:nil,details:nil)); return
+        }
+      }
+      let rev = call.method.hasPrefix("cloud")
+      let read = call.method=="s3ReadCredentials" || call.method=="cloudReadCredential"
+      let current = config[rev ? "revision_cloud" : "aws_s3"] as? [String:Any]
+      let bound = current?["location"] as? String == loc
+      let available = current == nil && !(config[rev ? "aws_s3" : "revision_cloud"] is [String:Any]) && !(config["webdav"] is [String:Any]) && !(config["google_drive"] is [String:Any])
+      guard (args["only_if_unbound"] as? Bool != true || ((call.method=="s3ForgetCredentials" || call.method=="cloudForgetCredential") && available)), bound || (!read && available) else {
+        result(FlutterError(code:"sync.errors.configuration",message:nil,details:nil)); return
+      }
+      guard let now=LocalVaultUnlock.request(["type":"status"]),let vault=now["vault_id"] as? String,
+            let epoch=now["vault_lock_generation"] as? NSNumber,now["unlocked"] as? Bool==true else {
+        result(FlutterError(code:"sync.errors.locked",message:nil,details:nil));return
+      }
+      // Never rebase a queued cleanup onto a newly opened vault, even if both use the same cloud location.
+      if let expected=args["expected_vault_id"] as? String,
+         expected != vault || (args["expected_generation"] as? NSNumber) != epoch {
+        result(FlutterError(code:"sync.errors.locked",message:nil,details:nil));return
+      }
+      let op:CPCloudKeyOp
+      if read {op = .read}
+      else if call.method=="s3StoreCredentials" || call.method=="cloudStoreCredential" {
+        guard let record=args["record"] as? String,!record.isEmpty,record.utf8.count<=32768 else{
+          result(FlutterError(code:"sync.errors.configuration",message:nil,details:nil));return
+        }
+        op = .store(Data(record.utf8))
+      } else {op = .forget}
+      let strict=args["only_if_unbound"] as? Bool == true
+      Self.cloudKeyQueue.async {
+        let live = { () -> Bool in
+          guard let s=LocalVaultUnlock.request(["type":"status"]),s["unlocked"] as? Bool==true,
+             s["vault_id"] as? String==vault,s["vault_lock_generation"] as? NSNumber==epoch,
+             let app=LocalVaultUnlock.request(["type":"app_settings_get"]),(app["warning"] as? String ?? "").isEmpty,
+             let cfg=app["settings"] as? [String:Any] else{return false}
+          let binding=cfg[rev ? "revision_cloud":"aws_s3"] as? [String:Any]
+          let empty = !["revision_cloud","aws_s3","webdav","google_drive"].contains{cfg[$0] is [String:Any]}
+          return strict ? empty : (binding?["location"] as? String==loc || (!read && empty))
+        }
+        do {
+          let slots=try CPSystemCloudSlots(service:AppDelegate.keychainService(rev ? "io.credpivot.revision-cloud":"io.credpivot.aws-s3"),account:loc)
+          let bytes=try CPCloudKeyMigration.run(op,slots:slots,current:live)
+          guard live() else {throw CPCloudKeyError("sync.errors.locked")}
+          let answer=bytes.flatMap{String(data:$0,encoding:.utf8)}
+          if bytes != nil && answer == nil {throw CPCloudKeyError.conflict}
+          DispatchQueue.main.async {if live(){result(answer)}else{result(FlutterError(code:"sync.errors.locked",message:nil,details:nil))}}
+        } catch {
+          let key=(error as? CPCloudKeyError)?.key ?? "sync.errors.keychain"
+          DispatchQueue.main.async {result(FlutterError(code:key,message:NativePresentation.tr(key),details:nil))}
+        }
+      }
     case "googleDriveReadToken", "googleDriveWriteToken":
       guard let args = call.arguments as? [String: Any], let location = args["location"] as? String,
             location.utf8.count == 64, location.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
@@ -3385,10 +3598,20 @@ final class CredPivotPlatform: NSObject {
       var googleDrive = webdav
       googleDrive[kSecAttrService as String] = AppDelegate.keychainService("io.credpivot.google-drive")
       SecItemDelete(googleDrive as CFDictionary)
-      if call.arguments as? String == "app", #available(macOS 13.0, *) {
-        try? SMAppService.mainApp.unregister()
+      if call.arguments as? String == "app", #available(macOS 13.0, *) {try? SMAppService.mainApp.unregister()}
+      let resetEpoch=LocalVaultUnlock.request(["type":"status"])?["vault_lock_generation"] as? NSNumber
+      Self.cloudKeyQueue.async {
+        do {
+          try CPSystemCloudSlots.reset(services:["io.credpivot.aws-s3","io.credpivot.revision-cloud"].map{AppDelegate.keychainService($0)}) {
+            guard let resetEpoch,let status=LocalVaultUnlock.request(["type":"status"]) else{return false}
+            return status["vault_lock_generation"] as? NSNumber==resetEpoch && status["unlocked"] as? Bool==false
+          }
+          DispatchQueue.main.async{result(nil)}
+        } catch {
+          let key=(error as? CPCloudKeyError)?.key ?? "sync.errors.keychain"
+          DispatchQueue.main.async{result(FlutterError(code:key,message:NativePresentation.tr(key),details:nil))}
+        }
       }
-      result(nil)
     case "webdavCancel":
       Task { @MainActor in CredPivotWebDAV.shared.cancel(); result(nil) }
     case "webdavTestCancel":
@@ -3404,8 +3627,7 @@ final class CredPivotPlatform: NSObject {
     case "agentIsRunning":
       result(CredPivotRustFFI.isRunning())
     case "relaunchApp":
-      AppRelauncher.relaunch()
-      result(nil)
+      AppRelauncher.relaunch(resetWarnings: call.arguments as? [String], result: result)
     case "recordShortcut":
       guard let args = call.arguments as? [String: Any],
             let name = args["name"] as? String,
@@ -3415,6 +3637,30 @@ final class CredPivotPlatform: NSObject {
         return
       }
       result(controller.record(name: name, bindings: bindings))
+    case "sessionSyncWork":
+      guard let args=call.arguments as? [String:Any], let generation=args["generation"] as? NSNumber,
+            let request=args["request"] as? [String:Any], let type=request["type"] as? String,
+            ["sync_prepare","sync_backup_for_plan","sync_apply_prepared","sync_apply"].contains(type) else {
+        result(FlutterError(code:"bad_args",message:"invalid sync worker request",details:nil)); return
+      }
+      let epoch = vaultOperationEpoch
+      DispatchQueue.global(qos:.userInitiated).async {
+        let reply: [String:Any]? = autoreleasepool {
+          guard let data=try? JSONSerialization.data(withJSONObject:["type":"sync_session_work","generation":generation,"request":request]),
+                let wire=String(data:data,encoding:.utf8),
+                let response=credpivotAgentRequestJsonString(wire).data(using:.utf8)
+          else { return nil }
+          return (try? JSONSerialization.jsonObject(with:response)) as? [String:Any]
+        }
+        DispatchQueue.main.async {
+          guard self.vaultOperationEpoch == epoch else { result(["type":"err","code":"locked","message":"stale sync session"]); return }
+          guard let reply else { result(FlutterError(code:"sync_error",message:"sync.errors.operation",details:nil)); return }
+          if ["sync_apply","sync_apply_prepared"].contains(type), reply["type"] as? String == "ok",
+             (reply["payload"] as? [String:Any])?["vault_switched"] as? Bool == true {
+            LocalVaultUnlock.enroll(allowBiometricPrompt:false) { result(reply) }
+          } else { result(reply) }
+        }
+      }
     case "agentRequest":
       guard let json = call.arguments as? String else {
         result(FlutterError(code: "bad_args", message: "expected json string", details: nil))
@@ -3426,7 +3672,7 @@ final class CredPivotPlatform: NSObject {
       }
       let requestType = requestObject?["type"] as? String ?? ""
       let action = (requestObject?["action"] as? [String: Any])?["action"] as? String
-      if ["status", "sync_status", "app_settings_get", "browser_mfa_pending"].contains(requestType) ||
+      if ["ping", "status", "sync_status", "sync_unchanged", "app_settings_get", "browser_mfa_pending"].contains(requestType) ||
          (requestType == "vault_manage" && action == "ssh_auth_log") {
         let noticeKey = LocalVaultUnlock.setupNoticeKey
         // 后台入口的解锁由对应请求协调，避免 Flutter 启动时再弹一次验证。
@@ -3456,7 +3702,7 @@ final class CredPivotPlatform: NSObject {
         }
         return
       }
-      if ["vault_export_bundle", "vault_inspect_bundle", "vault_import_bundle", "vault_verify_ovb", "vault_rehearse_ovb", "sync_check_compatibility", "restore_point_verify"].contains(requestType) {
+      if ["vault_export_bundle", "vault_inspect_bundle", "vault_import_bundle", "vault_verify_ovb", "vault_rehearse_ovb", "sync_check_compatibility", "sync_s3_verify", "restore_point_verify"].contains(requestType) {
         DispatchQueue.global(qos: .userInitiated).async {
           let response = credpivotAgentRequestJsonString(json)
           DispatchQueue.main.async {
@@ -3498,7 +3744,14 @@ final class CredPivotPlatform: NSObject {
           Task { @MainActor in CredPivotWebDAV.shared.cancel(reason:"sync.errors.localChanged") }
           refreshLocalUnlock = true
         case "vault_export_ovb", "vault_export_json": LocalVaultUnlock.persistPolicy()
-        case "vault_open_dir":
+        case "vault_open_dir", "sync_bootstrap_activate":
+          if requestType == "sync_bootstrap_activate" {
+            // A verified copy can exist even when activating it failed.
+            guard let data = response.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["type"] as? String == "ok", let payload = object["payload"] as? [String: Any],
+                  payload["bootstrap_activated"] as? Bool == true else { break }
+          }
           LocalVaultUnlock.invalidate()
           Task { @MainActor in CredPivotWebDAV.shared.cancel() }
         case "sync_apply":
@@ -3541,6 +3794,10 @@ final class CredPivotPlatform: NSObject {
       _ = credpivotAgentRequestJsonString(#"{"type":"lock"}"#)
       CredPivotPlatform.publishVaultLocked()
       result(nil)
+    case "unlockRestoredPassword":
+      guard let args=call.arguments as? [String:Any], let password=args["password"] as? String,
+            let id=args["vault_id"] as? String, let gen=args["generation"] as? NSNumber else { result(false); return }
+      LocalVaultUnlock.unlockPassword(password, expected:["expected_vault_id":id,"expected_generation":gen]) { result($0) }
     case "unlockPassword":
       guard let password = call.arguments as? String else {
         result(false)
@@ -3626,6 +3883,11 @@ final class CredPivotPlatform: NSObject {
       result(SshIdentityAgentHelper.appendSnippet())
     case "removeSshIdentityAgent":
       result(SshIdentityAgentHelper.removeSnippet())
+    case "syncMemorySample":
+      guard let args=call.arguments as? [String:Any], let id=args["id"] as? Int, let step=args["step"] as? String else { result(nil); return }
+      SyncMemorySamples.shared.update(id:id,step:step,stage:args["stage"] as? String) { value in
+        DispatchQueue.main.async { result(value) }
+      }
     case "residentMemoryBytes":
       result(ProcessMemory.residentBytes())
     case "pickDirectory":
@@ -4482,9 +4744,10 @@ enum LocalVaultUnlock {
     }
   }
 
-  static func unlockPassword(_ password: String, completion: @escaping (Bool) -> Void) {
+  static func unlockPassword(_ password: String, expected: [String:Any] = [:], completion: @escaping (Bool) -> Void) {
     TouchIdGate.invalidateInFlightAuthentication()
-    guard request(["type": "unlock_password", "password": password])?["unlocked"] as? Bool == true else {
+    let requestBody=expected.merging(["type":"unlock_password","password":password]) { _, value in value }
+    guard request(requestBody)?["unlocked"] as? Bool == true else {
       completion(false)
       return
     }
@@ -5491,14 +5754,35 @@ Match all
 }
 
 enum AppRelauncher {
-  static func relaunch() {
+  static let resetWarnings = ["localReset.cloudCleanupFailed", "localReset.integrationFailed"]
+
+  static func relaunch(resetWarnings warnings: [String]?, result: @escaping FlutterResult) {
     let path = Bundle.main.bundlePath
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    task.arguments = ["-n", path]
-    try? task.run()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-      NSApp.terminate(nil)
+    var arguments = ["-n", path]
+    if let warnings {
+      let flags = resetWarnings.filter { warnings.contains($0) }.map { "--" + $0 }
+      if !flags.isEmpty { arguments += ["--args"] + flags }
+      // 重置密码库时运行目录仍在，新进程启动前必须释放 Agent 单写锁。
+      _ = CredPivotRustFFI.stop()
+    }
+    task.arguments = arguments
+    DispatchQueue.global(qos: .userInitiated).async {
+      let launched: Bool
+      do {
+        try task.run()
+        task.waitUntilExit()
+        launched = task.terminationStatus == 0
+      } catch { launched = false }
+      DispatchQueue.main.async {
+        guard launched else {
+          result(FlutterError(code: "relaunch_failed", message: nil, details: nil))
+          return
+        }
+        result(nil)
+        NSApp.terminate(nil)
+      }
     }
   }
 }

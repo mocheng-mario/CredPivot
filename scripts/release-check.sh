@@ -60,9 +60,9 @@ rust_tests() {
 }
 android_streams() {
   local src=apps/macos/android/app/src/main/java/com/credpivot/android name
-  "$javac" -d "$tmp" "$src"/{BoundedDocumentInput,RehearsalStreamState,LookupDeadline}.java \
-    tests/android/{BoundedDocumentInputTest,RehearsalSlowInputTest,LookupDeadlineTest}.java
-  for name in BoundedDocumentInputTest RehearsalSlowInputTest LookupDeadlineTest; do
+  "$javac" -d "$tmp" "$src"/{BoundedDocumentInput,RehearsalStreamState,LookupDeadline,DocumentExport}.java \
+    tests/android/{BoundedDocumentInputTest,RehearsalSlowInputTest,LookupDeadlineTest,DocumentExportTest}.java
+  for name in BoundedDocumentInputTest RehearsalSlowInputTest LookupDeadlineTest DocumentExportTest; do
     "$java" -XX:-UsePerfData "-Djava.io.tmpdir=$tmp" -cp "$tmp" "com.credpivot.android.$name"
   done
 }
@@ -81,4 +81,4 @@ step "加密和恢复码安全回归" rust_tests -p credpivot-core --lib
 step "敏感 Debug 脱敏" rust_tests -p credpivot-core --lib sensitive_debug_tests
 step "FFI 异常边界、JSON 和协议脱敏" rust_tests -p credpivot-ffi --lib security_tests
 step "插件 Native 连接和 Android 安全对话框源码顺序" node --experimental-vm-modules --test tests/chrome_native_connection.test.mjs tests/android_secure_dialogs.test.mjs
-step "Android 文档边界、慢读取取消和查询时限" android_streams
+step "Android 文档边界、慢读写取消和查询时限" android_streams

@@ -45,6 +45,10 @@ impl CoreError {
     }
 }
 
+impl From<std::io::Error> for CoreError {
+    fn from(error: std::io::Error) -> Self { Self::io(error.to_string()) }
+}
+
 impl From<rusqlite::Error> for CoreError {
     fn from(error: rusqlite::Error) -> Self { Self::format(error.to_string()) }
 }

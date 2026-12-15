@@ -1,0 +1,6 @@
+# This package is pure Dart and does not depend on Flutter lints.
+linter:
+  rules:
+    - avoid_empty_else
+    - avoid_print
+    - unnecessary_statements

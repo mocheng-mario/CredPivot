@@ -405,7 +405,10 @@ class _AndroidHomeState extends State<_AndroidHome> {
         leading: const Icon(Icons.history_outlined),
         trailing: const Icon(Icons.chevron_right_rounded),
         title: LText('android.restore.pointDate', args: {'year': date.year, 'month': date.month, 'day': date.day, 'time': time}),
-        subtitle: LText(point['requires_password'] == true ? 'android.restore.backupPasswordRequired' : 'android.restore.currentPasswordRequired'),
+        subtitle: Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+          if(point['pre_sync']==true) const LText('restorePoint.preSync'),
+          LText(point['requires_password'] == true ? 'android.restore.backupPasswordRequired' : 'android.restore.currentPasswordRequired'),
+        ]),
         onTap: () => Navigator.pop(context, (point: point, verify: false)),
       ),
       Align(alignment: AlignmentDirectional.centerEnd, child: TextButton(

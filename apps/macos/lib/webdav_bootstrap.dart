@@ -6,31 +6,34 @@ import 'agent_bridge.dart';
 import 'app_ui.dart';
 import 'android_webdav.dart';
 import 'google_drive_sync.dart';
+import 'aws_s3_sync.dart';
+import 'cloud_revision_sync.dart';
 import 'webdav_sync.dart';
 
 enum WebDavBootstrapOutcome { opened, createNew }
 
 Future<WebDavBootstrapOutcome?> openWebDavBootstrap(BuildContext context, {
-  required ValueChanged<Map<String, dynamic>?> onCreateTemplate,
+  required ValueChanged<Map<String, dynamic>?> onCreateTemplate, AwsS3Sync? aws,
 }) async {
   final values = await WebDavSyncPage.configurationDraft(context, bootstrap: true);
   if (values == null) return null;
   try {
     if (!context.mounted) return null;
     return await showDialog<WebDavBootstrapOutcome>(context: context, barrierDismissible: false,
-      builder: (_) => _BootstrapDialog(draft: values, onCreateTemplate: onCreateTemplate));
-  } finally { values['password'] = ''; values.remove('drive_connection'); }
+      builder: (_) => _BootstrapDialog(draft: values, onCreateTemplate: onCreateTemplate,aws:aws??AwsS3Sync.instance));
+  } finally { values['password'] = ''; values.remove('drive_connection'); values.remove('s3_credentials');values.remove('cloud_session'); }
 }
 
 class _BootstrapDialog extends StatefulWidget {
-  const _BootstrapDialog({required this.draft, required this.onCreateTemplate});
+  const _BootstrapDialog({required this.draft, required this.onCreateTemplate,required this.aws});
+  final AwsS3Sync aws;
   final Map<String, dynamic> draft;
   final ValueChanged<Map<String, dynamic>?> onCreateTemplate;
   @override
   State<_BootstrapDialog> createState() => _BootstrapDialogState();
 }
 
-class _BootstrapDialogState extends State<_BootstrapDialog> {
+class _BootstrapDialogState extends State<_BootstrapDialog> with WidgetsBindingObserver {
   static const channel = MethodChannel('credpivot/agent');
   final master = TextEditingController(), host = TextEditingController();
   Map<String, dynamic> remote = {}, preview = {};
@@ -41,10 +44,20 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
   bool useTemplate = false;
   String templateWarning = '';
   int generation = 0;
-  String? restoredPath;
+  String? restoredPath,restoredId;
+  int? activatedGeneration;
+  bool get revision=>draft['provider']==revisionProvider;
+  bool get aws=>draft['provider']==awsS3Provider||revision;
   Map<String, dynamic> get draft => widget.draft;
 
   Future<Map<String, dynamic>> native(String method, [Map<String, dynamic>? args]) async {
+    if(aws) {
+      if(method=='webdavCancel'){widget.aws.cancel();RevisionCloud.instance.cancel();return {};}
+      if(method=='webdavBootstrapTemplate')return {};
+      if(method!='webdavBootstrapRead'&&method!='s3BootstrapSave')throw StateError('Unsupported restore operation');
+      if(revision)return RevisionCloud.instance.invoke(method,{},args);
+      return widget.aws.invoke(method,{},args);
+    }
     if (draft['provider'] == googleDriveProvider) {
       final drive = GoogleDriveSync.instance;
       if (method == 'webdavCancel') {
@@ -70,7 +83,15 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
   }
 
   @override
-  void initState() { super.initState(); load(); }
+  void initState() { super.initState(); WidgetsBinding.instance.addObserver(this); load(); }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if(!aws||(opened&&!opening)||!mounted||!(state==AppLifecycleState.paused||state==AppLifecycleState.hidden||state==AppLifecycleState.detached))return;
+    ++generation;widget.aws.cancel();RevisionCloud.instance.cancel();draft.remove('cloud_session');draft.remove('s3_credentials');master.clear();
+    agent({'type':'sync_bootstrap_cancel'}).catchError((Object _)=><String,dynamic>{});
+    setState((){preview={};remote={};busy=false;opening=false;error=tr('sync.s3.restoreInterrupted');});
+  }
 
   Future<void> load() async {
     if (busy || opened) return;
@@ -84,7 +105,7 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
       final value = await native('webdavBootstrapRead', draft);
       if (mounted && epoch == generation) {
         setState(() => remote = value);
-        await loadTemplate(epoch);
+        if(!aws)await loadTemplate(epoch);
       }
     } catch (problem) { if (mounted && epoch == generation) setState(() => error = message(problem)); }
     finally { if (mounted && epoch == generation) setState(() { busy = false; progress = ''; }); }
@@ -200,13 +221,21 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
         // 确认前重读入口；无 ETag 的只读服务器也必须比较完整入口，不能凭文件名猜测版本。
         final current = await native('webdavBootstrapRead', {...draft, if (remote['etag'] is String) 'etag': remote['etag']});
         if (!mounted || epoch != generation) return;
-        if (current['not_modified'] != true && jsonEncode(sorted(current['head'])) != jsonEncode(sorted(remote['head']))) {
+        if ((aws && current['etag']!=remote['etag']) || (current['not_modified'] != true && jsonEncode(sorted(current['head'])) != jsonEncode(sorted(remote['head'])))) {
           await agent({'type': 'sync_bootstrap_cancel'});
           setState(() { preview = {}; remote = current; });
           throw AgentException('remote_changed', tr('sync.bootstrap.changed'));
         }
-        final restored = await agent({'type': 'sync_bootstrap_apply', 'plan_id': preview['plan_id']});
+        final restored = await agent({'type': aws?'sync_bootstrap_activate':'sync_bootstrap_apply', 'plan_id': preview['plan_id']});
         restoredPath = restored['target_dir'] as String;
+        if(aws){
+          if(restored['bootstrap_activated']!=true || restored['vault_id']!=preview['vault_id'] ||
+              restored['vault_lock_generation'] is! int){
+            throw AgentException('restore_activation',tr('sync.s3.activateFailed',args:{'path':restoredPath!}));
+          }
+          restoredId=restored['vault_id'] as String;activatedGeneration=restored['vault_lock_generation'] as int;
+          AgentBridge.activePartitionId=AgentBridge.personalPartitionId;
+        }
       }
       if (!mounted || epoch != generation) return;
       Object? driveProbeFailure;
@@ -219,24 +248,40 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
         }
         if (!mounted || epoch != generation) return;
       }
-      await AgentBridge.vaultOpenDir(restoredPath!);
+      if(!aws) await AgentBridge.vaultOpenDir(restoredPath!);
       if (!mounted || epoch != generation) return;
-      if (!await AgentBridge.unlockWithPassword(secret)) {
+      if(aws&&(restoredId==null||activatedGeneration==null))throw AgentException('restore_activation',tr('sync.s3.activateFailed',args:{'path':restoredPath!}));
+      final ok=aws?await AgentBridge.unlockRestoredPassword(secret,restoredId!,activatedGeneration!):await AgentBridge.unlockWithPassword(secret);
+      if (!ok) {
         throw AgentException('bad_unlock', tr('sync.bootstrap.openFailed'));
       }
       if (!mounted || epoch != generation) return;
+      if(aws){
+        final live=await agent({'type':'status'});
+        if(!mounted||epoch!=generation)return;
+        if(live['unlocked']!=true||live['vault_id']!=restoredId||live['vault_lock_generation']!=activatedGeneration)throw AgentException('locked',tr('sync.errors.locked'));
+      }
       opened = true;
-      try { await AgentBridge.setSyncHostName(host.text.trim()); }
-      catch (problem) { warning = message(problem); }
+      if(!aws){
+        try { await AgentBridge.setSyncHostName(host.text.trim()); }
+        catch (problem) { warning = message(problem); }
+      }
       if (!mounted || epoch != generation) return;
       setState(() => progress = 'sync.bootstrap.connecting');
       try {
         if (driveProbeFailure != null) throw driveProbeFailure;
         // 验证成功的主密码授权覆盖本次初始化；传输认证始终使用独立的 WebDAV 密码。
-        await native('webdavSave', {...draft, 'verify': true});
+        if(aws){
+          final local=await agent({'type':'status'});
+          if(!mounted||epoch!=generation)return;
+          if(local['unlocked']!=true||local['vault_id']!=restoredId||local['vault_lock_generation']!=activatedGeneration)throw AgentException('locked',tr('sync.errors.locked'));
+          await native('s3BootstrapSave',{...draft,'restored_head':remote['head'],'restored_etag':remote['etag'],'restored_generation':activatedGeneration});
+        }else{
+          await native('webdavSave', {...draft, 'verify': true});
+        }
         if (!mounted || epoch != generation) return;
         final finished = await agent({'type': 'sync_bootstrap_finish', 'head': remote['head'], 'location': remote['location'],
-          if (useTemplate && template != null) 'template': template});
+          if (!aws && useTemplate && template != null) 'template': template});
         connected = true;
         if (finished['template_failed'] == true) {
           warning = [warning, tr('sync.template.applyFailed')].where((v) => v.isNotEmpty).join('\n');
@@ -250,8 +295,9 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
           AgentBridge.notifySettingsChanged();
         }
       } catch (problem) {
-        warning = [warning, tr('sync.bootstrap.offlineReason', args: {'reason': message(problem)})].where((v) => v.isNotEmpty).join('\n');
+        warning = [warning, tr(revision?'sync.cloud.bootstrapOffline':aws?'sync.s3.bootstrapOffline':'sync.bootstrap.offlineReason', args: {'reason': message(problem)})].where((v) => v.isNotEmpty).join('\n');
       }
+      if(aws){draft.remove('s3_credentials');draft.remove('cloud_session');}
       if (mounted) master.clear();
     } catch (problem) { if (mounted && epoch == generation) setState(() => error = message(problem)); }
     finally { if (mounted && epoch == generation) setState(() { busy = false; opening = false; progress = ''; }); }
@@ -269,7 +315,7 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
   }
 
   Future<void> reconfigure() async {
-    if (busy || opened) return;
+    if (busy || opened || (aws && restoredPath!=null)) return;
     final next = await WebDavSyncPage.configurationDraft(context, bootstrap: true, initialSettings: draft);
     if (next == null || !mounted) return;
     draft['password'] = ''; draft.clear(); draft.addAll(next);
@@ -278,9 +324,11 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     ++generation;
     if (busy) native('webdavCancel').catchError((Object _) => <String, dynamic>{});
     agent({'type': 'sync_bootstrap_cancel'}).catchError((Object _) => <String, dynamic>{});
+    if(aws){draft.remove('s3_credentials');draft.remove('cloud_session');}
     master.dispose(); host.dispose();
     super.dispose();
   }
@@ -298,10 +346,10 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
           if (error.isNotEmpty) AppNotice(error),
           if (warning.isNotEmpty) AppNotice(warning),
           if (opened) ...[
-            LText(connected ? 'sync.bootstrap.connected' : 'sync.bootstrap.offline'),
+            LText(connected ? revision?'sync.cloud.connected':aws?'sync.s3.bootstrapConnected':'sync.bootstrap.connected' : 'sync.bootstrap.offline'),
             const SizedBox(height: 12), SelectableText(restoredPath ?? ''),
           ] else if (remote['empty'] == true) ...[
-            const LText('sync.bootstrap.empty'),
+            LText(revision?'sync.cloud.empty':aws?'sync.s3.bootstrapEmpty':'sync.bootstrap.empty'),
           ] else if (preview.isNotEmpty) ...[
             const LText('sync.bootstrap.previewHelp'),
             const SizedBox(height: 12), LText('sync.bootstrap.identity', args: {'id': preview['vault_id'] ?? ''}),
@@ -310,9 +358,9 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
             const SizedBox(height: 16),
             for (final entry in counts.entries) ListTile(dense: true, contentPadding: EdgeInsets.zero,
               title: LText(entry.key == 'trash' ? 'credentials.trash.title' : 'sync.itemType.${kinds[entry.key] ?? 'record'}'), trailing: Text(entry.value.toString())),
-            AppFieldRow(label: tr('vault.syncHost.label'), help: tr('vault.syncHost.help'), child: TextField(controller: host, enabled: !busy, maxLength: 128)),
+            if(!aws) AppFieldRow(label: tr('vault.syncHost.label'), help: tr('vault.syncHost.help'), child: TextField(controller: host, enabled: !busy, maxLength: 128)),
           ] else if (remote['head'] is Map) ...[
-            const LText('sync.bootstrap.passwordHelp'),
+            LText(aws?'sync.s3.bootstrapPassword':'sync.bootstrap.passwordHelp'),
             const SizedBox(height: 12), TextField(controller: master, obscureText: true, enabled: !busy, autofocus: true,
               autocorrect: false, enableSuggestions: false, enableIMEPersonalizedLearning: false,
               decoration: InputDecoration(labelText: tr('sync.initial.remotePassword')), onSubmitted: (_) => decrypt()),
@@ -334,14 +382,14 @@ class _BootstrapDialogState extends State<_BootstrapDialog> {
         ]))),
       actions: [
         if (!opened) TextButton(onPressed: opening || cancelling ? null : cancel, child: const LText('common.cancel')),
-        if (!opened && !busy) TextButton(onPressed: cancelling ? null : reconfigure, child: const LText('sync.bootstrap.reconfigure')),
+        if (!opened && !busy && (!aws||restoredPath==null)) TextButton(onPressed: cancelling ? null : reconfigure, child: const LText('sync.bootstrap.reconfigure')),
         if (!opened && !busy && remote['head'] is! Map) TextButton(onPressed: cancelling ? null : load, child: const LText('sync.bootstrap.reload')),
         if (!opened && preview.isEmpty && remote['head'] is Map) FilledButton(onPressed: busy || cancelling ? null : decrypt, child: const LText('sync.bootstrap.decrypt')),
         if (!opened && preview.isNotEmpty) ...[
           TextButton(onPressed: busy || cancelling ? null : load, child: const LText('sync.bootstrap.reload')),
           FilledButton(onPressed: busy || cancelling ? null : open, child: const LText('sync.bootstrap.open')),
         ],
-        if (!opened && remote['empty'] == true)
+        if (!opened && remote['empty'] == true && !aws)
           FilledButton(onPressed: busy || cancelling ? null : () {
             widget.onCreateTemplate(useTemplate ? template : null);
             Navigator.pop(context, WebDavBootstrapOutcome.createNew);
