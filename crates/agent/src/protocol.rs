@@ -529,12 +529,15 @@ impl AgentRequest {
     }
 
     /// Release the runtime gate for long App workers and lightweight UI polling.
+    /// Polls and operation leases must not hold it while waiting for a sync transaction.
     /// Mutating sync work still checks the captured generation inside its transaction lane.
     pub fn uses_concurrent_app_worker(&self) -> bool {
         #[cfg(not(target_os = "android"))]
         if self.is_ssh_auth_log() { return true; }
         matches!(self, Self::VaultRehearseOvb { .. } | Self::SyncS3Verify { .. } | Self::SyncSessionWork { .. }
-            | Self::Ping | Self::Status | Self::SyncStatus | Self::SyncUnchanged {..} | Self::AppSettingsGet)
+            | Self::Ping | Self::Status | Self::SyncStatus | Self::SyncUnchanged {..} | Self::AppSettingsGet
+            | Self::AppOperation { .. } | Self::BrowserMfaPending { .. } | Self::PasskeyRequestsPending { .. }
+            | Self::SshAuthorizationsPending | Self::TerminalConnectPending)
     }
 
     #[cfg(not(target_os = "android"))]

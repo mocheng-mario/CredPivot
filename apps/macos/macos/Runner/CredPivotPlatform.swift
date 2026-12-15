@@ -3625,7 +3625,11 @@ final class CredPivotPlatform: NSObject {
       if code == 0 { NativePresentation.reload(); applyInteractionSettings() }
       result(code == 0)
     case "agentIsRunning":
-      result(CredPivotRustFFI.isRunning())
+      // 其他请求可能持有 FFI 锁，周期存活检查不能在主线程等锁。
+      DispatchQueue.global(qos: .userInitiated).async {
+        let running = CredPivotRustFFI.isRunning()
+        DispatchQueue.main.async { result(running) }
+      }
     case "relaunchApp":
       AppRelauncher.relaunch(resetWarnings: call.arguments as? [String], result: result)
     case "recordShortcut":
@@ -3644,7 +3648,8 @@ final class CredPivotPlatform: NSObject {
         result(FlutterError(code:"bad_args",message:"invalid sync worker request",details:nil)); return
       }
       let epoch = vaultOperationEpoch
-      DispatchQueue.global(qos:.userInitiated).async {
+      // Rust block_on 在调用线程执行；Debug 同步链路会耗尽 GCD 工作线程的小栈。
+      let worker = Thread {
         let reply: [String:Any]? = autoreleasepool {
           guard let data=try? JSONSerialization.data(withJSONObject:["type":"sync_session_work","generation":generation,"request":request]),
                 let wire=String(data:data,encoding:.utf8),
@@ -3661,6 +3666,10 @@ final class CredPivotPlatform: NSObject {
           } else { result(reply) }
         }
       }
+      worker.name = "credpivot.sync.worker"
+      worker.qualityOfService = .userInitiated
+      worker.stackSize = 8 * 1024 * 1024
+      worker.start()
     case "agentRequest":
       guard let json = call.arguments as? String else {
         result(FlutterError(code: "bad_args", message: "expected json string", details: nil))

@@ -8,9 +8,12 @@ pub const SSH_SESSION_TTL_MS: u128 = 5 * 60 * 1000;
 const MAX_PASSWORD_PROMPTS: u8 = 6;
 const MAX_OTP_PROMPTS: u8 = 8;
 
+// 自动取密仅由 macOS SSH 通道使用；其他平台仅在单元测试中保留该路径。
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Default)]
 struct HiddenSecret(String);
 
+#[cfg(any(target_os = "macos", test))]
 impl std::fmt::Debug for HiddenSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.0.is_empty() { "empty" } else { "[redacted]" })
@@ -30,8 +33,10 @@ pub struct SshSessionGrant {
     pub otp_uses_left: u8,
     #[serde(default)]
     pub allow_account_mfa_fallback: bool,
+    #[cfg(any(target_os = "macos", test))]
     #[serde(skip)]
     manual_secret: HiddenSecret,
+    #[cfg(any(target_os = "macos", test))]
     #[serde(skip)]
     pub(crate) connection_source: Option<crate::terminal_connect::SessionSource>,
 }
@@ -127,7 +132,7 @@ pub fn prepare_session(
     user: &str,
     login_credential_id: &str,
     totp_id: Option<String>,
-    manual_secret: &str,
+    _manual_secret: &str,
 ) -> String {
     purge_expired_sessions(map);
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -143,13 +148,16 @@ pub fn prepare_session(
         password_uses_left: MAX_PASSWORD_PROMPTS,
         otp_uses_left: MAX_OTP_PROMPTS,
         allow_account_mfa_fallback: true,
-        manual_secret: HiddenSecret(manual_secret.to_string()),
+        #[cfg(any(target_os = "macos", test))]
+        manual_secret: HiddenSecret(_manual_secret.to_string()),
+        #[cfg(any(target_os = "macos", test))]
         connection_source: None,
     };
     map.insert(session_id.clone(), grant);
     session_id
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn consume_askpass_secret(
     map: &mut HashMap<String, SshSessionGrant>,
     vault: &mut VaultSession,
@@ -226,6 +234,7 @@ pub(crate) fn account_mfa_ids(vault: &VaultSession, login_id: &str) -> Result<Ve
         .map_err(|_| AgentError::Protocol("MFA associations unavailable".into()))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn cred_totp_id(vault: &VaultSession, login_id: &str) -> Result<Option<String>> {
     let ids = account_mfa_ids(vault, login_id)?;
     match ids.as_slice() {

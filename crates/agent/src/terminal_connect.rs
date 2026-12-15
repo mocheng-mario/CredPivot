@@ -42,6 +42,7 @@ impl Target {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSource {
     vault_id: String,
@@ -49,6 +50,7 @@ pub(crate) struct SessionSource {
     target: Target,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl SessionSource {
     pub(crate) fn missing_mfa_message(&self) -> &'static str {
         if self.target.mfa_selection_required {
@@ -228,9 +230,12 @@ pub(crate) async fn resolve(st: &mut IpcState, id: &str, approved: bool) -> Agen
         // 显式/唯一继承的 MFA 已在授权前固定；取码时不能再动态选择其他验证器。
         if let Some(grant) = st.pending_ssh_sessions.get_mut(&session_id) {
             grant.allow_account_mfa_fallback = false;
-            grant.connection_source = Some(SessionSource {
-                vault_id: request.vault_id.clone(), connection_id: request.connection_id.clone(), target: current.clone(),
-            });
+            #[cfg(any(target_os = "macos", test))]
+            {
+                grant.connection_source = Some(SessionSource {
+                    vault_id: request.vault_id.clone(), connection_id: request.connection_id.clone(), target: current.clone(),
+                });
+            }
         }
         vault.touch_activity();
         Ok(json!({"session_id": session_id, "host": current.host, "port": current.port, "user": current.user,

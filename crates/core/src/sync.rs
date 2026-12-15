@@ -2651,7 +2651,8 @@ pub fn backup_with_observer(
     let on_disk_digest = {
         use std::io::Read;
         let mut file=std::fs::File::open(&path).map_err(|_|CoreError::io("sync.errors.backup"))?;
-        let mut hash=Sha256::new(); let mut buf=[0u8;64*1024]; let mut left=bytes.len();
+        // Keep the verification buffer off the thread stack, including in Debug builds.
+        let mut hash=Sha256::new(); let mut buf=vec![0u8;64*1024]; let mut left=bytes.len();
         sample();
         while left>0 {
             let want=left.min(buf.len());
