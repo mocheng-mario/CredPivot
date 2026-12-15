@@ -236,8 +236,10 @@ pub enum AgentRequest {
     BrowserMfaPoll { request_id: String, origin: String },
     BrowserMfaCancel { request_id: String },
     BrowserMfaPending { #[serde(default)] request_id: String },
+    #[serde(alias = "browser_mfa_resolve_website")]
     BrowserMfaResolve { request_id: String, approved: bool, #[serde(default)] linked_login_id: String,
         #[serde(default)] issuer: String, #[serde(default)] account: String, #[serde(default)] input: String,
+        #[serde(default)] website_matching_enabled: Option<bool>,
         #[serde(default)] website_rules: Vec<credpivot_core::UriRule> },
     AppPasskey {
         kind: String, origin: String, options: Value, package_name: String,
@@ -248,7 +250,10 @@ pub enum AgentRequest {
         #[serde(default)] credential_id: String,
         #[serde(default)] linked_login_id: String,
     },
+    #[serde(alias = "credential_save_website")]
     CredentialSave {
+        #[serde(default)]
+        website_matching_enabled: Option<bool>,
         #[serde(default)]
         password_active_since_ms: Option<i64>,
         request_id: String,
@@ -309,7 +314,10 @@ pub enum AgentRequest {
         offset: u32,
     },
     CredentialGet { credential_id: String },
+    #[serde(alias = "credential_update_website")]
     CredentialUpdate {
+        #[serde(default)]
+        website_matching_enabled: Option<bool>,
         credential_id: String,
         expected_revision: String,
         origin: String,
@@ -337,7 +345,10 @@ pub enum AgentRequest {
     SecuritySummary,
     ImportBitwarden { json: String },
     TotpList,
+    #[serde(alias = "totp_create_website")]
     TotpCreate {
+        #[serde(default)]
+        website_matching_enabled: Option<bool>,
         #[serde(default)]
         website_rules: Vec<credpivot_core::UriRule>,
         issuer: String,
@@ -406,11 +417,11 @@ pub enum AgentRequest {
     },
     /// 将 CredPivot SSH Agent 当前身份切换为指定库内密钥。
     SshSelectKey { key_id: String },
-    /// 仅随 App 分发的终端连接程序可从 Unix socket 发起。
+    /// 已停用的 Unix SSH 入口；保留反序列化以便向旧客户端明确拒绝。
     TerminalConnect { vault_id: String, connection_id: String },
     TerminalConnectPending,
     TerminalConnectResolve { request_id: String, approved: bool },
-    /// App 内一键 SSH：登记短时会话，供 askpass 按提示取密（不落盘）。
+    /// 旧版会话创建接口已停用；授权只在进程绑定的 SSH 通道内部创建。
     SshSessionPrepare {
         host: String,
         #[serde(default = "default_ssh_port")]
@@ -422,7 +433,7 @@ pub enum AgentRequest {
         #[serde(default)]
         server_profile_id: String,
     },
-    /// 仅 credpivot-askpass 经 Unix IPC 调用。
+    /// 已停用的 bearer-session 取密协议，不再允许任何对端领取秘密。
     SshAskpass {
         session_id: String,
         #[serde(default)]

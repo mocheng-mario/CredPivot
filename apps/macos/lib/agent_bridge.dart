@@ -185,12 +185,12 @@ class AgentBridge {
       {String? partitionId, bool allPartitions = false}) async {
     final operationEpoch = _vaultOperationEpoch;
     final statusRequest = body['type'] == 'status' ? ++_vaultStatusRequest : 0;
-    const scopedTypes = {'credential_list', 'credential_save', 'import_bitwarden', 'totp_list', 'totp_create',
+    const scopedTypes = {'credential_list', 'credential_save', 'credential_save_website', 'import_bitwarden', 'totp_list', 'totp_create', 'totp_create_website',
       'ssh_key_list', 'ssh_key_generate', 'server_profile_list', 'server_profile_create',
       'recovery_codes_list', 'recovery_codes_create', 'credential_group_list', 'credential_group_create', 'passkey_list'};
     final action = body['action'];
     final scoped = !allPartitions && (scopedTypes.contains(body['type']) ||
-        (body['type'] == 'browser_mfa_resolve' && body['approved'] == true) ||
+        (const {'browser_mfa_resolve', 'browser_mfa_resolve_website'}.contains(body['type']) && body['approved'] == true) ||
         (body['type'] == 'vault_manage' && action is Map &&
             {'item_search', 'trash_list', 'note_create', 'ssh_import'}.contains(action['action'])));
     final wire = scoped ? {'type': 'partition_request', 'partition_id': partitionId ?? activePartitionId, 'request': body} : body;
@@ -695,55 +695,13 @@ class AgentBridge {
     }
   }
 
-  /// 安装 askpass 到 `~/.credpivot/credpivot-askpass`。
-  static Future<String> materializeSshAskpass() async {
-    final path = await _channel.invokeMethod<String>('materializeSshAskpass');
-    if (path == null || path.isEmpty) {
-      throw AgentException('ssh_askpass', tr('agent.materializeSshAskpass.text'));
+  /// 仅传连接引用；不在 Flutter 或终端启动命令中创建、传递会话凭证。
+  static Future<String?> openSshConnection(String connectionId) async {
+    try {
+      return await _channel.invokeMethod<String>('openSshConnection', connectionId);
+    } on PlatformException catch (error) {
+      throw AgentException(error.code, error.message ?? tr('server.terminal.unavailable'));
     }
-    return path;
-  }
-
-  /// Agent 登记 SSH 会话（密码留在 Vault，由 askpass 按提示领取）。
-  static Future<Map<String, dynamic>> sshSessionPrepare({
-    required String host,
-    required int port,
-    required String user,
-    required String loginCredentialId,
-    String? totpId,
-    String? serverProfileId,
-  }) async {
-    final resp = await request({
-      'type': 'ssh_session_prepare',
-      'host': host,
-      'port': port,
-      'user': user,
-      'login_credential_id': loginCredentialId,
-      if (totpId != null && totpId.isNotEmpty) 'totp_id': totpId,
-      if (serverProfileId != null && serverProfileId.isNotEmpty) 'server_profile_id': serverProfileId,
-    });
-    final payload = payloadOf(resp);
-    final id = payload['session_id'] as String?;
-    if (id == null || id.isEmpty) {
-      throw AgentException('ssh_session', tr('agent.sshSessionPrepare.text'));
-    }
-    return payload;
-  }
-
-  static Future<String?> openSshWithAskpass({
-    required String host,
-    required int port,
-    required String username,
-    required String sessionId,
-    String? identityFile,
-  }) async {
-    return await _channel.invokeMethod<String>('openSshWithAskpass', {
-      'host': host,
-      'port': port,
-      'username': username,
-      'sessionId': sessionId,
-      if (identityFile != null) 'identityFile': identityFile,
-    });
   }
 
   static Future<Map<String, dynamic>> createLogin({
@@ -756,13 +714,14 @@ class AgentBridge {
     String connectionHost = '',
     String? linkedTotpId,
     List<Map<String, dynamic>>? websiteRules,
+    bool? websiteMatchingEnabled,
     List<String>? linkedMfaIds,
     List<String>? linkedSshKeyIds,
     List<String>? linkedPasskeyIds,
     int? passwordActiveSinceMs,
   }) async {
     final resp = await request({
-      'type': 'credential_save',
+      'type': websiteMatchingEnabled == null ? 'credential_save' : 'credential_save_website',
       'request_id': 'ui-${DateTime.now().millisecondsSinceEpoch}',
       'origin': origin,
       'username': username,
@@ -773,6 +732,7 @@ class AgentBridge {
       'connection_host': connectionHost,
       if (linkedTotpId != null && linkedTotpId.isNotEmpty) 'linked_totp_id': linkedTotpId,
       if (websiteRules != null) 'website_rules': websiteRules,
+      if (websiteMatchingEnabled != null) 'website_matching_enabled': websiteMatchingEnabled,
       if (linkedMfaIds != null) 'linked_mfa_ids': linkedMfaIds,
       if (linkedSshKeyIds != null) 'linked_ssh_key_ids': linkedSshKeyIds,
       if (linkedPasskeyIds != null) 'linked_passkey_ids': linkedPasskeyIds,
@@ -791,12 +751,13 @@ class AgentBridge {
     String? linkedTotpId,
     String? password,
     List<Map<String, dynamic>>? websiteRules,
+    bool? websiteMatchingEnabled,
     List<String>? linkedMfaIds,
     List<String>? linkedSshKeyIds,
     List<String>? linkedPasskeyIds,
   }) async {
     final resp = await request({
-      'type': 'credential_update',
+      'type': websiteMatchingEnabled == null ? 'credential_update' : 'credential_update_website',
       'credential_id': credentialId,
       'expected_revision': expectedRevision,
       'origin': origin,
@@ -807,6 +768,7 @@ class AgentBridge {
       'linked_totp_id': linkedTotpId ?? '',
       if (password != null && password.isNotEmpty) 'password': password,
       if (websiteRules != null) 'website_rules': websiteRules,
+      if (websiteMatchingEnabled != null) 'website_matching_enabled': websiteMatchingEnabled,
       if (linkedMfaIds != null) 'linked_mfa_ids': linkedMfaIds,
       if (linkedSshKeyIds != null) 'linked_ssh_key_ids': linkedSshKeyIds,
       if (linkedPasskeyIds != null) 'linked_passkey_ids': linkedPasskeyIds,
@@ -827,10 +789,12 @@ class AgentBridge {
     required String secretBase32,
     String? groupId,
     List<Map<String, dynamic>> websiteRules = const [],
+    bool? websiteMatchingEnabled,
   }) async {
     final resp = await request({
-      'type': 'totp_create',
+      'type': websiteMatchingEnabled == null ? 'totp_create' : 'totp_create_website',
       'website_rules': websiteRules,
+      if (websiteMatchingEnabled != null) 'website_matching_enabled': websiteMatchingEnabled,
       'issuer': issuer,
       'account': account,
       'secret_base32': secretBase32,

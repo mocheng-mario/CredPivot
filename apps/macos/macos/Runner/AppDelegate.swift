@@ -64,8 +64,7 @@ class AppDelegate: FlutterAppDelegate {
       let code = CredPivotRustFFI.start()
       if code == 0 {
         // 只有持有当前构建的 Agent 单写锁的实例才能更新其辅助组件。
-        _ = try? SshAskpassLauncher.materializeInstalledBinary()
-        _ = try? SshAskpassLauncher.materializeExpectScript()
+        // 自动 SSH 使用已签名 helper 内嵌的脚本，不再安装可替换的脚本/取密程序。
         _ = try? TerminalConnectLauncher.install()
         TerminalLauncher.purgeTerminalLaunchScripts()
         if !Self.isDebugBuild {

@@ -57,6 +57,40 @@ WebDAV 接入应先测试，再选择远端、本地或合并策略并核对预�
 
 密码与恢复密钥在终端交互输入，不通过命令行参数传递。`export-json` 导出包含全部秘密的明文文件，仅在明确需要时使用并妥善保管。CLI 尚无 `ssh` 子命令。
 
+## macOS 自动 SSH 连接
+
+App 的自动连接按钮与复制的终端命令共用 `credpivot-connect`：先启动可信连接程序，再由 App 确认具体连接。命令只包含保险库和连接的公开引用，不包含会话授权凭证。
+
+- 连接程序保持运行，使用 Mach 消息内核提供的 audit token 和私有回复端口绑定批准与后续取密；PID 字符串、环境变量或复制出来的会话编号不能代替该身份。
+- Expect 脚本编译进连接程序，不再执行运行目录里的可替换脚本。密码和 OTP 只经私有继承通道传入，不写入命令、环境变量或启动文件。解释器启动脚本及注入环境被禁用；普通 PATH、终端 locale 和 SSH Agent 设置保留。依赖其他自定义环境变量的 ProxyCommand 需单独验证，不能假定所有终端配置均兼容。
+- 服务器显式选择的 MFA 优先；留空时只继承关联账号的唯一 MFA，多个时必须明确选择，不猜测。继承的 MFA 在请求批准前解析并绑定到本次授权，批准期间或取码前若解析结果/关联变化则拒绝并要求重连，不在运行中切换验证器。独立服务器没有账号可供继承。
+- 取消、进程退出、保险库锁定、超时或连接记录变化会阻止继续取密。旧 Unix 会话创建与 askpass 取密接口明确拒绝，不回退到旧链路。主机确认与私钥口令不自动填入账户密码。
+- 自动连接要求 App 和连接程序具有同一 Team 的有效 Apple 签名；Xcode 在封装 App 前按所选身份签名连接程序。没有 Team 的 ad-hoc、自建证书或未签名构建不支持此自动取密链路；手动 SSH 入口不受此项限制。不要为通过测试而关闭身份校验。
+
+构建并重新打开新 App 后，可只验证组件身份与通道，不申请连接授权、不读取密码：
+
+```bash
+~/.credpivot-debug/credpivot-connect --self-check  # Debug
+~/.credpivot/credpivot-connect --self-check        # Release
+```
+
+上述自检不是完整登录验收。还应分别测试 App 按钮与复制命令、批准/取消、连接中锁库、密码/MFA/选定 SSH 密钥、关终端后重试。SSH-only 通道不代表已解决 Native Host/Git 的全部旧 Unix IPC 身份窗口或全局锁竞争；PTY 提示识别及具体服务器、终端配置的兼容性也需要实机验收。
+
+## 自动化 Flutter / Dart 测试
+
+依赖已按锁文件准备后，在仓库根目录执行：
+
+```bash
+python3 scripts/run-test-command.py --cwd apps/macos flutter test --no-pub
+python3 scripts/run-test-command.py --cwd apps/macos/packages/credpivot_aws_s3 dart test
+```
+
+该入口仅在自己的进程中恢复正常的 SIGTERM 处理方式并解除 SIGTERM 屏蔽，然后 exec 原测试命令，原样保留参数、输出和退出码。它不修改 SDK、父进程、测试选择或超时，也不依据“All tests passed”文字伪造成功。普通终端可继续直接运行原命令。
+
+某些自动化启动环境会让子进程继承忽略且屏蔽 SIGTERM 的状态；Flutter 在断言完成后向常驻编译器发送 SIGTERM，并等待它退出，因此会卡在清理阶段。若仍不退出，用 `flutter -v test` 区分测试执行与编译器清理；不能仅凭断言通过判定命令成功，也不要用强制退出绕过未完成的清理。
+
+启动器自身的隔离回归为 `python3 scripts/test-run-test-command.py -v`，覆盖信号范围、参数/工作目录及真实失败退出码传递。
+
 ## 从源码构建
 
 需要 Rust stable、Flutter macOS SDK 与 Xcode，依赖由开发者预先安装。本地源码门禁另需 Node.js 和 JDK；已固定的工具版本见 `mise.toml`。

@@ -48,6 +48,7 @@ class _TotpEditorState extends State<_TotpEditor> {
   late final account = TextEditingController(text: widget.existing?['account']?.toString() ?? '');
   late final rules = widget.browserRequest != null ? [newWebsiteRule(widget.browserRequest!['origin'].toString())] :
       (widget.reveal?['website_rules'] as List? ?? []).map((r) => Map<String, dynamic>.from(r as Map)).toList();
+  late bool websiteMatchingEnabled = widget.reveal?['website_matching_enabled'] != false;
   late final pendingRules = (widget.reveal?['pending_website_rules'] as List? ?? []).map((r) => Map<String, dynamic>.from(r as Map)).toList();
   String? groupId;
   String linkedLoginId = '';
@@ -58,7 +59,7 @@ class _TotpEditorState extends State<_TotpEditor> {
   bool busy = false, parsing = false, concealed = true, scanning = false;
   bool closing = false, confirmingDiscard = false;
   late final String initialSnapshot;
-  String snapshot() => jsonEncode([input.text,issuer.text,account.text,groupId,rules,linkedLoginId,partitionId]);
+  String snapshot() => jsonEncode([input.text,issuer.text,account.text,groupId,rules,websiteMatchingEnabled,linkedLoginId,partitionId]);
   Timer? debounce;
   Timer? requestWatch;
   bool checkingRequest = false;
@@ -175,25 +176,27 @@ class _TotpEditorState extends State<_TotpEditor> {
     setState(() => busy = true);
     try {
       if (!await parseInput(fillMetadata: false)) return;
-      final validation = await websiteRulesError(rules, allowEmpty: true);
+      final validation = await websiteRulesError(rules, matchingEnabled: websiteMatchingEnabled);
       if (!mounted) return;
       if (validation != null) { setState(() => error = validation); return; }
       final reason = widget.existing != null ? 'mfa.save.reason'
           : widget.browserRequest != null ? 'mfa.browser.title' : 'mfa.build.text';
       if (!await requireTouchId(context, reason: reason) || !mounted) return;
       if (widget.existing != null) {
-        await AgentBridge.manage({'action': 'totp_update', 'id': widget.existing!['id'],
+        await AgentBridge.manage({'action': 'totp_update_website', 'id': widget.existing!['id'],
           'expected_revision': widget.reveal!['current_revision'], 'issuer': issuer.text.trim(),
           'account': account.text.trim(), 'secret': input.text.trim(), 'website_rules': rules,
+          'website_matching_enabled': websiteMatchingEnabled,
           'resolve_pending_rules': pendingRules.isNotEmpty,
           if (widget.groups.isNotEmpty) 'group_id': groupId ?? ''});
       } else if (widget.browserRequest != null) {
-        await AgentBridge.request({'type': 'browser_mfa_resolve', 'request_id': widget.browserRequest!['id'],
+        await AgentBridge.request({'type': 'browser_mfa_resolve_website', 'request_id': widget.browserRequest!['id'],
+          'website_matching_enabled': websiteMatchingEnabled,
           'approved': true, 'linked_login_id': linkedLoginId, 'issuer': issuer.text.trim(),
           'account': account.text.trim(), 'input': input.text.trim(), 'website_rules': rules}, partitionId: partitionId);
       } else {
         await AgentBridge.createTotp(partitionId: widget.partitionId, issuer: issuer.text.trim(), account: account.text.trim(),
-          secretBase32: input.text.trim(), groupId: groupId, websiteRules: rules);
+          secretBase32: input.text.trim(), groupId: groupId, websiteRules: rules, websiteMatchingEnabled: websiteMatchingEnabled);
       }
       if (mounted) { closing = true; Navigator.pop(context, true); }
     } catch (e) { if (mounted) setState(() => error = e is AgentException ? e.message : tr('mfa.save.message')); }
@@ -259,7 +262,10 @@ class _TotpEditorState extends State<_TotpEditor> {
             final uri = parsed!['suggested_website'] as String;
             if (!rules.any((r) => r['uri'] == uri)) rules.add(newWebsiteRule(uri));
           }), icon: const Icon(Icons.add_link), label: Text(tr('mfa.editor.suggestedWebsite', args: {'origin': parsed!['suggested_website']})))),
-        WebsiteRulesEditor(rules: rules, enabled: !busy, onChanged: () => setState(() {})),
+        WebsiteRulesEditor(rules: rules, enabled: !busy, matchingEnabled: websiteMatchingEnabled,
+          emptyMessageKey: 'websiteRules.emptyMfa',
+          onMatchingChanged: (value) => setState(() { websiteMatchingEnabled = value; error = ''; }),
+          onChanged: () => setState(() => error = '')),
         if (error.isNotEmpty) Text(error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
       ]),
     ))),

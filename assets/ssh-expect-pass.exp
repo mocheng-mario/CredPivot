@@ -1,14 +1,23 @@
 #!/usr/bin/expect -f
-# credpivot-expect-version: 3
-# CredPivot SSH 自动认证（PTY + Agent 会话取密，不落盘明文密码）
+# credpivot-expect-version: 4
+# 编译进已签名的连接程序；仅从继承的私有通道取得密码，不读取可替换的脚本。
 
-set username ""
-set hostname ""
-set port ""
-set session_id ""
-set askpass_bin ""
+foreach name {CREDPIVOT_TARGET_USER CREDPIVOT_TARGET_HOST CREDPIVOT_TARGET_PORT CREDPIVOT_BROKER_FD} {
+    if {![info exists env($name)]} { puts stderr "CredPivot: 请从新版 App 发起连接。"; exit 1 }
+}
+set username $env(CREDPIVOT_TARGET_USER)
+set hostname $env(CREDPIVOT_TARGET_HOST)
+set port $env(CREDPIVOT_TARGET_PORT)
+set descriptor $env(CREDPIVOT_BROKER_FD)
 set identity_file ""
 set identity_agent ""
+if {[info exists env(CREDPIVOT_IDENTITY_FILE)]} { set identity_file $env(CREDPIVOT_IDENTITY_FILE) }
+if {[info exists env(CREDPIVOT_IDENTITY_AGENT)]} { set identity_agent $env(CREDPIVOT_IDENTITY_AGENT) }
+if {![string is integer -strict $descriptor] || $descriptor < 3} { exit 1 }
+if {[catch {open /dev/fd/$descriptor r+} broker]} { puts stderr "CredPivot: 私有认证通道不可用。"; exit 1 }
+fconfigure $broker -translation binary -encoding binary -buffering none
+# FD 编号不是凭证；仍不向 SSH 或其后代传播无关的启动元数据。
+foreach name [array names env CREDPIVOT_*] { unset env($name) }
 
 # Expect 默认会把 SIGINT/SIGTERM 当作成功退出；终端取消应返回对应的失败状态。
 trap {exit [expr {128 + [trap -number]}]} {SIGINT SIGTERM SIGHUP}
@@ -30,66 +39,29 @@ proc finish_ssh {} {
 }
 
 proc manual_interaction {} {
-    global spawn_id
+    global spawn_id broker
+    # 自动认证已经结束；立即释放 App 授权，不让长连接占用待授权通道。
+    catch {puts $broker "done"; flush $broker; close $broker}
     catch {interact}
     finish_ssh
 }
 
-proc usage {} {
-    global argv0
-    puts "Usage:"
-    puts "  $argv0 --user USER --host HOST --session-id ID --askpass PATH \[--port PORT\] \[--identity-file PATH --identity-agent PATH\]"
-}
-
-for {set i 0} {$i < [llength $argv]} {incr i} {
-    set key [lindex $argv $i]
-    switch -- $key {
-        "--user" { incr i; set username [lindex $argv $i] }
-        "--host" { incr i; set hostname [lindex $argv $i] }
-        "--port" { incr i; set port [lindex $argv $i] }
-        "--session-id" { incr i; set session_id [lindex $argv $i] }
-        "--askpass" { incr i; set askpass_bin [lindex $argv $i] }
-        "--identity-file" { incr i; set identity_file [lindex $argv $i] }
-        "--identity-agent" { incr i; set identity_agent [lindex $argv $i] }
-        default {
-            puts "Unknown argument: $key"
-            usage
-            exit 1
-        }
-    }
-}
-
-if {$username eq "" || $hostname eq "" || $session_id eq "" || $askpass_bin eq ""} {
-    puts "Missing required argument."
-    usage
-    exit 1
-}
-
-if {$port ne "" && ![string is integer -strict $port]} {
-    puts "Invalid port: $port"
-    usage
-    exit 1
-}
-
-if {($identity_file eq "") != ($identity_agent eq "")} {
-    puts "Missing SSH identity file or agent."
-    exit 1
-}
+if {$username eq "" || $hostname eq "" || ![string is integer -strict $port] || $port < 1 || $port > 65535} { exit 1 }
+if {($identity_file eq "") != ($identity_agent eq "")} { exit 1 }
 
 proc fetch_secret {kind} {
-    global session_id askpass_bin
-    if {$session_id eq "" || $askpass_bin eq ""} {
-        send_user "\r\nCredPivot: 内部错误：缺少 session_id 或 askpass 路径。\r\n"
-        return ""
-    }
-    # expect 下 `set env(...)` 对 `exec` 子进程不一定生效，用 env 显式传入。
+    global broker
+    if {$kind ni {password otp}} { return "" }
     if {[catch {
-        exec -keepnewline /usr/bin/env CREDPIVOT_SESSION_ID=$session_id CREDPIVOT_FORCE_KIND=$kind $askpass_bin
+        puts $broker $kind
+        flush $broker
+        if {[gets $broker line] < 0 || ![regexp {^ok ([0-9a-f]*)$} $line _ encoded]} { error "denied" }
+        # 十六进制仅用于帧编码，不是加密；敏感内容仅存在于私有通道和内存。
+        encoding convertfrom utf-8 [binary format H* $encoded]
     } result]} {
-        send_user "\r\nCredPivot: 无法从 Agent 获取 $kind（$result）。\r\n"
+        send_user "\r\nCredPivot: 连接授权不可用，请重新连接或手动输入。\r\n"
         return ""
     }
-    # askpass 不追加换行；密码的首尾空白也是密码的一部分，exec 也不得去掉尾部换行。
     return $result
 }
 
@@ -166,16 +138,17 @@ proc send_otp {} {
 while {1} {
     expect {
         -nocase -re {are you sure you want to continue connecting} {
-            send "yes\r"
+            manual_interaction
         }
         -nocase "yes/no" {
-            send "yes\r"
+            manual_interaction
         }
         -nocase -re {password:\s*$} {
             send_password
         }
-        -nocase -re {passphrase:\s*$} {
-            send_password
+        -nocase -re {passphrase.*:\s*$} {
+            # SSH 私钥口令不是账户密码，不能向这个提示自动投递账户秘密。
+            manual_interaction
         }
         # glob：须同时含「请输入」与 MFA 关键词，避免 banner 里单独的 mfa/2fa 误触发
         -gl "*请输入*验证码*" {

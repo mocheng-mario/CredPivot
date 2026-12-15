@@ -212,17 +212,22 @@ pub fn consume_askpass_secret(
             } else {
                 cred_totp_id(vault, &login_id)?
             };
-            let id = totp_id
-                .ok_or_else(|| AgentError::Protocol("no MFA configured for this session".into()))?;
+            let id = totp_id.ok_or_else(|| AgentError::Protocol(
+                grant.connection_source.as_ref().map_or("no MFA configured for this session", |source| source.missing_mfa_message()).into()
+            ))?;
             vault.totp_code(&id)
         }
     }
 }
 
-fn cred_totp_id(vault: &VaultSession, login_id: &str) -> Result<Option<String>> {
+pub(crate) fn account_mfa_ids(vault: &VaultSession, login_id: &str) -> Result<Vec<String>> {
     if !vault.unlocked { return Err(AgentError::Locked); }
-    let ids = vault.db.as_ref().ok_or(AgentError::Locked)?.login_mfa_ids(login_id)
-        .map_err(|_| AgentError::Protocol("MFA associations unavailable".into()))?;
+    vault.db.as_ref().ok_or(AgentError::Locked)?.login_mfa_ids(login_id)
+        .map_err(|_| AgentError::Protocol("MFA associations unavailable".into()))
+}
+
+fn cred_totp_id(vault: &VaultSession, login_id: &str) -> Result<Option<String>> {
+    let ids = account_mfa_ids(vault, login_id)?;
     match ids.as_slice() {
         [] => Ok(None),
         [id] => Ok(Some(id.clone())),

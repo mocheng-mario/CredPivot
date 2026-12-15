@@ -232,9 +232,9 @@ pub(crate) fn apply(conn: &Connection, input: &str, partition: &str, group: Opti
             params![item,row.name,group,revision,ts,partition,&*details_json])?;
         tx.execute("INSERT INTO login_credentials(id,item_id,origin,username,secret,display_name,current_revision,created_at_ms,updated_at_ms,password_active_since_ms,active_password_revision) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,0,?7)",
             params![credential,item,row.origin,row.username,row.password,row.name,revision,ts])?;
-        crate::website_rules::save_login_website_rules(&tx,&item,&[UriRule {
+        crate::website_rules::save_login_website_settings(&tx,&item,Some(&[UriRule {
             id: Uuid::new_v4().to_string(), uri: row.origin.clone(), match_mode:"exact_origin".into(),
-        }])?;
+        }]),None)?;
         if row.state == "conflict" { copied += 1; }
     }
     crate::mark_restore_dirty(&tx)?;

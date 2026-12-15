@@ -113,6 +113,10 @@ fn validate_rule(rule: &UriRule) -> Result<()> {
 }
 
 pub fn validate_website_rules(rules: &[UriRule]) -> Result<()> {
+    validate_website_settings(rules, true)
+}
+
+pub fn validate_website_settings(rules: &[UriRule], enabled: bool) -> Result<()> {
     if rules.len() > 100 {
         return Err(CoreError::limit("每个账号最多配置 100 条网站规则"));
     }
@@ -121,8 +125,13 @@ pub fn validate_website_rules(rules: &[UriRule]) -> Result<()> {
         if rule.id.is_empty() || rule.id.len() > 100 || !ids.insert(&rule.id) {
             return Err(CoreError::format("网站规则 ID 为空或重复"));
         }
-        validate_rule(rule)
-            .map_err(|e| CoreError::format(format!("第 {} 条网站规则：{e}", index + 1)))?;
+        if rule.uri.len() > 4096 || rule.match_mode.len() > 100 {
+            return Err(CoreError::limit("网站匹配规则超出长度限制"));
+        }
+        if enabled {
+            validate_rule(rule)
+                .map_err(|e| CoreError::format(format!("第 {} 条网站规则：{e}", index + 1)))?;
+        }
     }
     Ok(())
 }
@@ -146,7 +155,8 @@ pub(crate) fn preserve_invalid_import_rules(
             changed += 1;
             continue;
         }
-        if matches!(rule.match_mode.as_str(), "exact_origin" | "bitwarden_default")
+        if details.website_matching_enabled != Some(false)
+            && matches!(rule.match_mode.as_str(), "exact_origin" | "bitwarden_default")
             && website_url(&rule.uri).is_err()
         {
             rule.match_mode = format!("inactive_{}", rule.match_mode);
@@ -210,12 +220,13 @@ pub(crate) fn rule_matches(rule: &UriRule, page: &Url) -> Result<bool> {
     }
 }
 
-pub fn test_website_rules(rules: &[UriRule], target: &str) -> Result<Value> {
+pub fn test_website_settings(rules: &[UriRule], target: &str, enabled: bool) -> Result<Value> {
     if rules.len() > 100 {
         return Err(CoreError::limit("每个账号最多配置 100 条网站规则"));
     }
     let page = website_url(target)?;
     let results: Vec<Value> = rules.iter().enumerate().map(|(index, rule)| {
+        if !enabled { return json!({"index":index,"matched":false,"inactive":true}); }
         match rule_matches(rule, &page) {
             Ok(matched) => json!({"index":index,"matched":matched,"inactive":!matches!(rule.match_mode.as_str(),"exact_origin"|"bitwarden_default"|"wildcard"|"regex")}),
             Err(e) => json!({"index":index,"matched":false,"error":e.to_string()}),
@@ -226,17 +237,35 @@ pub fn test_website_rules(rules: &[UriRule], target: &str) -> Result<Value> {
     )
 }
 
-pub fn credential_website_rules(conn: &Connection, credential: &str) -> Result<Vec<UriRule>> {
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebsiteSettings {
+    pub enabled: bool,
+    pub rules: Vec<UriRule>,
+}
+
+// 缺少新字段时保持原有逐条匹配语义，不根据规则内容猜测开关状态或清理数据。
+pub(crate) fn website_settings(details: &crate::credential_management::ItemDetails) -> WebsiteSettings {
+    WebsiteSettings {
+        enabled: details.website_matching_enabled.unwrap_or(true),
+        rules: details.uris.clone(),
+    }
+}
+
+pub fn credential_website_settings(conn: &Connection, credential: &str) -> Result<WebsiteSettings> {
     let row = crate::repo_m2::get_login_row(conn, credential)?;
     let details = details_for(conn, &row.item_id)?;
-    if details.uris.is_empty() && !row.origin.trim().is_empty() {
-        return Ok(vec![UriRule {
-            id: uuid::Uuid::new_v4().to_string(),
-            uri: row.origin,
-            match_mode: "exact_origin".into(),
-        }]);
+    let mut settings = website_settings(&details);
+    // Only records without an explicit state may use the historical origin fallback.
+    if details.website_matching_enabled.is_none() && details.uris.is_empty() && !row.origin.trim().is_empty() {
+        settings.rules.push(UriRule {
+            id: format!("legacy-{}", row.id), uri: row.origin, match_mode: "exact_origin".into(),
+        });
     }
-    Ok(details.uris)
+    Ok(settings)
+}
+
+pub fn credential_website_rules(conn: &Connection, credential: &str) -> Result<Vec<UriRule>> {
+    Ok(credential_website_settings(conn, credential)?.rules)
 }
 
 pub fn credential_matches_origin(
@@ -245,31 +274,27 @@ pub fn credential_matches_origin(
     origin: &str,
 ) -> Result<bool> {
     let page = website_url(origin)?;
-    let rules = credential_website_rules(conn, credential)?;
-    if rules.len() > 100 {
+    let settings = credential_website_settings(conn, credential)?;
+    if !settings.enabled || settings.rules.len() > 100 {
         return Ok(false);
     }
-    Ok(rules
+    Ok(settings.rules
         .iter()
         .any(|rule| rule_matches(rule, &page).unwrap_or(false)))
 }
 
 /// 由账号保存事务调用，不单独提交，也不改变密码或其他详情。
-pub(crate) fn save_login_website_rules(
-    conn: &Connection,
-    item: &str,
-    rules: &[UriRule],
+pub(crate) fn save_login_website_settings(
+    conn: &Connection, item: &str, rules: Option<&[UriRule]>, enabled: Option<bool>,
 ) -> Result<()> {
-    validate_website_rules(rules)?;
     let mut details = details_for(conn, item)?;
-    details.uris = rules
-        .iter()
-        .map(|r| UriRule {
-            id: r.id.clone(),
-            uri: r.uri.trim().to_string(),
-            match_mode: r.match_mode.clone(),
-        })
-        .collect();
+    let rules = if let Some(rules) = rules { rules.to_vec() } else {
+        let credential: String = conn.query_row("SELECT id FROM login_credentials WHERE item_id=?1", [item], |r| r.get(0))?;
+        credential_website_settings(conn, &credential)?.rules
+    };
+    if let Some(enabled) = enabled { details.website_matching_enabled = Some(enabled); }
+    validate_website_settings(&rules, details.website_matching_enabled.unwrap_or(true))?;
+    details.uris = rules;
     conn.execute(
         "UPDATE items SET details_json=?1 WHERE id=?2",
         params![
@@ -310,7 +335,7 @@ pub fn browser_mfa_accounts(conn: &Connection, origin: &str) -> Result<Value> {
     let page = website_url(origin)?;
     let mut matching_mfas = std::collections::BTreeSet::new();
     for row in crate::repo_m2::list_totp_credentials(conn)? {
-        if row.website_rules.iter().any(|rule| rule_matches(rule, &page).unwrap_or(false)) {
+        if row.website_matching_enabled && row.website_rules.iter().any(|rule| rule_matches(rule, &page).unwrap_or(false)) {
             matching_mfas.insert(row.id);
         }
     }
@@ -350,6 +375,9 @@ pub fn browser_mfa_candidates(conn: &Connection, origin: &str, credential_id: Op
         if scope.is_some_and(|partition| crate::partitions::item_partition(conn, &row.item_id).ok().as_deref() != Some(partition)) {
             continue;
         }
+        // Disabled MFA must not become the unrestricted empty-rule account-linked case.
+        // This is a browser-only gate; SSH inheritance uses the association independently.
+        if !row.website_matching_enabled { continue; }
         let configured = !row.website_rules.is_empty();
         let rules: Vec<_> = row.website_rules.iter().filter(|rule| match_rank(rule).is_some()).collect();
         let matched = rules.iter().any(|rule| rule_matches(rule, &page).unwrap_or(false));
@@ -388,9 +416,10 @@ pub fn mfa_matches_origin(conn: &Connection, totp_id: &str, origin: &str) -> Res
     let page = website_url(origin)?;
     let item: String = conn.query_row("SELECT t.item_id FROM totp_credentials t JOIN items i ON i.id=t.item_id WHERE t.id=?1 AND i.trashed=0",[totp_id],|r|r.get(0))?;
     let details = details_for(conn, &item)?;
-    if details.uris.len() > 100 { return Ok(false); }
+    let settings = website_settings(&details);
+    if !settings.enabled || settings.rules.len() > 100 { return Ok(false); }
     for rank in 0..=2 {
-        if details.uris.iter().any(|r|match_rank(r)==Some(rank) && rule_matches(r,&page).unwrap_or(false)) { return Ok(true); }
+        if settings.rules.iter().any(|r|match_rank(r)==Some(rank) && rule_matches(r,&page).unwrap_or(false)) { return Ok(true); }
     }
     Ok(false)
 }

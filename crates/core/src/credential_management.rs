@@ -97,10 +97,13 @@ pub enum VaultAction {
         credential_id: String,
     },
     TotpParse { input: String },
+    #[serde(alias = "website_settings_test")]
     WebsiteRulesTest {
         rules: Vec<UriRule>,
         #[serde(default)]
         target: Option<String>,
+        #[serde(default)]
+        website_matching_enabled: Option<bool>,
     },
     ItemDetailsSave {
         item_id: String,
@@ -125,7 +128,10 @@ pub enum VaultAction {
     },
     SecurityReport,
     SshAuthLog,
+    #[serde(alias = "totp_update_website")]
     TotpUpdate {
+        #[serde(default)]
+        website_matching_enabled: Option<bool>,
         #[serde(default)]
         resolve_pending_rules: bool,
         #[serde(default)]
@@ -250,6 +256,10 @@ pub struct ItemDetails {
     pub related_item_ids: Vec<String>,
     // 导入规则原样保留；只启用已支持的匹配模式，其他模式须用户确认后修改。
     pub uris: Vec<UriRule>,
+    // None preserves legacy semantics; explicit state gates matching before any origin fallback.
+    // Older readers deny unknown fields, and sync snapshots with this field require protocol 4.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub website_matching_enabled: Option<bool>,
     pub linked_mfa_ids: Vec<String>,
     // 旧关联范围须用户确认后才能成为 MFA 自身的浏览器填充规则。
     pub pending_mfa_uris: Vec<UriRule>,
@@ -852,14 +862,16 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
     let value = match action {
         LoginWebsiteRules { credential_id } => {
             changed = false;
-            json!({"rules":crate::website_rules::credential_website_rules(&tx,&credential_id)?,"linked_mfa_ids":crate::associations::mfa_credential_ids(&tx,&crate::repo_m2::get_login_row(&tx,&credential_id)?.item_id)?,"linked_ssh_key_ids":crate::associations::ssh_key_ids(&tx,&crate::repo_m2::get_login_row(&tx,&credential_id)?.item_id)?})
+            let settings = crate::website_rules::credential_website_settings(&tx, &credential_id)?;
+            json!({"rules":settings.rules,"website_matching_enabled":settings.enabled,"linked_mfa_ids":crate::associations::mfa_credential_ids(&tx,&crate::repo_m2::get_login_row(&tx,&credential_id)?.item_id)?,"linked_ssh_key_ids":crate::associations::ssh_key_ids(&tx,&crate::repo_m2::get_login_row(&tx,&credential_id)?.item_id)?})
         }
-        WebsiteRulesTest { rules, target } => {
+        WebsiteRulesTest { rules, target, website_matching_enabled } => {
             changed = false;
+            let enabled = website_matching_enabled.unwrap_or(true);
             if let Some(target) = target {
-                crate::website_rules::test_website_rules(&rules,&target)?
+                crate::website_rules::test_website_settings(&rules,&target,enabled)?
             } else {
-                crate::website_rules::validate_website_rules(&rules)?;
+                crate::website_rules::validate_website_settings(&rules,enabled)?;
                 json!({"valid":true})
             }
         }
@@ -989,7 +1001,7 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             changed = false;
             let rev = active_item(&tx, &item_id)?;
             let mut details = details_for(&tx, &item_id)?;
-            if details.uris.is_empty() {
+            if details.website_matching_enabled.is_none() && details.uris.is_empty() {
                 let origin: Option<String> = tx.query_row("SELECT origin FROM login_credentials WHERE item_id=?1", [&item_id], |row| row.get(0)).optional()?;
                 if let Some(uri) = origin.filter(|uri| !uri.trim().is_empty()) {
                     details.uris.push(UriRule { id: id(), uri, match_mode: "exact_origin".into() });
@@ -1022,11 +1034,12 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             group_id,
         } => {
             check_revision(&active_item(&tx, &item_id)?, &expected_revision)?;
-            crate::website_rules::validate_website_rules(&details.uris)?;
             crate::website_rules::validate_linked_mfas(&tx, &details.linked_mfa_ids)?;
             // 填充范围与 MFA 关联只能在对应编辑器修改。资料里不再保存任意记录关联。
             let stored = details_for(&tx, &item_id)?;
             details.uris = stored.uris;
+            details.website_matching_enabled = stored.website_matching_enabled;
+            crate::website_rules::validate_website_settings(&details.uris, details.website_matching_enabled.unwrap_or(true))?;
             details.linked_mfa_ids = stored.linked_mfa_ids;
             details.related_item_ids.clear();
             let kind: String = tx.query_row("SELECT kind FROM items WHERE id=?1", [&item_id], |r| r.get(0))?;
@@ -1199,6 +1212,7 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             account,
             secret,
             website_rules,
+            website_matching_enabled,
             resolve_pending_rules,
             group_id,
         } => {
@@ -1209,10 +1223,11 @@ fn manage_local(conn: &Connection, action: VaultAction) -> Result<Value> {
             let issuer = if issuer.trim().is_empty() { parsed.issuer } else { issuer.trim().into() };
             let account = if account.trim().is_empty() { parsed.account } else { account.trim().into() };
             let mut details = details_for(&tx, &item)?;
-            if let Some(rules) = website_rules {
-                crate::website_rules::validate_website_rules(&rules)?;
-                details.uris = rules;
+            if let Some(enabled) = website_matching_enabled {
+                details.website_matching_enabled = Some(enabled);
             }
+            if let Some(rules) = website_rules { details.uris = rules; }
+            crate::website_rules::validate_website_settings(&details.uris, details.website_matching_enabled.unwrap_or(true))?;
             if resolve_pending_rules { details.pending_mfa_uris.clear(); }
             details.otp_extra_parameters = parsed.extra_parameters;
             tx.execute("UPDATE items SET details_json=?1 WHERE id=?2",params![encode(&details)?,item])?;

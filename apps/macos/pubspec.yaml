@@ -1,7 +1,7 @@
 name: credpivot_macos
 description: CredPivot offline-first credential manager for macOS and Android
 publish_to: "none"
-version: 0.1.14+133
+version: 0.1.14+137
 
 environment:
   sdk: ">=3.3.0 <4.0.0"

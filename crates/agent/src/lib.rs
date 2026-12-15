@@ -24,6 +24,8 @@ pub mod git_ssh;
 mod ssh_auth_log;
 mod ssh_session;
 mod terminal_connect;
+#[cfg(target_os = "macos")]
+pub mod ssh_broker;
 mod vault_session;
 mod vault_bundle;
 mod ovb_rehearsal;

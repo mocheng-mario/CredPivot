@@ -252,6 +252,7 @@ fn map_extension_to_agent(
             linked_totp_id: None,
             group_id: None,
             website_rules: None,
+            website_matching_enabled: None,
             linked_mfa_ids: None,
             linked_ssh_key_ids: None,
             linked_passkey_ids: None,

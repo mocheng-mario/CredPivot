@@ -134,6 +134,20 @@ pub(crate) fn authenticate_peer_token(
     }
 }
 
+/// The broker client validates the App that actually sent this Mach reply.
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_ssh_broker_app(audit: &[u8;32]) -> Result<()> {
+    let team=macos_signed_process::own_team_identifier()
+        .ok_or_else(||AgentError::PeerDenied("SSH connection helper requires the App signing identity".into()))?;
+    let id=if crate::MACOS_DEBUG_BUILD {"com.credpivot.macos.debug"} else {"com.credpivot.macos"};
+    let requirement=format!("anchor apple generic and identifier \"{id}\" and certificate leaf[subject.OU] = \"{team}\"");
+    if u32::from_ne_bytes(audit[4..8].try_into().unwrap())!=unsafe {libc::geteuid()}
+        || !macos_signed_process::matches_audit(audit,&requirement) {
+        return Err(AgentError::PeerDenied("SSH broker App identity mismatch".into()));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn signature_checks_skipped(cfg: &PeerAuthConfig) -> bool {
     cfg!(debug_assertions) && cfg.dev_skip_peer_check

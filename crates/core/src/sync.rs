@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 
 const FORMAT: &str = "credpivot-sync";
 const PRF_VERSION: u32 = 3;
+const WEBSITE_MATCHING_VERSION: u32 = 4;
+const MAX_VERSION: u32 = WEBSITE_MATCHING_VERSION;
 pub const MAX_SYNC_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +157,18 @@ pub struct Record {
 pub struct Document {
     pub records: BTreeMap<String, Record>,
     pub tombstones: BTreeMap<String, i64>,
+}
+
+fn has_website_matching_state(document: &Document) -> bool {
+    document.records.values().filter_map(|record| record.tables.get("items")).flatten()
+        .filter_map(|row| row["details_json"].as_str())
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        .any(|details| details.get("website_matching_enabled").is_some())
+}
+
+fn document_version(document: &Document) -> u32 {
+    if has_website_matching_state(document) { WEBSITE_MATCHING_VERSION }
+    else if has_prf_keys(document) { PRF_VERSION } else { 2 }
 }
 
 fn has_prf_keys(document: &Document) -> bool {
@@ -863,7 +877,7 @@ fn changed_fields(a: Option<&Record>, b: Option<&Record>) -> Vec<String> {
                                         let mut known = false;
                                         // 只返回固定字段名，备注、自定义字段及 MFA 参数的实际值不进入预览。
                                         for field in ["notes", "tags", "favorite", "category", "custom_fields", "related_item_ids",
-                                            "uris", "linked_mfa_ids", "history_limit", "reminder_days", "mfa_state",
+                                            "uris", "website_matching_enabled", "linked_mfa_ids", "history_limit", "reminder_days", "mfa_state",
                                             "ssh_sign_policy", "pending_mfa_uris", "otp_extra_parameters"] {
                                             if a.get(field) != b.get(field) {
                                                 fields.insert(format!("{table}.details_json.{field}"));
@@ -1177,7 +1191,7 @@ pub fn verify_history_heads(conn: &Connection, vmk: &[u8; 32], location: &str, h
 }
 
 pub fn validate_head(head: &Head) -> Result<()> {
-    if !(1..=PRF_VERSION).contains(&head.version) {
+    if !(1..=MAX_VERSION).contains(&head.version) {
         return Err(CoreError::format("sync.errors.clientUpgrade"));
     }
     if head.format != FORMAT
@@ -1323,6 +1337,7 @@ fn decode_remote(
         || config.vault_id != head.vault_id
         || config.vault_id != header.vault_id.to_string()
         || (envelope.version < PRF_VERSION && has_prf_keys(&envelope.document))
+        || (envelope.version < WEBSITE_MATCHING_VERSION && has_website_matching_state(&envelope.document))
     {
         return Err(invalid());
     }
@@ -1982,8 +1997,8 @@ impl Plan {
         };
         let mut document = self.result.clone();
         normalize_legacy_ssh_details(&mut document)?;
-        // 只有包含 PRF 密钥的快照才需要阻止旧客户端读取或覆盖。
-        let version = if has_prf_keys(&document) { PRF_VERSION } else { 2 };
+        // Feature-version gates prevent older clients from reading or overwriting state they cannot honor.
+        let version = document_version(&document);
         let envelope = Envelope {
             format: FORMAT.into(),
             version,
@@ -2264,7 +2279,7 @@ pub fn validate_document(doc: &Document) -> Result<()> {
                         }.map_err(|_| CoreError::format("sync.errors.invalidDetails"))?;
                         crate::ssh_git::normalize_rules(&details.ssh_git_rules)?;
                         if let Some(identity) = details.ssh_git_identity { identity.normalized()?; }
-                        crate::website_rules::validate_website_rules(&details.uris)
+                        crate::website_rules::validate_website_settings(&details.uris, details.website_matching_enabled.unwrap_or(true))
                             .map_err(|_| CoreError::format("sync.errors.invalidWebsiteRules"))?;
                     }
                     if table == "totp_credentials" {
@@ -2663,10 +2678,11 @@ pub(crate) fn unpack_sync_snapshot(
 ) -> Result<()> {
     let envelope: Envelope = serde_json::from_slice(plain).map_err(|_| invalid())?;
     if envelope.format != FORMAT
-        || !(1..=PRF_VERSION).contains(&envelope.version)
+        || !(1..=MAX_VERSION).contains(&envelope.version)
         || envelope.schema_version != crate::SCHEMA_USER_VERSION
         || !valid_host_name(&envelope.host_name)
         || (envelope.version < PRF_VERSION && has_prf_keys(&envelope.document))
+        || (envelope.version < WEBSITE_MATCHING_VERSION && has_website_matching_state(&envelope.document))
     {
         return Err(invalid());
     }

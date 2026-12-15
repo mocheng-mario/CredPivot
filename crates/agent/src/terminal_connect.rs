@@ -5,6 +5,10 @@ use tokio::sync::oneshot;
 
 const REQUEST_TTL: Duration = Duration::from_secs(120);
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "terminal_connect_tests.rs"]
+mod tests;
+
 #[derive(Debug)]
 pub(crate) struct PendingConnection {
     vault_id: String,
@@ -22,6 +26,7 @@ struct Target {
     user: String,
     login_id: String,
     totp_id: Option<String>,
+    mfa_selection_required: bool,
     ssh_key_id: Option<String>,
     partition_id: String,
     connection_revision: String,
@@ -31,6 +36,7 @@ impl Target {
     fn matches(&self, current: &Self) -> bool {
         self.host == current.host && self.port == current.port && self.user == current.user
             && self.login_id == current.login_id && self.totp_id == current.totp_id
+            && self.mfa_selection_required == current.mfa_selection_required
             && self.ssh_key_id == current.ssh_key_id && self.partition_id == current.partition_id
             && self.connection_revision == current.connection_revision
     }
@@ -44,21 +50,12 @@ pub(crate) struct SessionSource {
 }
 
 impl SessionSource {
-    pub(crate) fn identity_file(&self, vault: &VaultSession) -> std::result::Result<Option<std::path::PathBuf>, String> {
-        identity_file(vault, self.target.ssh_key_id.as_deref())
-    }
-
-    pub(crate) fn from_request(
-        vault: &VaultSession, connection_id: &str, host: &str, port: u16, user: &str,
-        login_id: &str, totp_id: Option<&str>,
-    ) -> std::result::Result<Self, String> {
-        let current = target(vault, connection_id)?;
-        if current.host != host.trim() || current.port != port || current.user.trim() != user.trim()
-            || current.login_id != login_id.trim() || current.totp_id.as_deref() != totp_id
-        { return Err("连接配置已变化，请重新发起连接".into()); }
-        let vault_id = credpivot_core::read_vault_json(&vault.vault_dir)
-            .map_err(|_| "无法读取当前保险库标识")?.vault_id;
-        Ok(Self { vault_id, connection_id: connection_id.into(), target: current })
+    pub(crate) fn missing_mfa_message(&self) -> &'static str {
+        if self.target.mfa_selection_required {
+            "关联账户有多个 MFA，请在服务器连接中明确选择后重新连接"
+        } else {
+            "本次连接没有配置 MFA，请在关联账户或服务器连接中配置后重试"
+        }
     }
 
     pub(crate) fn validate(&self, vault: &VaultSession) -> std::result::Result<(), String> {
@@ -99,7 +96,17 @@ fn target(vault: &VaultSession, id: &str) -> std::result::Result<Target, String>
             [&login_id, &row.item_id], |r| r.get(0),
         ).map_err(|_| "关联账户已不可用")?
     };
-    let totp_id = row.linked_totp_id.filter(|id| !id.is_empty());
+    let mut totp_id = row.linked_totp_id.filter(|id| !id.is_empty());
+    let mut mfa_selection_required = false;
+    if totp_id.is_none() && !login_id.is_empty() {
+        let ids = crate::ssh_session::account_mfa_ids(vault, &login_id).map_err(|e| e.to_string())?;
+        match ids.as_slice() {
+            [] => {},
+            [id] => totp_id = Some(id.clone()),
+            _ => mfa_selection_required = true,
+        }
+    }
+    // 显式选择和唯一继承均校验所属账户、分区与存活状态，然后冻结进授权目标。
     if let Some(totp_id) = &totp_id {
         let valid = credpivot_core::partitions::server_profile_matches_totp(db.conn(), id, totp_id)
             .map_err(|e| e.to_string())?;
@@ -139,7 +146,7 @@ fn target(vault: &VaultSession, id: &str) -> std::result::Result<Target, String>
         || user.chars().any(|c| c.is_control())
     { return Err("连接的主机、端口或用户名无效，请在 App 中重新配置".into()); }
     Ok(Target { label: row.label, host: row.host, port: row.port, user,
-        login_id, totp_id, ssh_key_id, partition_id, connection_revision: row.current_revision })
+        login_id, totp_id, mfa_selection_required, ssh_key_id, partition_id, connection_revision: row.current_revision })
 }
 
 fn identity_file(vault: &VaultSession, key_id: Option<&str>) -> std::result::Result<Option<std::path::PathBuf>, String> {
@@ -218,7 +225,7 @@ pub(crate) async fn resolve(st: &mut IpcState, id: &str, approved: bool) -> Agen
         let identity_file = identity_file(&vault, current.ssh_key_id.as_deref())?;
         let session_id = crate::ssh_session::prepare_session(&mut st.pending_ssh_sessions,
             &current.host, current.port, &current.user, &current.login_id, current.totp_id.clone(), "");
-        // 服务器连接只使用明确选中的 MFA，不继承账户上的其他验证器。
+        // 显式/唯一继承的 MFA 已在授权前固定；取码时不能再动态选择其他验证器。
         if let Some(grant) = st.pending_ssh_sessions.get_mut(&session_id) {
             grant.allow_account_mfa_fallback = false;
             grant.connection_source = Some(SessionSource {
@@ -236,17 +243,21 @@ pub(crate) async fn resolve(st: &mut IpcState, id: &str, approved: bool) -> Agen
     AgentResponse::ok(json!({"resolved": true}))
 }
 
-#[cfg(not(target_os = "android"))]
-pub(crate) async fn serve(
-    stream: &mut tokio::net::UnixStream,
+#[cfg(target_os = "macos")]
+pub(crate) async fn authorize(
     state: std::sync::Arc<tokio::sync::Mutex<IpcState>>,
     vault_id: &str,
     connection_id: &str,
-) -> crate::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let vault = state.lock().await.vault.clone();
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+) -> AgentResponse {
+    crate::session_guard::expire_idle_session(&state).await;
+    let vault = {
+        let st = state.lock().await;
+        if st.shutting_down { return AgentResponse::err("shutting_down", "App 正在退出，请重新连接"); }
+        st.vault.clone()
+    };
     let id = uuid::Uuid::new_v4().to_string();
-    let (reply, receiver) = oneshot::channel();
+    let (reply, mut receiver) = oneshot::channel();
     {
         let mut vault = vault.lock().await;
         vault.terminal_connections.retain(|_, request| request.created.elapsed() < REQUEST_TTL && !request.reply.is_closed());
@@ -257,24 +268,27 @@ pub(crate) async fn serve(
         } else if vault.terminal_connections.len() >= 8 { Some("待确认连接过多，请稍后重试") } else { None };
         if let Some(message) = error {
             drop(vault);
-            return crate::ipc::write_ipc_response(stream, AgentResponse::err("terminal_connect", message)).await;
+            return AgentResponse::err("terminal_connect", message);
         }
         vault.terminal_connections.insert(id.clone(), PendingConnection {
             vault_id: vault_id.into(), connection_id: connection_id.into(), created: Instant::now(), target: None, reply,
         });
     }
-    let mut closed = [0];
-    let result = tokio::select! {
-        reply = tokio::time::timeout(REQUEST_TTL, receiver) => reply.ok().and_then(|reply| reply.ok())
+    let result = if *cancelled.borrow() {Err("终端连接已断开".into())} else {tokio::select! {
+        biased;
+        _ = cancelled.changed() => Err("终端连接已断开".into()),
+        reply = tokio::time::timeout(REQUEST_TTL, &mut receiver) => reply.ok().and_then(|reply| reply.ok())
             .unwrap_or_else(|| Err("终端连接已取消或超时".into())),
-        _ = stream.read(&mut closed) => Err("终端连接已断开".into()),
-    };
+    }};
+    // Close before awaiting any lock: a concurrent approval must either be drained
+    // below, or fail its oneshot send and remove the newly created grant itself.
+    receiver.close();
+    let abandoned = if result.is_err() { receiver.try_recv().ok().and_then(Result::ok) } else { None };
     vault.lock().await.terminal_connections.remove(&id);
-    let session_id = result.as_ref().ok().and_then(|value| value["session_id"].as_str()).map(str::to_owned);
-    let response = match result { Ok(payload) => AgentResponse::ok(payload), Err(message) => AgentResponse::err("terminal_connect", message) };
-    let written = crate::ipc::write_ipc_response(stream, response).await;
-    if written.is_err() {
-        if let Some(id) = session_id { state.lock().await.pending_ssh_sessions.remove(&id); }
+    if let Some(payload) = abandoned {
+        if let Some(session_id) = payload["session_id"].as_str() {
+            state.lock().await.pending_ssh_sessions.remove(session_id);
+        }
     }
-    written
+    match result { Ok(payload) => AgentResponse::ok(payload), Err(message) => AgentResponse::err("terminal_connect", message) }
 }

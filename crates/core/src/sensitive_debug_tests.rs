@@ -54,6 +54,7 @@ fn credential_records_never_debug_print_passwords_keys_or_codes() {
             secret_base32: "synthetic-secret".into(),
             otpauth_uri: "otpauth://totp/synthetic".into(),
             website_rules: vec![],
+            website_matching_enabled: true,
             pending_website_rules: vec![],
             current_revision: "revision".into(),
         },

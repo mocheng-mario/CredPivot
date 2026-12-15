@@ -28,6 +28,9 @@ tempfile = "3"
 # AWS history proof: independent, read-only HTTPS with public roots on both platforms.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 

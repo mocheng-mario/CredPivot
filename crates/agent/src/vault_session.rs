@@ -802,6 +802,7 @@ impl VaultSession {
         linked_mfa_ids: Option<&[String]>,
         linked_ssh_key_ids: Option<&[String]>,
         linked_passkey_ids: Option<&[String]>,
+        website_matching_enabled: Option<bool>,
     ) -> Result<credpivot_core::LoginListRow> {
         let db = self
             .db
@@ -821,6 +822,7 @@ impl VaultSession {
             linked_mfa_ids,
             linked_ssh_key_ids,
             linked_passkey_ids,
+            website_matching_enabled,
         )
             .map_err(|e| match e {
                 credpivot_core::CoreError::Conflict => AgentError::Vault("revision conflict".into()),

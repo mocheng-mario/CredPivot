@@ -434,6 +434,7 @@ pub fn import_with_choices_in_partition(
         if updating {
             // 源导出不包含 CredPivot 策略和多对多关联，更新源字段时不能抹掉这些本地设置。
             let previous = crate::credential_management::details_for(&tx, &item)?;
+            d.website_matching_enabled = previous.website_matching_enabled;
             d.tags = previous.tags;
             d.category = previous.category;
             d.history_limit = previous.history_limit;
@@ -548,7 +549,7 @@ pub fn import_with_choices_in_partition(
                             }
                         }
                         if mfa_details.uris.len() != old_rule_count {
-                            crate::website_rules::save_login_website_rules(&tx,&mfa_item,&mfa_details.uris)?;
+                            crate::website_rules::save_login_website_settings(&tx,&mfa_item,Some(&mfa_details.uris),mfa_details.website_matching_enabled)?;
                             let mfa_revision = new_revision();
                             tx.execute("UPDATE items SET current_revision=?1,updated_at_ms=?2 WHERE id=?3",params![mfa_revision,ts,mfa_item])?;
                             tx.execute("UPDATE totp_credentials SET current_revision=?1,updated_at_ms=?2 WHERE id=?3",params![mfa_revision,ts,tid])?;

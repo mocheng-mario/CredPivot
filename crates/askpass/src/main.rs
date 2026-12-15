@@ -1,57 +1,6 @@
-use credpivot_agent::{agent_socket_path, call_agent, diagnostics, AgentRequest, AgentResponse};
-use std::env;
-use std::io::{self, Write};
-use std::process;
-
+// Kept as a fail-closed compatibility stub for old installations and packaging.
+// Bearer-session retrieval must not be resurrected through this executable.
 fn main() {
-    if run().is_err() {
-        diagnostics::error("askpass", "secret request failed");
-        eprintln!("credpivot-askpass: secret request failed");
-        process::exit(1);
-    }
-}
-
-fn run() -> Result<(), String> {
-    let session_id = env::var("CREDPIVOT_SESSION_ID")
-        .map_err(|_| "CREDPIVOT_SESSION_ID not set")?;
-    if session_id.trim().is_empty() {
-        return Err("CREDPIVOT_SESSION_ID is empty".into());
-    }
-    let prompt = env::var("SSH_ASKPASS_PROMPT")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::args().nth(1))
-        .unwrap_or_default();
-
-    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let force_kind = env::var("CREDPIVOT_FORCE_KIND")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let resp = rt
-        .block_on(call_agent(
-            &agent_socket_path(),
-            AgentRequest::SshAskpass {
-                session_id,
-                prompt,
-                force_kind,
-            },
-        ))
-        .map_err(|e| e.to_string())?;
-
-    match resp {
-        AgentResponse::Ok { payload, .. } => {
-            let secret = payload
-                .get("secret")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if secret.is_empty() {
-                return Err("agent returned empty secret".into());
-            }
-            let mut out = io::stdout().lock();
-            out.write_all(secret.as_bytes())
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        }
-        AgentResponse::Err { message, .. } => Err(message),
-    }
+    eprintln!("CredPivot: 旧版 askpass 取密入口已停用，请从新版 App 发起连接或重新复制终端连接命令。");
+    std::process::exit(1);
 }

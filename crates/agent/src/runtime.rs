@@ -23,6 +23,8 @@ pub struct AgentRuntime {
     ssh_task: JoinHandle<()>,
     #[cfg(not(target_os = "android"))]
     ssh_auth_log_task: JoinHandle<()>,
+    #[cfg(target_os = "macos")]
+    ssh_broker: Option<crate::ssh_broker::Server>,
     restore_task: JoinHandle<()>,
     idle_task: JoinHandle<()>,
 }
@@ -98,6 +100,12 @@ impl AgentRuntime {
         load_extension_gate_into_state(&mut ipc_state);
         let state = Arc::new(Mutex::new(ipc_state));
 
+        #[cfg(target_os = "macos")]
+        let ssh_broker = match crate::ssh_broker::Server::start(state.clone()) {
+            Ok(server) => Some(server),
+            Err(_) => {crate::diagnostics::error("ssh", "secure connection channel unavailable; automatic login disabled"); None}
+        };
+
         #[cfg(not(target_os = "android"))]
         let (ipc_task, ssh_task) = {
             let ipc_state = state.clone();
@@ -167,6 +175,8 @@ impl AgentRuntime {
             ssh_task,
             #[cfg(not(target_os = "android"))]
             ssh_auth_log_task,
+            #[cfg(target_os = "macos")]
+            ssh_broker,
             restore_task,
             idle_task,
         })
@@ -187,6 +197,8 @@ impl AgentRuntime {
             self.ssh_auth_log_task.abort();
             let _ = tokio::join!(self.ipc_task, self.ssh_task, self.ssh_auth_log_task);
         }
+        #[cfg(target_os = "macos")]
+        drop(self.ssh_broker);
         self.restore_task.abort();
         self.idle_task.abort();
         let _ = tokio::join!(self.restore_task, self.idle_task);

@@ -8,10 +8,10 @@ Map<String, dynamic> newWebsiteRule([String uri = '']) => {
   'uri': uri, 'match_mode': 'exact_origin',
 };
 
-Future<String?> websiteRulesError(List<Map<String, dynamic>> rules, {bool allowEmpty = false}) async {
-  if (rules.isEmpty && !allowEmpty) return tr('websiteRules.websiteRulesError.text');
+Future<String?> websiteRulesError(List<Map<String, dynamic>> rules, {bool matchingEnabled = true}) async {
   try {
-    await AgentBridge.manage({'action': 'website_rules_test', 'rules': rules});
+    // A distinct action also makes older agents reject, rather than ignore, the switch.
+    await AgentBridge.manage({'action': 'website_settings_test', 'rules': rules, 'website_matching_enabled': matchingEnabled});
     return null;
   } on AgentException catch (e) {
     return e.message;
@@ -20,8 +20,13 @@ Future<String?> websiteRulesError(List<Map<String, dynamic>> rules, {bool allowE
 
 /// 编辑与测试共用 Agent 的匹配器，不在 Dart 中另写一套正则规则。
 class WebsiteRulesEditor extends StatefulWidget {
-  const WebsiteRulesEditor({super.key, required this.rules, this.enabled = true, this.onChanged, this.onRemove});
+  const WebsiteRulesEditor({super.key, required this.rules, required this.matchingEnabled,
+    required this.onMatchingChanged, this.enabled = true, this.onChanged, this.onRemove,
+    this.emptyMessageKey = 'websiteRules.emptyLogin'});
   final List<Map<String, dynamic>> rules;
+  final bool matchingEnabled;
+  final ValueChanged<bool> onMatchingChanged;
+  final String emptyMessageKey;
   final bool enabled;
   final VoidCallback? onChanged;
   final Future<bool> Function(String)? onRemove;
@@ -52,6 +57,45 @@ class _WebsiteRulesEditorState extends State<WebsiteRulesEditor> {
     widget.onChanged?.call();
   }
 
+  bool isActive(Map<String, dynamic> rule) =>
+      rule['match_mode'] != 'never' && modes.containsKey(rule['match_mode']);
+
+  String? restorableMode(Map<String, dynamic> rule) {
+    final mode = rule['match_mode']?.toString() ?? '';
+    if (!mode.startsWith('inactive_')) return null;
+    final original = mode.substring('inactive_'.length);
+    return original != 'never' && modes.containsKey(original) ? original : null;
+  }
+
+  String editingMode(Map<String, dynamic> rule) =>
+      restorableMode(rule) ?? rule['match_mode']?.toString() ?? '';
+
+  String inactiveLabel(Map<String, dynamic> rule) {
+    final original = restorableMode(rule);
+    return original == null ? tr('websiteRules.build.text.item3')
+        : tr('websiteRules.pausedMode', args: {'mode': tr(modes[original]!)});
+  }
+
+  void pauseRule(Map<String, dynamic> rule) {
+    if (isActive(rule)) rule['match_mode'] = 'inactive_${rule['match_mode']}';
+  }
+
+  @override
+  void didUpdateWidget(covariant WebsiteRulesEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.matchingEnabled != widget.matchingEnabled || !identical(oldWidget.rules, widget.rules)) {
+      revision++;
+      result = null;
+      error = '';
+    }
+  }
+
+  void changeMatching(bool value) {
+    if (!widget.enabled) return;
+    widget.onMatchingChanged(value);
+    changed();
+  }
+
   Future<void> test() async {
     if (testing || target.text.trim().isEmpty) return;
     final version = revision;
@@ -59,7 +103,8 @@ class _WebsiteRulesEditorState extends State<WebsiteRulesEditor> {
     final rules = widget.rules.map((rule) => Map<String, dynamic>.from(rule)).toList();
     setState(() { testing = true; result = null; error = ''; });
     try {
-      final response = await AgentBridge.manage({'action': 'website_rules_test', 'rules': rules, 'target': target.text.trim()});
+      final response = await AgentBridge.manage({'action': 'website_settings_test', 'rules': rules,
+        'website_matching_enabled': widget.matchingEnabled, 'target': target.text.trim()});
       if (mounted && version == revision) setState(() => result = response);
     } on AgentException catch (e) {
       if (mounted && version == revision) setState(() => error = e.message);
@@ -75,8 +120,17 @@ class _WebsiteRulesEditorState extends State<WebsiteRulesEditor> {
     final checks = (result?['results'] as List? ?? []).cast<Map>();
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
       LText('websiteRules.title', style: Theme.of(context).textTheme.titleMedium),
-      const SizedBox(height: 6),
+      SwitchListTile(
+        key: const ValueKey('website-matching-enabled'),
+        contentPadding: EdgeInsets.zero,
+        title: const LText('websiteRules.enabled'),
+        value: widget.matchingEnabled,
+        onChanged: widget.enabled ? changeMatching : null,
+      ),
       const LText('websiteRules.build.text', style: TextStyle(fontSize: 12)),
+      const SizedBox(height: 6),
+      LText(!widget.matchingEnabled ? 'websiteRules.disabledHelp' : widget.rules.isEmpty
+          ? widget.emptyMessageKey : 'websiteRules.enabledHelp', style: TextStyle(fontSize: 12, color: AppColors.muted)),
       const SizedBox(height: 12),
       for (var index = 0; index < widget.rules.length; index++) ...[
         Container(
@@ -92,10 +146,21 @@ class _WebsiteRulesEditorState extends State<WebsiteRulesEditor> {
                 value: widget.rules[index]['match_mode']?.toString() ?? 'exact_origin',
                 decoration: InputDecoration(),
                 items: [
-                  for (final entry in modes.entries) DropdownMenuItem(value: entry.key, child: LText(entry.value)),
-                  if (!modes.containsKey(widget.rules[index]['match_mode'])) DropdownMenuItem(value: widget.rules[index]['match_mode']?.toString() ?? '', child: const LText('websiteRules.build.text.item3')),
+                  for (final entry in modes.entries)
+                    if (entry.key != 'never' || restorableMode(widget.rules[index]) == null)
+                      DropdownMenuItem(value: entry.key, child: LText(entry.value)),
+                  if (!modes.containsKey(widget.rules[index]['match_mode'])) DropdownMenuItem(value: widget.rules[index]['match_mode']?.toString() ?? '', child: Text(inactiveLabel(widget.rules[index]), overflow: TextOverflow.ellipsis)),
                 ],
-                onChanged: !widget.enabled ? null : (value) { widget.rules[index]['match_mode'] = value; changed(); },
+                onChanged: !widget.enabled ? null : (value) {
+                  if (value == null) return;
+                  final rule = widget.rules[index];
+                  if (value == 'never' && (isActive(rule) || restorableMode(rule) != null)) {
+                    pauseRule(rule);
+                  } else {
+                    rule['match_mode'] = value;
+                  }
+                  changed();
+                },
               ))),
               IconButton(tooltip: tr('websiteRules.build.text.item4'), onPressed: !widget.enabled ? null : () async {
                 final rule = widget.rules[index];
@@ -104,11 +169,19 @@ class _WebsiteRulesEditorState extends State<WebsiteRulesEditor> {
                 widget.rules.remove(rule); changed();
               }, icon: const Icon(Icons.close)),
             ]),
+            if (restorableMode(widget.rules[index]) != null) Align(alignment: Alignment.centerLeft, child: TextButton.icon(
+              key: ValueKey('restore-website-rule-${widget.rules[index]['id']}'),
+              onPressed: !widget.enabled ? null : () {
+                widget.rules[index]['match_mode'] = restorableMode(widget.rules[index])!;
+                changed();
+              },
+              icon: const Icon(Icons.play_circle_outline), label: const LText('websiteRules.restore'),
+            )),
             const SizedBox(height: 12),
-            AppFieldRow(label: tr(widget.rules[index]['match_mode'] == 'regex' ? tr('websiteRules.modes.regex') : tr('websiteRules.fields.address')), help: widget.rules[index]['match_mode'] == 'regex' ? tr('websiteRules.build.text.item5') : widget.rules[index]['match_mode'] == 'wildcard' ? tr('websiteRules.build.text.item6') : widget.rules[index]['match_mode'] == 'exact_origin' || widget.rules[index]['match_mode'] == 'bitwarden_default' ? tr('websiteRules.build.text.item7') : null, child: TextFormField(
+            AppFieldRow(label: tr(editingMode(widget.rules[index]) == 'regex' ? 'websiteRules.modes.regex' : 'websiteRules.fields.address'), help: editingMode(widget.rules[index]) == 'regex' ? tr('websiteRules.build.text.item5') : editingMode(widget.rules[index]) == 'wildcard' ? tr('websiteRules.build.text.item6') : editingMode(widget.rules[index]) == 'exact_origin' || editingMode(widget.rules[index]) == 'bitwarden_default' ? tr('websiteRules.build.text.item7') : null, child: TextFormField(
               enabled: widget.enabled,
               initialValue: widget.rules[index]['uri']?.toString() ?? '',
-              decoration: InputDecoration(hintText: widget.rules[index]['match_mode'] == 'regex' ? r'https://(login|sso)\.example\.com' : widget.rules[index]['match_mode'] == 'wildcard' ? 'https://*.example.com' : 'https://example.com'),
+              decoration: InputDecoration(hintText: editingMode(widget.rules[index]) == 'regex' ? r'https://(login|sso)\.example\.com' : editingMode(widget.rules[index]) == 'wildcard' ? 'https://*.example.com' : 'https://example.com'),
               onChanged: (value) { widget.rules[index]['uri'] = value; changed(); },
             )),
             if (index < checks.length) Padding(padding: const EdgeInsets.only(top: 8), child: LText(

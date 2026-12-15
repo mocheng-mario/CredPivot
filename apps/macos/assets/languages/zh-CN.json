@@ -7576,8 +7576,8 @@
       ]
     },
     "server.copyMfa.text": {
-      "source": "请在登录密码或本服务器上关联 MFA",
-      "translation": "请在登录密码或本服务器上关联 MFA",
+      "source": "此连接没有可用的 MFA。请检查账号关联；若账号有多个 MFA，请在连接中明确选择。",
+      "translation": "此连接没有可用的 MFA。请检查账号关联；若账号有多个 MFA，请在连接中明确选择。",
       "description": "server: copyMfa; text.",
       "placeholders": {},
       "locations": [
@@ -7848,9 +7848,23 @@
         "server_login_page.dart"
       ]
     },
+    "server.mfa.inherit": {
+      "source": "自动继承账号 MFA",
+      "translation": "自动继承账号 MFA",
+      "description": "服务器未指定 MFA 时继承关联账户的唯一验证器，不表示停用。",
+      "placeholders": {},
+      "locations": ["server_login_page.dart"]
+    },
+    "server.mfa.standaloneHelp": {
+      "source": "未关联账户时不会自动选择 MFA；如需验证码，请在此明确选择。",
+      "translation": "未关联账户时不会自动选择 MFA；如需验证码，请在此明确选择。",
+      "description": "独立服务器连接没有账号可供继承。",
+      "placeholders": {},
+      "locations": ["server_login_page.dart"]
+    },
     "server.save.text.item12": {
-      "source": "留空则一键连接使用「关联登录」上的 MFA；此处若选择则覆盖登录",
-      "translation": "留空则一键连接使用「关联登录」上的 MFA；此处若选择则覆盖登录",
+      "source": "留空将继承关联账户的唯一 MFA；若账户有多个 MFA，需在此明确选择。此处的选择优先。",
+      "translation": "留空将继承关联账户的唯一 MFA；若账户有多个 MFA，需在此明确选择。此处的选择优先。",
       "description": "server: save; text.",
       "placeholders": {},
       "locations": [
@@ -11820,14 +11834,54 @@
         "website_rules_editor.dart"
       ]
     },
-    "websiteRules.websiteRulesError.text": {
-      "source": "请至少添加一条网站规则；如需停止填充，可将规则设为停用。",
-      "translation": "请至少添加一条网站规则；如需停止填充，可将规则设为停用。",
-      "description": "websiteRules: websiteRulesError; text.",
+    "websiteRules.enabled": {
+      "source": "启用网站匹配",
+      "translation": "启用网站匹配",
+      "description": "独立的网站匹配开关，不增删或改写规则。",
       "placeholders": {},
-      "locations": [
-        "website_rules_editor.dart"
-      ]
+      "locations": ["website_rules_editor.dart"]
+    },
+    "websiteRules.restore": {
+      "source": "恢复原匹配方式",
+      "translation": "恢复原匹配方式",
+      "description": "恢复这一条已停用规则原先的匹配方式，其他规则不变。",
+      "placeholders": {},
+      "locations": ["website_rules_editor.dart"]
+    },
+    "websiteRules.pausedMode": {
+      "source": "已停用：{mode}",
+      "translation": "已停用：{mode}",
+      "description": "显示已停用规则原先的匹配方式。",
+      "placeholders": {"mode": {"description": "原匹配方式的本地化名称。"}},
+      "locations": ["website_rules_editor.dart"]
+    },
+    "websiteRules.enabledHelp": {
+      "source": "按下方规则匹配网站；逐条停用或不支持的模式不会自动恢复。开关不改写规则，保存后生效。",
+      "translation": "按下方规则匹配网站；逐条停用或不支持的模式不会自动恢复。开关不改写规则，保存后生效。",
+      "description": "区分独立开关与旧数据的逐条停用状态。",
+      "placeholders": {},
+      "locations": ["website_rules_editor.dart"]
+    },
+    "websiteRules.disabledHelp": {
+      "source": "网页匹配已关闭，网站、匹配方式和关联保持不变，不影响 SSH 和手动使用；保存后生效。",
+      "translation": "网页匹配已关闭，网站、匹配方式和关联保持不变，不影响 SSH 和手动使用；保存后生效。",
+      "description": "关闭网页使用但保留规则数据和服务器关联。",
+      "placeholders": {},
+      "locations": ["website_rules_editor.dart"]
+    },
+    "websiteRules.emptyLogin": {
+      "source": "未配置网站规则，不参与网页匹配。可以直接保存，用于 SSH 等不需要网站的账号。",
+      "translation": "未配置网站规则，不参与网页匹配。可以直接保存，用于 SSH 等不需要网站的账号。",
+      "description": "空登录规则可保存，不生成占位数据。",
+      "placeholders": {},
+      "locations": ["website_rules_editor.dart"]
+    },
+    "websiteRules.emptyMfa": {
+      "source": "未配置网站规则，仅在浏览器选中关联账号后提供验证码。关闭开关可禁止浏览器使用，不影响 SSH 和手动取码。",
+      "translation": "未配置网站规则，仅在浏览器选中关联账号后提供验证码。关闭开关可禁止浏览器使用，不影响 SSH 和手动取码。",
+      "description": "明确 MFA 空规则与登录账号空规则的不同语义。",
+      "placeholders": {},
+      "locations": ["website_rules_editor.dart"]
     },
     "navigation.sync.title": {
       "source": "同步",

@@ -223,6 +223,7 @@ fn plan(conn: &Connection) -> Result<Plan> {
                 credpivot_core::VaultAction::WebsiteRulesTest {
                     rules: vec![parsed],
                     target: None,
+                    website_matching_enabled: None,
                 },
             )
             .map_err(|_| "旧网站地址无效，需要在 App 中确认后重试")?;

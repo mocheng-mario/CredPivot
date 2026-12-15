@@ -161,7 +161,7 @@ pub fn insert_login_extended(
     linked_mfa_ids: Option<&[String]>,
     password_active_since_ms: Option<i64>,
 ) -> Result<LoginListRow> {
-    insert_login_extended_in_partition(conn, crate::partitions::PERSONAL, origin, username, password, display_name, connection_host, linked_totp_id, group_id, website_rules, linked_mfa_ids, password_active_since_ms, None, None)
+    insert_login_extended_in_partition(conn, crate::partitions::PERSONAL, origin, username, password, display_name, connection_host, linked_totp_id, group_id, website_rules, linked_mfa_ids, password_active_since_ms, None, None, None)
 }
 
 pub fn insert_login_extended_in_partition(
@@ -179,10 +179,11 @@ pub fn insert_login_extended_in_partition(
     password_active_since_ms: Option<i64>,
     linked_ssh_key_ids: Option<&[String]>,
     linked_passkey_ids: Option<&[String]>,
+    website_matching_enabled: Option<bool>,
 ) -> Result<LoginListRow> {
     insert_login(conn, partition_id, origin, username, password, display_name,
         connection_host, linked_totp_id, group_id, website_rules, linked_mfa_ids,
-        password_active_since_ms, linked_ssh_key_ids, linked_passkey_ids, None)
+        password_active_since_ms, linked_ssh_key_ids, linked_passkey_ids, website_matching_enabled, None)
 }
 
 #[cfg(target_os = "android")]
@@ -197,7 +198,7 @@ pub fn save_system_login(
     group_id: Option<&str>,
 ) -> Result<LoginListRow> {
     insert_login(conn, partition_id, origin, username, password, display_name,
-        "", None, group_id, None, None, None, None, None, Some(request_id))
+        "", None, group_id, None, None, None, None, None, None, Some(request_id))
 }
 
 fn insert_login(
@@ -215,6 +216,7 @@ fn insert_login(
     password_active_since_ms: Option<i64>,
     linked_ssh_key_ids: Option<&[String]>,
     linked_passkey_ids: Option<&[String]>,
+    website_matching_enabled: Option<bool>,
     request_id: Option<Uuid>,
 ) -> Result<LoginListRow> {
     crate::partitions::require(conn, partition_id)?;
@@ -269,7 +271,9 @@ fn insert_login(
         ],
     )
     .map_err(|e| CoreError::format(e.to_string()))?;
-    if let Some(rules) = website_rules { crate::website_rules::save_login_website_rules(&tx, &item_id, rules)?; }
+    if website_rules.is_some() || website_matching_enabled.is_some() {
+        crate::website_rules::save_login_website_settings(&tx, &item_id, website_rules, website_matching_enabled)?;
+    }
     if let Some(ids) = linked_mfa_ids {
         crate::website_rules::save_linked_mfas(&tx, &item_id, ids)?;
     } else if let Some(id) = linked_totp_id {
@@ -302,7 +306,7 @@ pub fn update_login_credential(
     new_password: Option<&str>,
     website_rules: Option<&[crate::UriRule]>,
 ) -> Result<LoginListRow> {
-    update_login_with_mfa(conn, credential_id, expected_revision, origin, username, display_name, connection_host, linked_totp_id, group_id, new_password, website_rules, None, None, None)
+    update_login_with_mfa(conn, credential_id, expected_revision, origin, username, display_name, connection_host, linked_totp_id, group_id, new_password, website_rules, None, None, None, None)
 }
 
 pub(crate) fn update_login_with_mfa(
@@ -320,6 +324,7 @@ pub(crate) fn update_login_with_mfa(
     linked_mfa_ids: Option<&[String]>,
     linked_ssh_key_ids: Option<&[String]>,
     linked_passkey_ids: Option<&[String]>,
+    website_matching_enabled: Option<bool>,
 ) -> Result<LoginListRow> {
     let tx = conn
         .unchecked_transaction()
@@ -355,7 +360,9 @@ pub(crate) fn update_login_with_mfa(
         params![title, group_id, revision, ts, item_id],
     )
     .map_err(|e| CoreError::format(e.to_string()))?;
-    if let Some(rules) = website_rules { crate::website_rules::save_login_website_rules(&tx, &item_id, rules)?; }
+    if website_rules.is_some() || website_matching_enabled.is_some() {
+        crate::website_rules::save_login_website_settings(&tx, &item_id, website_rules, website_matching_enabled)?;
+    }
     if let Some(ids) = linked_mfa_ids {
         crate::website_rules::save_linked_mfas(&tx, &item_id, ids)?;
     } else if let Some(id) = linked_totp_id {
@@ -710,6 +717,8 @@ pub struct TotpListRow {
     #[serde(default)]
     pub website_rules: Vec<crate::UriRule>,
     #[serde(default)]
+    pub website_matching_enabled: bool,
+    #[serde(default)]
     pub pending_rule_count: usize,
 }
 
@@ -726,6 +735,7 @@ pub struct TotpRevealRow {
     pub secret_base32: String,
     pub otpauth_uri: String,
     pub website_rules: Vec<crate::UriRule>,
+    pub website_matching_enabled: bool,
     pub pending_website_rules: Vec<crate::UriRule>,
     pub current_revision: String,
 }
@@ -755,6 +765,7 @@ pub fn list_totp_credentials(conn: &Connection) -> Result<Vec<TotpListRow>> {
             let raw: String = row.get(6)?;
             let details: crate::credential_management::ItemDetails = serde_json::from_str(&raw)
                 .map_err(|e|rusqlite::Error::FromSqlConversionFailure(6,rusqlite::types::Type::Text,Box::new(e)))?;
+            let settings = crate::website_rules::website_settings(&details);
             Ok(TotpListRow {
                 id: row.get(0)?,
                 item_id: row.get(1)?,
@@ -762,7 +773,8 @@ pub fn list_totp_credentials(conn: &Connection) -> Result<Vec<TotpListRow>> {
                 account: row.get(3)?,
                 group_id: row.get(4)?,
                 updated_at_ms: row.get(5)?,
-                website_rules: details.uris,
+                website_rules: settings.rules,
+                website_matching_enabled: settings.enabled,
                 pending_rule_count: details.pending_mfa_uris.len(),
             })
         })
@@ -924,7 +936,7 @@ pub(crate) fn insert_totp_with_rules(
     group_id: Option<&str>,
     website_rules: &[crate::UriRule],
 ) -> Result<String> {
-    insert_totp_with_rules_in_partition(conn, crate::partitions::PERSONAL, issuer, account, secret_base32, group_id, website_rules)
+    insert_totp_with_rules_in_partition(conn, crate::partitions::PERSONAL, issuer, account, secret_base32, group_id, website_rules, None)
 }
 
 pub fn insert_totp_with_rules_in_partition(
@@ -935,19 +947,20 @@ pub fn insert_totp_with_rules_in_partition(
     secret_base32: &str,
     group_id: Option<&str>,
     website_rules: &[crate::UriRule],
+    website_matching_enabled: Option<bool>,
 ) -> Result<String> {
     let tx = conn.unchecked_transaction()?;
-    let id = insert_totp_with_rules_in_tx(&tx, partition_id, issuer, account, secret_base32, group_id, website_rules)?;
+    let id = insert_totp_with_rules_in_tx(&tx, partition_id, issuer, account, secret_base32, group_id, website_rules, website_matching_enabled)?;
     tx.commit()?;
     Ok(id)
 }
 
 fn insert_totp_with_rules_in_tx(
     conn: &Connection, partition_id: &str, issuer: &str, account: &str, secret_base32: &str,
-    group_id: Option<&str>, website_rules: &[crate::UriRule],
+    group_id: Option<&str>, website_rules: &[crate::UriRule], website_matching_enabled: Option<bool>,
 ) -> Result<String> {
     crate::partitions::require(conn, partition_id)?;
-    crate::website_rules::validate_website_rules(website_rules)?;
+    crate::website_rules::validate_website_settings(website_rules, website_matching_enabled.unwrap_or(true))?;
     let parsed = crate::totp::parse_totp_input(secret_base32)?;
     let issuer = if issuer.trim().is_empty() { parsed.issuer.as_str() } else { issuer.trim() };
     let account = if account.trim().is_empty() { parsed.account.as_str() } else { account.trim() };
@@ -982,7 +995,7 @@ fn insert_totp_with_rules_in_tx(
         ],
     )
     .map_err(|e| CoreError::format(e.to_string()))?;
-    let details = crate::credential_management::ItemDetails { uris:website_rules.to_vec(),otp_extra_parameters:parsed.extra_parameters,..Default::default() };
+    let details = crate::credential_management::ItemDetails { uris:website_rules.to_vec(),website_matching_enabled,otp_extra_parameters:parsed.extra_parameters,..Default::default() };
     conn.execute("UPDATE items SET details_json=?1 WHERE id=?2",params![serde_json::to_string(&details).map_err(|_|CoreError::format("MFA 详情编码失败"))?,item_id])?;
     crate::mark_restore_dirty(conn)?;
     Ok(totp_id)
@@ -992,6 +1005,7 @@ fn insert_totp_with_rules_in_tx(
 pub fn insert_browser_totp(
     conn: &Connection, partition_id: &str, origin: &str, linked_login_id: &str,
     issuer: &str, account: &str, input: &str, website_rules: &[crate::UriRule],
+    website_matching_enabled: Option<bool>,
 ) -> Result<String> {
     let page = url::Url::parse(origin).map_err(|_|CoreError::format("网站地址无效"))?;
     if !matches!(page.scheme(), "https" | "http") || page.host_str().is_none()
@@ -1009,7 +1023,7 @@ pub fn insert_browser_totp(
         Some(login) => crate::partitions::item_partition(&tx, &login.item_id)?,
         None => partition_id.to_string(),
     };
-    let id = insert_totp_with_rules_in_tx(&tx, &partition, issuer, account, input, None, website_rules)?;
+    let id = insert_totp_with_rules_in_tx(&tx, &partition, issuer, account, input, None, website_rules, website_matching_enabled)?;
     if let Some(login) = login {
         let mut linked_mfa_ids = login.linked_mfa_ids;
         if linked_mfa_ids.len() >= 100 { return Err(CoreError::limit("MFA 关联过多")); }
@@ -1309,12 +1323,14 @@ pub fn totp_reveal_for_id(conn: &Connection, totp_id: &str) -> Result<TotpReveal
         .map_err(|_|CoreError::format("MFA URI 编码失败"))?;
     for (key,value) in &details.otp_extra_parameters { uri.query_pairs_mut().append_pair(key,value); }
     let otpauth_uri = uri.to_string();
+    let settings = crate::website_rules::website_settings(&details);
     Ok(TotpRevealRow {
         issuer,
         account,
         secret_base32: secret,
         otpauth_uri,
-        website_rules: details.uris,
+        website_rules: settings.rules,
+        website_matching_enabled: settings.enabled,
         pending_website_rules: details.pending_mfa_uris,
         current_revision: conn.query_row("SELECT current_revision FROM totp_credentials WHERE id=?1",[totp_id],|r|r.get(0))?,
     })

@@ -1327,8 +1327,8 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     guard head["format"] as? String == "credpivot-sync", let version = head["version"] as? Int else {
       throw WebDAVFailure("sync.errors.format")
     }
-    if version > 3 { throw WebDAVFailure("sync.errors.clientUpgrade") }
-    guard [1, 2, 3].contains(version),
+    if version > 4 { throw WebDAVFailure("sync.errors.clientUpgrade") }
+    guard [1, 2, 3, 4].contains(version),
           let path = head["snapshot"] as? String,
           path.range(of:"^snapshots/credpivot_[A-Za-z0-9_-]+\\.ovb$", options:.regularExpression) != nil,
           path.count <= 180 else { throw WebDAVFailure("sync.errors.format") }
@@ -4056,7 +4056,7 @@ final class CredPivotPlatform: NSObject {
       } else {
         result(nil)
       }
-    case "terminalConnectCommand":
+    case "terminalConnectCommand", "openSshConnection":
       guard let id = call.arguments as? String, UUID(uuidString: id) != nil,
             let status = LocalVaultUnlock.request(["type": "status"]),
             let vaultId = status["vault_id"] as? String, UUID(uuidString: vaultId) != nil else {
@@ -4065,36 +4065,19 @@ final class CredPivotPlatform: NSObject {
       }
       do {
         let executable = try TerminalConnectLauncher.install()
-        let command = [executable, "--vault", vaultId, "--connection", id].map { TerminalLauncher.shellQuoteForPlan($0) }.joined(separator: " ")
-        result(command)
+        let arguments = ["--vault", vaultId, "--connection", id]
+        if call.method == "terminalConnectCommand" {
+          result(([executable] + arguments).map { TerminalLauncher.shellQuoteForPlan($0) }.joined(separator: " "))
+        } else {
+          guard let appPath = TerminalLauncher.currentAppPath(), !appPath.isEmpty else {
+            result(NativePresentation.tr("native.openInTerminal.text.item2"))
+            return
+          }
+          result(TerminalLauncher.launchShellCommandLine(appPath: appPath, executable: executable, arguments: arguments))
+        }
       } catch { result(FlutterError(code: "terminal_connect", message: error.localizedDescription, details: nil)) }
-    case "materializeSshAskpass":
-      do {
-        let path = try SshAskpassLauncher.materializeInstalledBinary()
-        result(path)
-      } catch {
-        result(FlutterError(code: "ssh_askpass", message: error.localizedDescription, details: nil))
-      }
-    case "openSshWithAskpass":
-      guard let args = call.arguments as? [String: Any],
-            let host = args["host"] as? String,
-            let username = args["username"] as? String,
-            let sessionId = args["sessionId"] as? String else {
-        result(FlutterError(code: "bad_args", message: "host/username/sessionId required", details: nil))
-        return
-      }
-      let port = args["port"] as? Int ?? 22
-      if let err = SshAskpassLauncher.openInTerminal(
-        host: host,
-        port: port,
-        user: username,
-        sessionId: sessionId,
-        identityFile: args["identityFile"] as? String
-      ) {
-        result(err)
-      } else {
-        result(nil)
-      }
+    case "materializeSshAskpass", "openSshWithAskpass":
+      result(FlutterError(code: "ssh_transport_required", message: "旧版 SSH 入口已停用，请使用新版连接入口", details: nil))
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -6203,150 +6186,6 @@ enum TerminalConnectLauncher {
   }
 }
 
-enum SshAskpassLauncher {
-  private static let installedName = "credpivot-askpass"
-  private static var credPivotDir: URL {
-    AppDelegate.dataDirectory
-  }
-
-  private static var installedURL: URL {
-    credPivotDir.appendingPathComponent(installedName)
-  }
-
-  private static func resolveSourceBinary() -> String? {
-    if let bundled = Bundle.main.path(forResource: installedName, ofType: nil) {
-      return bundled
-    }
-    let pathFile = credPivotDir.appendingPathComponent("askpass_binary.path")
-    if let raw = try? String(contentsOf: pathFile, encoding: .utf8) {
-      let p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      if FileManager.default.fileExists(atPath: p) {
-        return p
-      }
-    }
-    if FileManager.default.fileExists(atPath: installedURL.path) {
-      return installedURL.path
-    }
-    return nil
-  }
-
-  /// 从 App 包复制到 ~/.credpivot/credpivot-askpass（与 native-host 相同策略）。
-  static func materializeInstalledBinary() throws -> String {
-    guard let src = resolveSourceBinary() else {
-      throw NSError(
-        domain: "CredPivot",
-        code: 1,
-        userInfo: [NSLocalizedDescriptionKey: NativePresentation.tr("native.materializeInstalledBinary.text")]
-      )
-    }
-    try FileManager.default.createDirectory(at: credPivotDir, withIntermediateDirectories: true)
-    if FileManager.default.fileExists(atPath: installedURL.path) {
-      try FileManager.default.removeItem(at: installedURL)
-    }
-    try FileManager.default.copyItem(atPath: src, toPath: installedURL.path)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installedURL.path)
-    return installedURL.path
-  }
-
-  private static let expectScriptName = "ssh-expect-pass.exp"
-
-  private static var expectScriptURL: URL {
-    credPivotDir.appendingPathComponent(expectScriptName)
-  }
-
-  private static func resolveSourceExpectScript() -> String? {
-    if let bundled = Bundle.main.path(forResource: "ssh-expect-pass", ofType: "exp") {
-      return bundled
-    }
-    let pathFile = credPivotDir.appendingPathComponent("expect_script.source.path")
-    if let raw = try? String(contentsOf: pathFile, encoding: .utf8) {
-      let p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      if FileManager.default.fileExists(atPath: p) {
-        return p
-      }
-    }
-    if FileManager.default.fileExists(atPath: expectScriptURL.path) {
-      return expectScriptURL.path
-    }
-    return nil
-  }
-
-  /// 每次从 App 包（或开发期源路径）覆盖 `~/.credpivot/ssh-expect-pass.exp`。
-  static func materializeExpectScript() throws -> String {
-    guard let src = resolveSourceExpectScript() else {
-      throw NSError(
-        domain: "CredPivot",
-        code: 2,
-        userInfo: [NSLocalizedDescriptionKey: NativePresentation.tr("native.materializeExpectScript.text")]
-      )
-    }
-    let srcData = try Data(contentsOf: URL(fileURLWithPath: src))
-    let srcText = String(data: srcData, encoding: .utf8) ?? ""
-    if !srcText.contains("credpivot-expect-version: 3") {
-      throw NSError(
-        domain: "CredPivot",
-        code: 3,
-        userInfo: [NSLocalizedDescriptionKey: NativePresentation.tr("native.materializeExpectScript.text.item2")]
-      )
-    }
-    try FileManager.default.createDirectory(at: credPivotDir, withIntermediateDirectories: true)
-    let dst = expectScriptURL
-    if FileManager.default.fileExists(atPath: dst.path) {
-      try FileManager.default.removeItem(at: dst)
-    }
-    try FileManager.default.copyItem(atPath: src, toPath: dst.path)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
-    return dst.path
-  }
-
-  /// 一键连接：PTY + expect 处理 keyboard-interactive MFA；密码/OTP 经 askpass 向 Agent 领取。
-  static func openInTerminal(
-    host: String,
-    port: Int,
-    user: String,
-    sessionId: String,
-    identityFile: String? = nil
-  ) -> String? {
-    let askpassPath: String
-    let expectPath: String
-    do {
-      askpassPath = try materializeInstalledBinary()
-      expectPath = try materializeExpectScript()
-    } catch {
-      return error.localizedDescription
-    }
-    if !FileManager.default.fileExists(atPath: "/usr/bin/expect") {
-      return NativePresentation.tr("native.openInTerminal.text")
-    }
-    guard let appPath = TerminalLauncher.currentAppPath(), !appPath.isEmpty else {
-      return NativePresentation.tr("native.openInTerminal.text.item2")
-    }
-    var args = [
-      expectPath,
-      "--user", user,
-      "--host", host,
-      "--session-id", sessionId,
-      "--askpass", askpassPath,
-    ]
-    if port != 22 {
-      args.append(contentsOf: ["--port", String(port)])
-    }
-    if let identityFile, !identityFile.isEmpty {
-      args.append(contentsOf: ["--identity-file", identityFile, "--identity-agent", credPivotDir.appendingPathComponent("ssh.sock").path])
-    }
-    if let err = TerminalLauncher.launchShellCommandLine(
-      appPath: appPath,
-      executable: "/usr/bin/expect",
-      arguments: args,
-      launchSessionId: sessionId
-    ) {
-      let shellCmd = (["/usr/bin/expect"] + args).map { TerminalLauncher.shellQuoteForPlan($0) }.joined(separator: " ")
-      let plan = TerminalLauncher.describeLaunchPlan(appPath: appPath, shellCommand: shellCmd)
-      return "\(err)\n\n\(plan)"
-    }
-    return nil
-  }
-}
 
 extension TerminalLauncher {
   fileprivate static func shellQuoteForPlan(_ s: String) -> String {

@@ -13,12 +13,17 @@ extern "C" {
                           key_callbacks: Ref, value_callbacks: Ref) -> Ref;
     fn CFStringCreateWithCString(allocator: Ref, value: *const c_char, encoding: u32) -> Ref;
     fn CFDataCreate(allocator: Ref, bytes: *const u8, length: isize) -> Ref;
+    fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+    fn CFStringGetCString(string: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> bool;
 }
 
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     static kSecGuestAttributePid: Ref;
     static kSecGuestAttributeAudit: Ref;
+    static kSecCodeInfoTeamIdentifier: Ref;
+    fn SecCodeCopySelf(flags: u32, result: Out) -> i32;
+    fn SecCodeCopySigningInformation(code: Ref, flags: u32, result: Out) -> i32;
     fn SecCodeCopyGuestWithAttributes(host: Ref, attributes: Ref, flags: u32, guest: Out) -> i32;
     fn SecRequirementCreateWithString(text: Ref, flags: u32, result: Out) -> i32;
     fn SecCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
@@ -41,6 +46,21 @@ impl Drop for Owned {
             // All instances own a +1 result of a Core Foundation Create/Copy operation.
             unsafe { CFRelease(self.0) };
         }
+    }
+}
+
+/// Read the running helper's signer, not replaceable on-disk metadata.
+pub(super) fn own_team_identifier() -> Option<String> {
+    unsafe {
+        let code=Owned::copied(|out|SecCodeCopySelf(0,out))?;
+        let info=Owned::copied(|out|SecCodeCopySigningInformation(code.0,2,out))?;
+        let team=CFDictionaryGetValue(info.0,kSecCodeInfoTeamIdentifier);
+        if team.is_null() {return None;}
+        let mut buffer=[0i8;128];
+        if !CFStringGetCString(team,buffer.as_mut_ptr(),buffer.len() as isize,0x08000100) {return None;}
+        let text=std::ffi::CStr::from_ptr(buffer.as_ptr()).to_str().ok()?;
+        if text.is_empty() || !text.bytes().all(|b|b.is_ascii_alphanumeric()) {return None;}
+        Some(text.to_owned())
     }
 }
 

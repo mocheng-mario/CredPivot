@@ -13,6 +13,31 @@ import 'linked_refs.dart';
 import 'terminal_settings.dart';
 import 'touch_id_gate.dart';
 
+// 展示/复制使用当前元数据；SSH 的授权与取码仍由后端重新校验并冻结来源。
+String? resolveServerMfaId(Map<String, dynamic> server,
+    List<Map<String, dynamic>> logins, List<Map<String, dynamic>> mfas) {
+  if (server['unavailable'] == true) return null;
+  bool samePartition(Map<String, dynamic> a, Map<String, dynamic> b) =>
+      a['partition_id'] == null || b['partition_id'] == null || a['partition_id'] == b['partition_id'];
+  final loginId = server['linked_login_id']?.toString() ?? '';
+  Map<String, dynamic>? login;
+  if (loginId.isNotEmpty) {
+    for (final row in logins) {
+      if (row['id'] == loginId) { login = row; break; }
+    }
+    if (login == null || !samePartition(server, login)) return null;
+  }
+  final linked = (login?['linked_mfa_ids'] as List? ?? []).cast<String>();
+  var id = server['linked_totp_id']?.toString() ?? '';
+  if (id.isEmpty) {
+    if (linked.length != 1) return null;
+    id = linked.single;
+  }
+  // 显式选择失效时也不回退到其他 MFA。
+  if (login != null && !linked.contains(id)) return null;
+  return mfas.any((mfa) => mfa['id'] == id && samePartition(server, mfa)) ? id : null;
+}
+
 /// 服务器 / 堡垒机：关联登录、MFA、SSH 的一站式入口。
 class ServerLoginPanel extends StatefulWidget {
   const ServerLoginPanel({super.key});
@@ -98,7 +123,7 @@ class _ServerLoginPanelState extends State<ServerLoginPanel> {
   }
 
   String? _resolveTotpIdForServer(Map<String, dynamic> row) {
-    return dropdownValueIfPresent(row['linked_totp_id'] as String?, _totps);
+    return resolveServerMfaId(row, _logins, _totps);
   }
 
   Future<void> _addOrEdit({Map<String, dynamic>? existing}) async {
@@ -174,45 +199,22 @@ class _ServerLoginPanelState extends State<ServerLoginPanel> {
       setState(() => _status = tr('server.openSshAuto.text.item2'));
       return;
     }
-    final username = await _resolveSshUsername(row);
-    if (username == null || username.isEmpty) {
-      setState(() => _status = tr('server.openSshAuto.text.item3'));
-      return;
-    }
-    if (!await ensureTerminalConfigured(context)) {
+    final configured = await ensureTerminalConfigured(context);
+    if (!mounted) return;
+    if (!configured) {
       setState(() => _status = tr('server.openSshAuto.text.item4'));
       return;
     }
-    if (!await requireTouchId(context, reason: tr('server.openSshAuto.reason'))) return;
-    final totpId = _resolveTotpIdForServer(row);
-    final port = row['port'] is int ? row['port'] as int : int.tryParse('${row['port']}') ?? 22;
-    String sessionId;
-    String? identityFile;
+    // 与复制的终端命令共用入口；先启动可信连接进程，再由原生界面批准该连接。
     try {
-      final prepared = await AgentBridge.sshSessionPrepare(
-        host: host,
-        port: port,
-        user: username,
-        loginCredentialId: loginId ?? '',
-        totpId: totpId,
-        serverProfileId: row['id']?.toString(),
-      );
-      sessionId = prepared['session_id'] as String;
-      identityFile = prepared['identity_file'] as String?;
-      await AgentBridge.materializeSshAskpass();
+      final err = await AgentBridge.openSshConnection(row['id']?.toString() ?? '');
+      if (!mounted) return;
+      if (err != null && err.isNotEmpty) {
+        setState(() => _status = err);
+        return;
+      }
     } on AgentException catch (e) {
-      setState(() => _status = AgentBridge.friendlyMessage(e));
-      return;
-    }
-    final err = await AgentBridge.openSshWithAskpass(
-      host: host,
-      port: port,
-      username: username,
-      sessionId: sessionId,
-      identityFile: identityFile,
-    );
-    if (err != null && err.isNotEmpty) {
-      setState(() => _status = err);
+      if (mounted) setState(() => _status = AgentBridge.friendlyMessage(e));
       return;
     }
     if (mounted) {
@@ -744,12 +746,13 @@ Future<bool> showServerProfileEditor(BuildContext context, {Map<String, dynamic>
                     decoration: InputDecoration(hintText: existing?['has_manual_secret'] == true ? '留空则保持原密码' : '请填写连接自己的密码'),
                   )),
                 ],
-                AppFieldRow(label: tr('server.save.text.item11'), help: tr('server.save.text.item12'), child: DropdownButtonFormField<String?>(
+                AppFieldRow(label: tr('server.save.text.item11'), help: tr(linkedLogin == null ? 'server.mfa.standaloneHelp' : 'server.save.text.item12'), child: DropdownButtonFormField<String?>(
+                  key: const ValueKey('server-mfa-selection'),
                   isExpanded: true,
                   value: linkedTotp,
                   decoration: InputDecoration(),
                   items: [
-                    const DropdownMenuItem(value: null, child: LText('server.save.text.item13')),
+                    DropdownMenuItem(value: null, child: LText(linkedLogin == null ? 'server.save.text.item13' : 'server.mfa.inherit')),
                     if (!selectable(linkedTotp, totps, 'linked_mfa_ids'))
                       DropdownMenuItem(value: linkedTotp, enabled: false, child: Text('旧 MFA：$linkedTotp（需重新选择）')),
                     ...totps.where((t) => selectable(t['id'] as String?, totps, 'linked_mfa_ids')).map(

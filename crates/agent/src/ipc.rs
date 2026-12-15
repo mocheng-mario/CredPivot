@@ -8,7 +8,6 @@ use crate::peer_auth::authenticate_peer_token;
 use crate::peer_auth::{PeerAuthConfig, PeerKind};
 #[cfg(target_os = "macos")]
 use crate::peer_auth::connected_peer;
-use crate::ssh_session::{prepare_session, consume_askpass_secret, SSH_SESSION_TTL_MS};
 use crate::ssh_session::SshSessionGrant;
 #[cfg(not(target_os = "android"))]
 use crate::session_guard::expire_idle_session;
@@ -264,14 +263,9 @@ async fn handle_ipc_connection(
         .map_err(|e| AgentError::Protocol(e.to_string()))?;
 
     if kind == PeerKind::TerminalConnect {
-        let AgentRequest::TerminalConnect { vault_id, connection_id } = req else {
-            return write_ipc_response(stream, AgentResponse::err(
-                "forbidden",
-                "终端连接组件只能发起连接请求",
-            )).await;
-        };
-        expire_idle_session(&state).await;
-        return crate::terminal_connect::serve(stream, state, &vault_id, &connection_id).await;
+        return write_ipc_response(stream, AgentResponse::err(
+            "ssh_transport_required", "终端连接必须使用进程绑定的安全通道，请更新 App 后重试",
+        )).await;
     }
     if !matches!(kind, PeerKind::NativeHost | PeerKind::Askpass) {
         return write_ipc_response(stream, AgentResponse::err(
@@ -496,6 +490,11 @@ pub async fn handle_request(
         }
         request => (request, None, None),
     };
+    // Retired transports are rejected before partition/vault/authentication work.
+    // Even an App request (including one inside a partition wrapper) cannot create a bearer grant.
+    if matches!(&req, AgentRequest::TerminalConnect { .. } | AgentRequest::SshSessionPrepare { .. } | AgentRequest::SshAskpass { .. }) {
+        return AgentResponse::err("ssh_transport_required", "旧版 SSH 入口已停用，请通过新版连接程序重新授权");
+    }
     if partition.is_some() || save_vault.is_some() {
         let v = st.vault.lock().await;
         if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
@@ -1062,7 +1061,7 @@ async fn handle_request_inner(
             AgentResponse::ok(json!({"request":{"id":id,"origin":origin,"login_candidates_unavailable":unavailable,
                 "image":pending.image.take().unwrap_or_default(),"login_candidates":candidates}}))
         }
-        AgentRequest::BrowserMfaResolve { request_id, approved, linked_login_id, issuer, account, input, website_rules } => {
+        AgentRequest::BrowserMfaResolve { request_id, approved, linked_login_id, issuer, account, input, website_rules, website_matching_enabled } => {
             let mut v = st.vault.lock().await;
             v.browser_mfa_requests.expire();
             let Some(pending) = v.browser_mfa_requests.0.get(&request_id).filter(|p|
@@ -1077,7 +1076,7 @@ async fn handle_request_inner(
             if !v.unlocked || !v.authorize_sensitive_operation() { return AgentResponse::err("auth_required", "请先验证身份"); }
             let Some(db) = v.db.as_ref() else { return AgentResponse::err("locked", "vault locked"); };
             match credpivot_core::insert_browser_totp(db.conn(), partition.unwrap_or(credpivot_core::partitions::PERSONAL),
-                &origin, &linked_login_id, &issuer, &account, &input, &website_rules) {
+                &origin, &linked_login_id, &issuer, &account, &input, &website_rules, website_matching_enabled) {
                 Ok(id) => {
                     v.browser_mfa_requests.0.get_mut(&request_id).unwrap().outcome = Some(json!({"state":"done","id":id}));
                     v.touch_activity();
@@ -1726,6 +1725,7 @@ async fn handle_request_inner(
             linked_totp_id,
             group_id,
             website_rules,
+            website_matching_enabled,
             linked_mfa_ids,
             linked_ssh_key_ids,
             linked_passkey_ids,
@@ -1760,6 +1760,7 @@ async fn handle_request_inner(
             #[cfg(target_os = "android")]
             if let Some(id) = request_id.strip_prefix("android-system-save:").filter(|_| peer.is_app()) {
                 if save_vault.is_none() { return AgentResponse::err("bad_args", "missing Android system save target"); }
+                if website_matching_enabled.is_some() { return AgentResponse::err("bad_args", "website settings require the account editor"); }
                 let Ok(id) = uuid::Uuid::parse_str(id) else {
                     return AgentResponse::err("bad_args", "invalid Android system save request");
                 };
@@ -1783,6 +1784,7 @@ async fn handle_request_inner(
                 password_active_since_ms,
                 linked_ssh_key_ids.as_deref(),
                 linked_passkey_ids.as_deref(),
+                website_matching_enabled,
             ) {
                 Ok(c) => c,
                 Err(e) => return AgentResponse::err("vault", e.to_string()),
@@ -2054,6 +2056,7 @@ async fn handle_request_inner(
             linked_totp_id,
             password,
             website_rules,
+            website_matching_enabled,
             linked_mfa_ids,
             linked_ssh_key_ids,
             linked_passkey_ids,
@@ -2077,6 +2080,7 @@ async fn handle_request_inner(
                 linked_mfa_ids.as_deref(),
                 linked_ssh_key_ids.as_deref(),
                 linked_passkey_ids.as_deref(),
+                website_matching_enabled,
             ) {
                 Ok(row) => {
                     if let Some(ids) = &linked_passkey_ids {
@@ -2259,6 +2263,7 @@ async fn handle_request_inner(
             secret_base32,
             group_id,
             website_rules,
+            website_matching_enabled,
         } => {
             let mut v = st.vault.lock().await;
             if !v.unlocked {
@@ -2272,7 +2277,7 @@ async fn handle_request_inner(
                 &account,
                 &secret_base32,
                 group_id.as_deref().and_then(|s| opt_nonempty(s)),
-                &website_rules)?;
+                &website_rules, website_matching_enabled)?;
                 db.list_totp()?.into_iter().find(|row|row.id==id).ok_or_else(||credpivot_core::CoreError::format("MFA not found"))
             })();
             match result {
@@ -2373,104 +2378,8 @@ async fn handle_request_inner(
             AgentResponse::ok(json!({"requests": crate::terminal_connect::pending(&mut vault)}))
         }
         AgentRequest::TerminalConnectResolve { request_id, approved } => crate::terminal_connect::resolve(st, &request_id, approved).await,
-        AgentRequest::SshSessionPrepare {
-            host,
-            port,
-            user,
-            login_credential_id,
-            totp_id,
-            server_profile_id,
-        } => {
-            if peer.is_native_host() {
-                return AgentResponse::err("forbidden", "extension cannot prepare ssh session");
-            }
-            let mut v = st.vault.lock().await;
-            if !v.unlocked {
-                return AgentResponse::err("locked", "vault locked");
-            }
-            v.touch_activity();
-            if host.trim().is_empty() || user.trim().is_empty()
-                || (login_credential_id.trim().is_empty() && server_profile_id.trim().is_empty())
-            {
-                return AgentResponse::err("bad_args", "host, user and a credential source are required");
-            }
-            let totp = totp_id.filter(|s| !s.trim().is_empty());
-            let source = if server_profile_id.trim().is_empty() { None } else {
-                match crate::terminal_connect::SessionSource::from_request(
-                    &v, server_profile_id.trim(), &host, port, &user, &login_credential_id, totp.as_deref(),
-                ) {
-                    Ok(source) => Some(source),
-                    Err(message) => return AgentResponse::err("vault", message),
-                }
-            };
-            if !login_credential_id.trim().is_empty()
-                && !v.db.as_ref().is_some_and(|db| db.login_summary(&login_credential_id).is_ok())
-            {
-                return AgentResponse::err("not_found", "login credential not found");
-            }
-            if let Some(totp)=&totp {
-                let Some(db)=v.db.as_ref() else { return AgentResponse::err("locked","vault locked"); };
-                let same = if login_credential_id.trim().is_empty() {
-                    credpivot_core::partitions::server_profile_matches_totp(db.conn(), server_profile_id.trim(), totp).unwrap_or(false)
-                } else {
-                    credpivot_core::partitions::same_credentials(db.conn(), &login_credential_id, totp).unwrap_or(false)
-                };
-                if !same {
-                    return AgentResponse::err("forbidden","partitions.errors.crossLink");
-                }
-            }
-            let identity_file = match source.as_ref() {
-                Some(source) => match source.identity_file(&v) {
-                    Ok(path) => path,
-                    Err(message) => return AgentResponse::err("vault", message),
-                },
-                None => None,
-            };
-            let session_id = prepare_session(
-                &mut st.pending_ssh_sessions,
-                &host,
-                port,
-                &user,
-                &login_credential_id,
-                totp,
-                "",
-            );
-            if let Some(source) = source {
-                if let Some(grant) = st.pending_ssh_sessions.get_mut(&session_id) {
-                    grant.allow_account_mfa_fallback = false;
-                    grant.connection_source = Some(source);
-                }
-            }
-            AgentResponse::ok(json!({
-                "session_id": session_id,
-                "expires_in_ms": SSH_SESSION_TTL_MS,
-                "identity_file": identity_file,
-            }))
-        }
-        AgentRequest::SshAskpass {
-            session_id,
-            prompt,
-            force_kind,
-        } => {
-            if !peer.is_askpass() {
-                return AgentResponse::err("peer_denied", "ssh askpass requires credpivot-askpass peer");
-            }
-            let mut v = st.vault.lock().await;
-            if !v.unlocked {
-                return AgentResponse::err("locked", "vault locked");
-            }
-            v.touch_activity();
-            match consume_askpass_secret(
-                &mut st.pending_ssh_sessions,
-                &mut v,
-                &session_id,
-                &prompt,
-                force_kind.as_deref(),
-            ) {
-                Ok(secret) => AgentResponse::ok(json!({ "secret": secret })),
-                Err(e) => AgentResponse::err("askpass_denied", e.to_string()),
-            }
-        }
+        AgentRequest::SshSessionPrepare { .. } | AgentRequest::SshAskpass { .. } =>
+            AgentResponse::err("ssh_transport_required", "旧版 SSH 取密入口已停用，请通过新版连接程序重新授权"),
         AgentRequest::RecoveryCodesList => {
             let v = st.vault.lock().await;
             if !v.unlocked { return AgentResponse::err("locked", "vault locked"); }
@@ -2942,7 +2851,18 @@ mod connection_tests {
         }
         let req = AgentRequest::SshAskpass {session_id:"fixture".into(),prompt:"Password:".into(),force_kind:None};
         assert!(matches!(handle_request(&mut st, req, peer).await,
-            AgentResponse::Err {code, ..} if code == "locked"));
+            AgentResponse::Err {code, ..} if code == "ssh_transport_required"));
+        assert!(st.pending_ssh_sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_ssh_prepare_is_disabled_even_for_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = locked_state(dir.path());
+        let req = serde_json::from_value(json!({"type":"ssh_session_prepare", "host":"fixture", "user":"fixture", "login_credential_id":"fixture"})).unwrap();
+        assert!(matches!(handle_request(&mut st, req, RequestPeerContext::app()).await,
+            AgentResponse::Err {code, ..} if code == "ssh_transport_required"));
+        assert!(st.pending_ssh_sessions.is_empty());
     }
 
     #[tokio::test]

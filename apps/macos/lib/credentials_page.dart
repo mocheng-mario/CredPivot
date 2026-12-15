@@ -103,7 +103,8 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
       if (context.mounted) vaultMessage(context, e);
       return false;
     }
-    List<Map<String, dynamic>> websiteRules = [newWebsiteRule()];
+    List<Map<String, dynamic>> websiteRules = [];
+    var websiteMatchingEnabled = true;
     List<String> linkedMfaIds = [];
     List<String> linkedSshKeyIds = [];
     List<String> linkedPasskeyIds = [];
@@ -112,6 +113,7 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
       try {
         final result = await AgentBridge.manage({'action': 'login_website_rules', 'credential_id': existing['id']});
         websiteRules = (result['rules'] as List).map((row) => Map<String, dynamic>.from(row as Map)).toList();
+        websiteMatchingEnabled = result['website_matching_enabled'] != false;
         linkedMfaIds = (result['linked_mfa_ids'] as List? ?? []).cast<String>();
         linkedSshKeyIds = (result['linked_ssh_key_ids'] as List? ?? []).cast<String>();
         if (passkeyReady) {
@@ -124,7 +126,6 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
       }
     }
     if (!context.mounted) return false;
-    final allowNoWebsite = isEdit && websiteRules.isEmpty;
     var validating = false;
     var closing = false;
     var formError = '';
@@ -136,7 +137,7 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
     var groupId = dropdownValueIfPresent(rawGroupId, groups);
     final rawTotp = existing?['linked_totp_id'] as String?;
     final linkedTotp = dropdownValueIfPresent(rawTotp, totps);
-    String snapshot() => jsonEncode([nameCtl.text,userCtl.text,passCtl.text,groupId,websiteRules,linkedMfaIds,linkedSshKeyIds,linkedPasskeyIds,passwordActiveSince]);
+    String snapshot() => jsonEncode([nameCtl.text,userCtl.text,passCtl.text,groupId,websiteRules,websiteMatchingEnabled,linkedMfaIds,linkedSshKeyIds,linkedPasskeyIds,passwordActiveSince]);
     final initialSnapshot = snapshot();
     var confirmingDiscard = false;
     Future<void> cancel(BuildContext ctx) async {
@@ -195,7 +196,9 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
               )),
               if (!isEdit) PasswordActiveDateField(value: passwordActiveSince, enabled: !validating,
                 onChanged: (v) => setLocal(() => passwordActiveSince = v)),
-              WebsiteRulesEditor(rules: websiteRules, enabled: !validating),
+              WebsiteRulesEditor(rules: websiteRules, enabled: !validating, matchingEnabled: websiteMatchingEnabled,
+                onMatchingChanged: (value) => setLocal(() { websiteMatchingEnabled = value; formError = ''; }),
+                onChanged: () => setLocal(() => formError = '')),
               LinkChoice(
                 title: tr('mfa.links.add'),
                 buttonLabel: tr('mfa.links.add'),
@@ -249,7 +252,7 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
             if (validating || closing) return;
             setLocal(() { validating = true; formError = ''; });
             try {
-              final validationError = await websiteRulesError(websiteRules, allowEmpty: allowNoWebsite);
+              final validationError = await websiteRulesError(websiteRules, matchingEnabled: websiteMatchingEnabled);
               if (!ctx.mounted) return;
               if (validationError == null) {
                 if (isEdit && !await requireTouchId(ctx, reason: tr('credentials.cancel.reason'))) return;
@@ -263,6 +266,7 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
                     expectedRevision: existing['current_revision'] as String,
                     origin: origin,
                     websiteRules: websiteRules,
+                    websiteMatchingEnabled: websiteMatchingEnabled,
                     linkedMfaIds: mfaReady ? linkedMfaIds : null,
                     linkedSshKeyIds: sshReady ? linkedSshKeyIds : null,
                     linkedPasskeyIds: passkeyReady ? linkedPasskeyIds : null,
@@ -278,6 +282,7 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
                     partitionId: partition,
                     origin: origin,
                     websiteRules: websiteRules,
+                    websiteMatchingEnabled: websiteMatchingEnabled,
                     linkedMfaIds: mfaReady ? linkedMfaIds : null,
                     linkedSshKeyIds: sshReady ? linkedSshKeyIds : null,
                     linkedPasskeyIds: passkeyReady ? linkedPasskeyIds : null,
