@@ -386,6 +386,8 @@ async function requestBrowserVerification(requestId, automatic = false, validate
 }
 
 function sendNativeOnce(message) {
+  // 后台设置和站点同步不能替用户续期常驻连接。
+  const maintenance = message.action === "browser.settings_sync" || message.action === "passkey.sites_report";
   return new Promise((resolve, reject) => {
     let port;
     try { port = connectNativeIfNeeded(); }
@@ -398,7 +400,7 @@ function sendNativeOnce(message) {
       clearTimeout(entry.timer);
       port.onMessage.removeListener(listener);
       inflight.delete(requestId);
-      touchNativeActivity();
+      if (!maintenance) lastNativeActivity = Date.now();
       // 更新 App 后旧 Host 可能仍存活；释放它，下次由 Chrome 按新清单启动。
       if (["peer_denied", "protocol_mismatch", "host_outdated", "browser_parent_denied"].includes(response.code)) {
         closeNativePort(port, connectionError("本机组件已变化，请在 App 更新 Native Host 后重试"));
@@ -409,7 +411,7 @@ function sendNativeOnce(message) {
       closeNativePort(port, connectionError("本机连接超时，连接已重置，请重试"));
     }, NATIVE_REQUEST_TIMEOUT_MS);
     inflight.set(requestId, { resolve, reject, listener, timer, port });
-    touchNativeActivity();
+    if (!maintenance) lastNativeActivity = Date.now();
     port.onMessage.addListener(listener);
     try { port.postMessage({...message, request_id: requestId}); }
     catch (_) { closeNativePort(port, connectionError("本机连接已断开，请重试")); }
@@ -527,8 +529,9 @@ async function publishPasskeySites() {
 onPasskeySitesChanged(publishPasskeySites);
 chrome.alarms.create("passkey-sites", {periodInMinutes: 1});
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "passkey-sites") void publishPasskeySites();
-  if (alarm.name === "passkey-sites") void syncBrowserSettings().catch(() => {});
+  if (alarm.name !== "passkey-sites") return;
+  // 保留空闲期间的同步，任务用完临时连接就释放。
+  void Promise.allSettled([publishPasskeySites(), syncBrowserSettings()]).then(disconnectIdleNativePort);
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.browser_settings) {
@@ -1717,16 +1720,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 
-let lastNativeActivity = Date.now();
-
-function touchNativeActivity() {
-  lastNativeActivity = Date.now();
-}
+let lastNativeActivity = 0;
 
 // 仅在长时间空闲时断开，避免 popup 关闭后立刻掉线。
-setInterval(() => {
+function disconnectIdleNativePort() {
   if (!nativePort) return;
   if (inflight.size > 0) return;
   if (Date.now() - lastNativeActivity < NATIVE_IDLE_DISCONNECT_MS) return;
   closeNativePort(nativePort, connectionError("本机连接空闲，已释放"));
-}, 60_000);
+}
+setInterval(disconnectIdleNativePort, 60_000);

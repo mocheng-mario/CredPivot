@@ -1,4 +1,7 @@
-.PHONY: chrome-info chrome-host-manifest chrome-pack firefox-unpacked firefox-pack
+.PHONY: chrome-info chrome-host-manifest chrome-pack chrome-test firefox-unpacked firefox-pack
+
+chrome-test:
+	node --experimental-vm-modules --test tests/chrome_native_connection.test.mjs
 
 FIREFOX_UNPACKED := $(ROOT)/dist/firefox-unpacked
 

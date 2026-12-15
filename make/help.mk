@@ -31,6 +31,7 @@ help:
 	@echo ""
 	@echo "Browser:"
 	@echo "  make chrome-info         扩展路径与加载说明"
+	@echo "  make chrome-test         运行浏览器扩展 Native Host 连接测试"
 	@echo "  make chrome-pack         打包 Chrome 扩展为 dist/CredPivot-Chrome-<版本>.zip"
 	@echo "  make firefox-unpacked   生成 Firefox 临时加载目录 dist/firefox-unpacked"
 	@echo "  make firefox-pack        生成 Firefox 未签名 ZIP，可提交给 Mozilla"

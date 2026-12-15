@@ -10,10 +10,15 @@ function event() {
     emit: (...args) => { for (const fn of [...listeners]) fn(...args); }, listeners};
 }
 async function setup(onPost) {
-  const ports = [], timers = new Map(), intervals = [];
+  const ports = [], timers = new Map(), intervals = [], actionCalls = [];
   let timerId = 0;
   const storage = {};
   const chrome = {
+    action: {
+      setBadgeBackgroundColor: async value => { actionCalls.push(['color', value.color]); },
+      setBadgeText: async value => { actionCalls.push(['text', value.text]); },
+      setTitle: async value => { actionCalls.push(['title', value.title]); },
+    },
     runtime: {id: 'test-extension', onInstalled: event(), onStartup: event(), onMessage: event(),
       connectNative: () => {
         const port = {onMessage: event(), onDisconnect: event(), sent: [], disconnected: false,
@@ -48,7 +53,7 @@ async function setup(onPost) {
     return imports.get(url.href);
   });
   await module.evaluate();
-  return {api: module.namespace, ports, timers, intervals, chrome,
+  return {api: module.namespace, ports, timers, intervals, chrome, actionCalls,
     timeout() { const [id, fn] = timers.entries().next().value; timers.delete(id); fn(); }};
 }
 async function settle() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
@@ -73,6 +78,8 @@ test('a response arriving during postMessage is not lost', async () => {
   const h = await setup((port, message) => port.onMessage.emit({ok: true, request_id: message.request_id}));
   assert.equal((await h.api.sendNative({action: 'status'})).ok, true);
   assert.equal(h.timers.size, 0);
+  assert.ok(h.actionCalls.some(([method, value]) => method === 'text' && value === ''));
+  assert.ok(h.actionCalls.some(([method, value]) => method === 'title' && value === 'CredPivot'));
 });
 
 test('disconnection never replays a password save', async () => {
