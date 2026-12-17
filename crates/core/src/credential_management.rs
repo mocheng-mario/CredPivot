@@ -354,24 +354,27 @@ pub(crate) fn rows(conn: &Connection, sql: &str, args: impl rusqlite::Params) ->
     let mut cursor = stmt.query(args)?;
     let mut result = Vec::new();
     while let Some(row) = cursor.next()? {
-        let mut item = serde_json::Map::new();
-        for (n, name) in names.iter().enumerate() {
-            use rusqlite::types::ValueRef;
-            let value = match row.get_ref(n)? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(n) => json!(n),
-                ValueRef::Real(n) => json!(n),
-                ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
-                ValueRef::Blob(b) => {
-                    use base64::Engine;
-                    json!({"base64": base64::engine::general_purpose::STANDARD.encode(b)})
-                }
-            };
-            item.insert(name.clone(), value);
-        }
-        result.push(Value::Object(item));
+        result.push(row_value(row, &names)?);
     }
     Ok(result)
+}
+pub(crate) fn row_value(row: &rusqlite::Row<'_>, names: &[String]) -> Result<Value> {
+    let mut item = serde_json::Map::new();
+    for (n, name) in names.iter().enumerate() {
+        use rusqlite::types::ValueRef;
+        let value = match row.get_ref(n)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(n) => json!(n),
+            ValueRef::Real(n) => json!(n),
+            ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
+            ValueRef::Blob(b) => {
+                use base64::Engine;
+                json!({"base64": base64::engine::general_purpose::STANDARD.encode(b)})
+            }
+        };
+        item.insert(name.clone(), value);
+    }
+    Ok(Value::Object(item))
 }
 fn active_item(conn: &Connection, item_id: &str) -> Result<String> {
     conn.query_row(

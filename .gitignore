@@ -39,6 +39,8 @@ apps/macos/android/local.properties
 apps/macos/android/**/*.iml
 apps/macos/android/app/.cxx/
 apps/macos/android/app/src/main/rustLibs/
+# Android Debug 变体源码，不是 Cargo 构建产物。
+!apps/macos/android/app/src/debug/
 apps/macos/android/key.properties
 *.jks
 *.keystore

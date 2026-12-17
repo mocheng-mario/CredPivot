@@ -8,6 +8,10 @@ pub const MIN_COMPATIBLE_PROTOCOL: u32 = 2;
 #[serde(deny_unknown_fields)]
 pub struct DisconnectSession {pub vault_id:uuid::Uuid,pub generation:u64}
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncCiphertextRef { pub id: uuid::Uuid, pub generation: u64 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserKind {
@@ -107,10 +111,14 @@ pub enum AgentRequest {
     SyncCheckCompatibility {
         location: String,
         head: credpivot_core::sync::Head,
-        remote_ovb: String,
+        #[serde(default)] remote_ovb: String,
+        #[serde(default)] remote_file: Option<SyncCiphertextRef>,
         #[serde(default)]
         current: bool,
     },
+    SyncCiphertextBegin { generation: u64, #[serde(default)] empty: bool },
+    SyncCiphertextInspect { file: SyncCiphertextRef, #[serde(default)] metadata_only: bool },
+    SyncCiphertextEnd { file: SyncCiphertextRef },
     CloudStageBegin { id: uuid::Uuid, generation: u64, #[serde(default)] empty: bool },
     CloudStageEnd { id: uuid::Uuid },
     SyncS3HistoryIntent { plan_id: String },
@@ -128,15 +136,16 @@ pub enum AgentRequest {
         #[serde(default)] legacy_head: bool,
         #[serde(default)] head: Option<credpivot_core::sync::Head>,
         #[serde(default)] remote_ovb: Option<String>,
+        #[serde(default)] remote_file: Option<SyncCiphertextRef>,
         #[serde(default)] strategy: Option<String>,
         #[serde(default)] remote_password: String,
     },
     SyncResolve { plan_id: String, decisions: std::collections::BTreeMap<String,String> },
     SyncConflictPassword { plan_id: String, key: String, side: SyncConflictSide, password: String },
     SyncPreviewPage { plan_id: String, offset: usize, limit: usize },
-    SyncApply { plan_id: String, #[serde(default)] host_name: String },
+    SyncApply { plan_id: String, #[serde(default)] host_name: String, #[serde(default)] output_file: Option<SyncCiphertextRef> },
     SyncBackupForPlan { plan_id: String, host_name: String },
-    SyncApplyPrepared { plan_id: String, host_name: String, backup_ticket: String },
+    SyncApplyPrepared { plan_id: String, host_name: String, backup_ticket: String, #[serde(default)] output_file: Option<SyncCiphertextRef> },
     SyncPublishAuthorize {
         location: String,
         head: credpivot_core::sync::Head,
@@ -152,7 +161,8 @@ pub enum AgentRequest {
         #[serde(default)] disconnect_location:Option<String>, #[serde(default)] disconnect_session:Option<DisconnectSession>,
         #[serde(default)] bootstrap_head:Option<credpivot_core::sync::Head>,#[serde(default)] bootstrap_generation:Option<u64>},
     SyncGoogleDriveConfigure { settings: Option<credpivot_core::sync::GoogleDriveSettings> },
-    SyncBootstrapPrepare { location: String, head: credpivot_core::sync::Head, remote_ovb: String, password: String },
+    SyncBootstrapPrepare { location: String, head: credpivot_core::sync::Head, #[serde(default)] remote_ovb: String,
+        #[serde(default)] remote_file: Option<SyncCiphertextRef>, password: String },
     SyncBootstrapApply { plan_id: String },
     SyncBootstrapActivate { plan_id: String },
     SyncBootstrapCancel,
@@ -529,12 +539,16 @@ impl AgentRequest {
     }
 
     /// Release the runtime gate for long App workers and lightweight UI polling.
+    /// Polls and operation leases must not hold it while waiting for a sync transaction.
     /// Mutating sync work still checks the captured generation inside its transaction lane.
     pub fn uses_concurrent_app_worker(&self) -> bool {
         #[cfg(not(target_os = "android"))]
         if self.is_ssh_auth_log() { return true; }
         matches!(self, Self::VaultRehearseOvb { .. } | Self::SyncS3Verify { .. } | Self::SyncSessionWork { .. }
-            | Self::Ping | Self::Status | Self::SyncStatus | Self::SyncUnchanged {..} | Self::AppSettingsGet)
+            | Self::SyncCiphertextBegin { .. } | Self::SyncCiphertextInspect { .. } | Self::SyncCiphertextEnd { .. }
+            | Self::Ping | Self::Status | Self::SyncStatus | Self::SyncUnchanged {..} | Self::AppSettingsGet
+            | Self::AppOperation { .. } | Self::BrowserMfaPending { .. } | Self::PasskeyRequestsPending { .. }
+            | Self::SshAuthorizationsPending | Self::TerminalConnectPending)
     }
 
     #[cfg(not(target_os = "android"))]
@@ -555,6 +569,9 @@ impl AgentRequest {
             Self::SyncSessionWork { .. } => "sync_session_work",
             Self::SyncCompatibilityAccess { .. } => "sync_compatibility_access",
             Self::SyncCheckCompatibility { .. } => "sync_check_compatibility",
+            Self::SyncCiphertextBegin {..} => "sync_ciphertext_begin",
+            Self::SyncCiphertextInspect {..} => "sync_ciphertext_inspect",
+            Self::SyncCiphertextEnd {..} => "sync_ciphertext_end",
             Self::CloudStageBegin {..} => "cloud_stage_begin",
             Self::CloudStageEnd {..} => "cloud_stage_end",
             Self::SyncS3HistoryIntent { .. } => "sync_s3_history_intent",

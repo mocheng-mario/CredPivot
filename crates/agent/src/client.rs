@@ -50,11 +50,21 @@ pub async fn call_in_process(
 ) -> AgentResponse {
     // Release uses only an unguessable local ticket: even a now-locked window must be able to drop it.
     if let AgentRequest::CloudStageEnd{id}=req {return crate::cloud_scratch::finish(id);}
+    if let AgentRequest::SyncCiphertextEnd{file}=&req {return crate::cloud_scratch::end_sync(file);}
     // 自检仅判断会话是否过期，避免触发锁库时写入恢复点。
     if !req.is_read_only_vault_check() {
         expire_idle_session(state).await;
     }
     if let AgentRequest::CloudStageBegin{id,generation,empty}=req {return crate::cloud_scratch::begin(state,id,generation,empty).await;}
+    if let AgentRequest::SyncCiphertextBegin{generation,empty}=req {return crate::cloud_scratch::begin_sync(state,generation,empty).await;}
+    if let AgentRequest::SyncCiphertextInspect{file,metadata_only}=&req {
+        let vault={let st=state.lock().await; st.vault.clone()};
+        let v=vault.lock().await;
+        return match crate::cloud_scratch::inspect_sync(&v,file,*metadata_only) {
+            Ok(data)=>AgentResponse::ok(data),
+            Err(error)=>AgentResponse::err("vault",&error.to_string()),
+        };
+    }
     if let AgentRequest::SyncS3Verify { proof } = req {
         return crate::s3_proof::respond(state, proof).await;
     }

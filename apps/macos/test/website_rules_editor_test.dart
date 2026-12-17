@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:credpivot_macos/app_presentation.dart';
 import 'package:credpivot_macos/credentials_page.dart';
+import 'package:credpivot_macos/link_choice.dart';
 import 'package:credpivot_macos/totp_editor.dart';
 import 'package:credpivot_macos/website_rules_editor.dart';
 import 'package:flutter/material.dart';
@@ -213,6 +214,79 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('typing website rules keeps unrelated link widgets and saves the latest rule', (tester) async {
+    // 输入规则只更新规则组件；不应反复创建 MFA、SSH、通行密钥选择控件。
+    Map<String, dynamic>? savedRequest;
+    var validations = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final request = requestOf(call);
+      if (request['type'] == 'credential_save_website') savedRequest = request;
+      if ((request['action'] as Map?)?['action'] == 'website_settings_test') validations++;
+      return response({'items': [], 'credentials': [], 'groups': [], 'valid': true});
+    });
+    largeScreen(tester);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+      TextButton(onPressed: () => showLoginEditor(context), child: const Text('Open fixture')),
+    ))));
+    await tester.tap(find.text('Open fixture'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text(tr('websiteRules.build.text.item9')));
+    await tester.tap(find.text(tr('websiteRules.build.text.item9')));
+    await tester.pumpAndSettle();
+    final before = tester.widgetList<LinkChoice>(find.byType(LinkChoice)).toList();
+    expect(before, hasLength(3));
+    final uri = find.descendant(of: find.byType(WebsiteRulesEditor), matching: find.byType(TextFormField));
+    for (var i = 0; i < 10; i++) {
+      await tester.enterText(uri, 'https://example.invalid/$i');
+      await tester.pump();
+      final after = tester.widgetList<LinkChoice>(find.byType(LinkChoice)).toList();
+      for (var j = 0; j < before.length; j++) { expect(identical(before[j], after[j]), isTrue); }
+    }
+    expect(validations, 0);
+    await tester.tap(find.text(tr('common.save')));
+    await tester.pumpAndSettle();
+    expect(validations, 1);
+    expect((savedRequest?['website_rules'] as List).single['uri'], 'https://example.invalid/9');
+    expect(savedRequest?['website_matching_enabled'], isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('editing a rule clears the parent validation error and allows a corrected save', (tester) async {
+    var validations = 0;
+    Map<String, dynamic>? savedRequest;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final request = requestOf(call);
+      if ((request['action'] as Map?)?['action'] == 'website_settings_test' && ++validations == 1) {
+        return jsonEncode({'type': 'err', 'code': 'fixture_error', 'message': 'Fixture invalid rule'});
+      }
+      if (request['type'] == 'credential_save_website') savedRequest = request;
+      return response({'items': [], 'credentials': [], 'groups': [], 'valid': true});
+    });
+    largeScreen(tester);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+      TextButton(onPressed: () => showLoginEditor(context), child: const Text('Open fixture')),
+    ))));
+    await tester.tap(find.text('Open fixture'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text(tr('websiteRules.build.text.item9')));
+    await tester.tap(find.text(tr('websiteRules.build.text.item9')));
+    await tester.pumpAndSettle();
+    final uri = find.descendant(of: find.byType(WebsiteRulesEditor), matching: find.byType(TextFormField));
+    await tester.enterText(uri, 'invalid fixture');
+    await tester.tap(find.text(tr('common.save')));
+    await tester.pumpAndSettle();
+    expect(find.text('Fixture invalid rule'), findsOneWidget);
+    expect(savedRequest, isNull);
+    await tester.enterText(uri, 'https://example.invalid/corrected');
+    await tester.pumpAndSettle();
+    expect(find.text('Fixture invalid rule'), findsNothing);
+    await tester.tap(find.text(tr('common.save')));
+    await tester.pumpAndSettle();
+    expect(validations, 2);
+    expect((savedRequest?['website_rules'] as List).single['uri'], 'https://example.invalid/corrected');
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('changing only the switch participates in login discard confirmation', (tester) async {
     messenger.setMockMethodCallHandler(channel, (_) async => response({'items': [], 'groups': [], 'credentials': []}));

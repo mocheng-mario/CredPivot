@@ -6,6 +6,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -209,7 +210,7 @@ pub(crate) fn sweep(base: &Path, active: &Path) -> io::Result<()> {
 
 pub(crate) struct Work {
     id: Uuid,
-    space: Space,
+    space: Arc<Space>,
     path: PathBuf,
     closed: bool,
 }
@@ -221,6 +222,10 @@ impl Work {
         let space = Space::open_for(base, active, true,kind)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
         space.sweep()?;
+        Self::in_space(Arc::new(space))
+    }
+    fn in_space(space:Arc<Space>)->io::Result<Self>{
+        let kind=space.kind;
         let id = Uuid::new_v4();
         let path = space.path.join(format!("run-{id}"));
         if fs::symlink_metadata(&path).is_ok() {
@@ -245,6 +250,16 @@ impl Work {
     }
     pub(crate) fn new_cloud(base:&Path,active:&Path)->io::Result<Self>{
         let work=Self::for_kind(base,active,Kind::Cloud)?;
+        OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(work.path.join("ciphertext"))?;
+        Ok(work)
+    }
+    // Concurrent sync files share the namespace lease, never a file or a cleanup receipt.
+    pub(crate) fn sibling_cloud(&self, active:&Path)->io::Result<Self>{
+        let active=match active.canonicalize(){Ok(path)=>path,
+            Err(e) if e.kind()==io::ErrorKind::NotFound && active.is_absolute()=>active.to_owned(),Err(e)=>return Err(e)};
+        if self.space.kind!=Kind::Cloud || overlaps(&active,&self.space.path){return Err(invalid());}
+        let work=Self::in_space(self.space.clone())?;
         OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
             .open(work.path.join("ciphertext"))?;
         Ok(work)

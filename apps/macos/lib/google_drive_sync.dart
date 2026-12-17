@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:flutter/services.dart';
 
 import 'agent_bridge.dart';
+import 'sync_ciphertext.dart';
 import 'app_ui.dart';
 
 const googleDriveProvider = 'google_drive';
@@ -25,12 +26,14 @@ class GoogleDriveConnection {
 }
 
 class _DriveReply {
-  const _DriveReply(this.status, this.bytes, this.location, this.date);
+  const _DriveReply(this.status, this.bytes, this.location, this.date, {this.digest, this.transferredBytes});
 
   final int status;
   final Uint8List bytes;
   final String? location;
   final String? date;
+  final String? digest;
+  final int? transferredBytes;
 
   Map<String, dynamic> get object {
     try {
@@ -286,6 +289,7 @@ class GoogleDriveSync {
 
   Future<_DriveReply> _http(int generation, String method, Uri uri, {
     Map<String, String> headers = const {}, List<int>? bytes, int limit = 1024 * 1024,
+    SyncCiphertext? bodyFile, SyncCiphertext? outputFile, bool digest = false,
   }) async {
     _check(generation);
     if (Platform.isMacOS) {
@@ -300,6 +304,9 @@ class GoogleDriveSync {
           'headers': headers,
           'limit': limit,
           if (bytes != null) 'body': bytes is Uint8List ? bytes : Uint8List.fromList(bytes),
+          if (bodyFile != null) 'body_file': bodyFile.ticket,
+          if (outputFile != null) 'output_file': outputFile.ticket,
+          if (digest) 'digest': true,
         });
         _check(generation);
         if (reply == null) throw error('sync.errors.network');
@@ -308,7 +315,8 @@ class GoogleDriveSync {
         if ((location != null && location is! String) || (date != null && date is! String)) {
           throw error('sync.errors.format');
         }
-        return _DriveReply(status, body, location as String?, date as String?);
+        return _DriveReply(status, body, location as String?, date as String?,
+            digest: reply['sha256'] as String?, transferredBytes: reply['bytes'] as int?);
       } on PlatformException {
         _check(generation);
         rethrow;
@@ -321,14 +329,26 @@ class GoogleDriveSync {
       final request = await client.openUrl(method, uri).timeout(timeout);
       request.followRedirects = false;
       headers.forEach((name, value) => request.headers.set(name, value));
-      if (bytes != null) {
+      if (bodyFile != null) {
+        if (bytes != null || bodyFile.bytes == null) throw error('sync.errors.format');
+        request.contentLength = bodyFile.bytes!;
+        await request.addStream(bodyFile.openRead()).timeout(timeout);
+      } else if (bytes != null) {
         request.contentLength = bytes.length;
         request.add(bytes);
       }
       final response = await request.close().timeout(timeout);
+      final ceiling = (outputFile != null || digest) && response.statusCode != 200 ? min(limit, 65536) : limit;
+      if (response.contentLength > ceiling) throw error('sync.errors.responseTooLarge');
+      if ((outputFile != null || digest) && response.statusCode == 200) {
+        final copied = await SyncCiphertext.consume(response.timeout(timeout), path: outputFile?.path, limit: ceiling);
+        _check(generation);
+        return _DriveReply(response.statusCode, Uint8List(0), response.headers.value('location'),
+            response.headers.value(HttpHeaders.dateHeader), digest: copied.sha256, transferredBytes: copied.bytes);
+      }
       final body = BytesBuilder(copy: false);
       await for (final chunk in response.timeout(timeout)) {
-        if (body.length + chunk.length > limit) throw error('sync.errors.responseTooLarge');
+        if (body.length + chunk.length > ceiling) throw error('sync.errors.responseTooLarge');
         body.add(chunk);
       }
       _check(generation);
@@ -518,13 +538,14 @@ class GoogleDriveSync {
   Future<_DriveReply> _drive(int generation, GoogleDriveConnection session, String method, String path, {
     Map<String, String> query = const {}, Map<String, String> headers = const {},
     String? contentType, List<int>? bytes, int limit = 1024 * 1024,
+    SyncCiphertext? bodyFile, SyncCiphertext? outputFile, bool digest = false,
   }) async {
     final uri = Uri.https('www.googleapis.com', path, query);
     Future<_DriveReply> send() => _http(generation, method, uri, headers: {
       ...headers,
       'authorization': 'Bearer ${session.token}',
       if (contentType != null) 'content-type': contentType,
-    }, bytes: bytes, limit: limit);
+    }, bytes: bytes, limit: limit, bodyFile: bodyFile, outputFile: outputFile, digest: digest);
 
     if (session.token.isEmpty || !DateTime.now().isBefore(session.expires)) {
       await _renew(generation, session);
@@ -1105,33 +1126,40 @@ class GoogleDriveSync {
   }
 
   Future<Map<String, dynamic>> _read(int generation, GoogleDriveConnection session,
-      Map<String, dynamic> config, Map<String, dynamic> args) async {
+      Map<String, dynamic> config, Map<String, dynamic> args, {bool bootstrap = false}) async {
     await _verifyFolder(generation, session, config);
     final tip = await _tip(generation, session, config);
     if (tip == null) return {'empty': true, 'location': config['location'], 'legacy_head': config['_legacy_layout'] == true};
     if (args['head_only'] == true) return {'head_only':true, 'head':tip.head, 'location':config['location'], 'etag':tip.id};
     if (args['etag'] == tip.id) return {'not_modified': true, 'location': config['location'], 'etag': tip.id};
-    final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${tip.snapshotId}',
-        query: {'alt': 'media'}, limit: _maxSnapshot);
-    if (snapshot.status == 404 && (await _tip(generation, session, config))?.id != tip.id) {
-      throw error('sync.errors.remoteChanged');
-    }
-    _expect(snapshot, {200}, failure: 'sync.errors.integrity');
-    if (await _hash(snapshot.bytes) != tip.head['sha256']) throw error('sync.errors.integrity');
-    _check(generation);
-    return {
-      'location': config['location'], 'etag': tip.id, 'head': tip.head,
-      'remote_ovb': base64Encode(snapshot.bytes),
-    };
+    final file = await SyncCiphertext.create(empty: bootstrap);
+    var handedOff = false;
+    try {
+      final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${tip.snapshotId}',
+          query: {'alt': 'media'}, limit: _maxSnapshot, outputFile: file);
+      if (snapshot.status == 404 && (await _tip(generation, session, config))?.id != tip.id) {
+        throw error('sync.errors.remoteChanged');
+      }
+      _expect(snapshot, {200}, failure: 'sync.errors.integrity');
+      if (snapshot.digest != tip.head['sha256']) throw error('sync.errors.integrity');
+      _check(generation);
+      handedOff = true;
+      return {
+        'location': config['location'], 'etag': tip.id, 'head': tip.head,
+        'remote_file': file.ticket, 'remote_bytes': snapshot.transferredBytes,
+      };
+    } finally { if (!handedOff) await file.dispose(); }
   }
 
   Future<_DriveReply> _create(int generation, GoogleDriveConnection session, Map<String, dynamic> metadata,
-      Uint8List bytes, String type, {bool ignoreDefaultVisibility = false}) async {
-    if (bytes.length > 5 * 1000 * 1000) {
+      Uint8List? bytes, String type, {bool ignoreDefaultVisibility = false, SyncCiphertext? file}) async {
+    final length = file?.bytes ?? bytes?.length;
+    if (length == null || (file != null && bytes != null)) throw error('sync.errors.format');
+    if (file != null || length > 5 * 1000 * 1000) {
       final start = await _drive(generation, session, 'POST', '/upload/drive/v3/files',
           query: {'uploadType': 'resumable', 'fields': 'id,sha256Checksum',
             if (ignoreDefaultVisibility) 'ignoreDefaultVisibility': 'true'},
-          headers: {'x-upload-content-type': type, 'x-upload-content-length': '${bytes.length}'},
+          headers: {'x-upload-content-type': type, 'x-upload-content-length': '$length'},
           contentType: 'application/json', bytes: utf8.encode(jsonEncode(metadata)));
       if (start.status == 409) return start;
       _expect(start, {200}, failure: 'sync.errors.upload');
@@ -1142,13 +1170,13 @@ class GoogleDriveSync {
         throw error('sync.errors.format');
       }
       return _drive(generation, session, 'PUT', uri.path, query: uri.queryParameters,
-          contentType: type, bytes: bytes);
+          contentType: type, bytes: bytes, bodyFile: file);
     }
     final boundary = _randomString();
     final body = BytesBuilder(copy: false)
       ..add(utf8.encode('--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${jsonEncode(metadata)}\r\n'))
       ..add(utf8.encode('--$boundary\r\nContent-Type: $type\r\n\r\n'))
-      ..add(bytes)
+      ..add(bytes!)
       ..add(utf8.encode('\r\n--$boundary--\r\n'));
     return _drive(generation, session, 'POST', '/upload/drive/v3/files',
         query: {'uploadType': 'multipart', 'fields': 'id,sha256Checksum',
@@ -1163,9 +1191,9 @@ class GoogleDriveSync {
     var checksum = file['sha256Checksum'];
     if (checksum == null) {
       final saved = await _drive(generation, session, 'GET', '/drive/v3/files/$id',
-          query: {'alt': 'media'}, limit: _maxSnapshot);
+          query: {'alt': 'media'}, limit: _maxSnapshot, digest: true);
       _expect(saved, {200}, failure: 'sync.errors.integrity');
-      checksum = await _hash(saved.bytes);
+      checksum = saved.digest;
     }
     if (checksum != expectedHash) throw error('sync.errors.integrity');
   }
@@ -1275,7 +1303,9 @@ class GoogleDriveSync {
     if (args['location'] != config['location']) throw error('sync.errors.configuration');
     final head = Map<String, dynamic>.from(args['head'] as Map);
     final resume = args['resume'] == true;
-    final archive = resume ? null : base64Decode(args['ovb'] as String);
+    final archiveFile = !resume && args['ovb_file'] != null ? await SyncCiphertext.inspect(args['ovb_file']) : null;
+    final archive = resume || archiveFile != null ? null : base64Decode(args['ovb'] as String);
+    if (archiveFile != null && archiveFile.sha256Hex != head['sha256']) throw error('sync.errors.integrity');
     if (archive != null && (archive.length > _maxSnapshot || await _hash(archive) != head['sha256'])) {
       throw error('sync.errors.integrity');
     }
@@ -1359,7 +1389,7 @@ class GoogleDriveSync {
     final stagedMetadata = resume && backups != null && metadata != null &&
         await _verifySnapshotMetadata(generation, session, backups, metadata, snapshot, slot, head);
     await _checkStorage(generation, session, folder, args['storage_limit_bytes'],
-        (archive?.length ?? 0) + recordBytes.length + (metadata == null || stagedMetadata ? 0 : metadataBytes.length));
+        (archiveFile?.bytes ?? archive?.length ?? 0) + recordBytes.length + (metadata == null || stagedMetadata ? 0 : metadataBytes.length));
     if (!matchesBase(await currentVersion())) throw error('sync.errors.remoteChanged');
 
     if (await authorize({'slot': slot, 'snapshot_id': snapshot, 'next_id': next,
@@ -1375,11 +1405,11 @@ class GoogleDriveSync {
       await _protectPreviousSnapshot(generation, session, folder, protectedVersion);
       await authorize();
     }
-    if (archive != null) {
+    if (archive != null || archiveFile != null) {
       final uploaded = await _create(generation, session, {
         'id': snapshot, 'name': name, 'parents': [folder],
         'appProperties': {'credpivot': 'snapshot-v1', 'slot': slot, if (metadata != null) 'metadata': metadata},
-      }, archive, 'application/octet-stream');
+      }, archive, 'application/octet-stream', file: archiveFile);
       if (uploaded.status == 409) {
         if (!await verifyStaged(snapshot, metadata)) throw error('sync.errors.integrity');
       } else {
@@ -1548,12 +1578,15 @@ class GoogleDriveSync {
         metadata['trashed'] != false || version.head['snapshot'] != 'snapshots/${metadata['name']}') {
       throw error('sync.errors.integrity');
     }
-    final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${version.snapshotId}',
-        query: {'alt': 'media'}, limit: _maxSnapshot);
-    _expect(snapshot, {200}, failure: 'sync.errors.integrity');
-    await _agent({'type': 'sync_check_compatibility', 'location': location,
-      'head': version.head, 'remote_ovb': base64Encode(snapshot.bytes), if (current) 'current': true});
-    _check(generation);
+    final input = await SyncCiphertext.create();
+    try {
+      final snapshot = await _drive(generation, session, 'GET', '/drive/v3/files/${version.snapshotId}',
+          query: {'alt': 'media'}, limit: _maxSnapshot, outputFile: input);
+      _expect(snapshot, {200}, failure: 'sync.errors.integrity');
+      await _agent({'type': 'sync_check_compatibility', 'location': location,
+        'head': version.head, 'remote_file': input.ticket, if (current) 'current': true});
+      _check(generation);
+    } finally { await input.dispose(); }
   }
 
   Future<Map<String, dynamic>> _manageStorage(int generation, GoogleDriveConnection session,
@@ -1948,10 +1981,10 @@ class GoogleDriveSync {
     var checksum = file['sha256Checksum'];
     if (checksum == null) {
       final content = await _drive(generation, session, 'GET', path,
-          query: {'alt': 'media'}, limit: _maxSnapshot);
+          query: {'alt': 'media'}, limit: _maxSnapshot, digest: true);
       if (content.status == 404) return _SnapshotPrune.skipped;
       _expect(content, {200}, failure: 'sync.cleanup.incomplete');
-      checksum = await _hash(content.bytes);
+      checksum = content.digest;
     }
     if (checksum != version.head['sha256']) throw error('sync.cleanup.incomplete');
     if (backups != null && metadata != null) {
@@ -2026,7 +2059,7 @@ class GoogleDriveSync {
     switch (method) {
       case 'webdavBootstrapRead':
       case 'webdavRead':
-        return _read(generation, session, config, args);
+        return _read(generation, session, config, args, bootstrap: bootstrap);
       case 'webdavProbe':
         await _verifyFolder(generation, session, config);
         return {'ok': true};

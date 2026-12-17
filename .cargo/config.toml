@@ -1,0 +1,3 @@
+[target.aarch64-apple-darwin]
+# 这两个库的 ARM 硬件后端需显式启用；仍由库在运行时检测，不强制 CPU 指令集。
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]

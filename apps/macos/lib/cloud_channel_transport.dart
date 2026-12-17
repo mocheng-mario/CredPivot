@@ -6,6 +6,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'sync_ciphertext.dart';
 
 enum RemoteChannel { dropbox, cloudkit, onedrive }
 
@@ -23,7 +24,10 @@ String localBinding(RemoteChannel c, String app, String owner) =>
     cloudDigest(utf8.encode('credpivot:cloud:v1:${c.name}:$app:$owner'));
 
 final class CloudReply {
-  CloudReply(this.status, this.headers, this.bytes);
+  CloudReply(this.status, this.headers, this.bytes, {this.digest, this.transferredBytes});
+  final String? digest;
+  final int? transferredBytes;
+  int get size => transferredBytes ?? bytes.length;
   final int status;
   final Map<String, String> headers;
   final Uint8List bytes;
@@ -33,6 +37,43 @@ final class CloudReply {
       if (o is Map<String, dynamic>) return o;
     } catch (_) {}
     return cloudFail('integrity');
+  }
+}
+
+// No producer runs before HTTP subscribes. Cleanup also closes a paused file reader.
+final class _CloudFileRequest extends http.BaseRequest with http.Abortable {
+  _CloudFileRequest(super.method, super.url, this.file, this.abortTrigger, this.check);
+  final File file;
+  final void Function() check;
+  @override
+  final Future<void> abortTrigger;
+  StreamIterator<List<int>>? _reader;
+  Future<void>? _closing;
+  bool _closed = false;
+
+  @override
+  http.ByteStream finalize() {
+    super.finalize();
+    return http.ByteStream(_body());
+  }
+
+  Stream<List<int>> _body() async* {
+    if (_closed) throw http.RequestAbortedException(url);
+    check();
+    final reader = _reader = StreamIterator(file.openRead(0, contentLength));
+    try {
+      while (await reader.moveNext()) {
+        if (_closed) throw http.RequestAbortedException(url);
+        check();
+        yield reader.current;
+      }
+      check();
+    } finally { await close(); }
+  }
+
+  Future<void> close() {
+    _closed = true;
+    return _closing ??= _reader?.cancel() ?? Future<void>.value();
   }
 }
 
@@ -52,6 +93,9 @@ class CloudWire {
   Future<CloudReply> req(String method, Uri uri,
       {Map<String, String> headers = const {},
       List<int>? body,
+      SyncCiphertext? bodyFile,
+      SyncCiphertext? outputFile,
+      bool digest = false,
       int limit = maxCloudHead,
       bool write = false,
       Future<void> Function()? guard}) async {
@@ -68,12 +112,24 @@ class CloudWire {
       if (!abort.isCompleted) abort.complete();
     });
     bool sent = false;
+    _CloudFileRequest? fileRequest;
     Future<CloudReply> perform() async {
-      final r = http.AbortableRequest(method, uri, abortTrigger: abort.future)
-        ..followRedirects = false
-        ..maxRedirects = 0
-        ..headers.addAll(headers);
-      if (body != null) r.bodyBytes = body;
+      if (bodyFile != null && body != null) cloudFail('integrity');
+      final http.BaseRequest r = bodyFile == null
+          ? http.AbortableRequest(method, uri, abortTrigger: abort.future)
+          : (fileRequest = _CloudFileRequest(method, uri, File(bodyFile.path), abort.future, () {
+              if (abort.isCompleted || closed) cloudFail('cancelled');
+            }));
+      r.followRedirects = false;
+      r.maxRedirects = 0;
+      r.headers.addAll(headers);
+      if (body != null) (r as http.Request).bodyBytes = body;
+      int? fileLength;
+      if (bodyFile != null) {
+        fileLength = await File(bodyFile.path).length();
+        if (fileLength == 0 || fileLength > maxCloudBlob) cloudFail('size');
+        r.contentLength = fileLength;
+      }
       if (guard != null) await guard();
       if (abort.isCompleted || closed) cloudFail('cancelled');
       sent = true;
@@ -82,6 +138,14 @@ class CloudWire {
           ? limit
           : maxCloudHead;
       if ((response.contentLength ?? 0) > ceiling) cloudFail('size');
+      if (response.statusCode >= 200 && response.statusCode < 300 && (outputFile != null || digest)) {
+        if (outputFile != null && await File(outputFile.path).length() != 0) cloudFail('integrity');
+        final copied = await SyncCiphertext.consume(response.stream.map((chunk) {
+          if (abort.isCompleted || closed) cloudFail('cancelled'); return chunk;
+        }), path: outputFile?.path, limit: ceiling, ciphertext: false);
+        return CloudReply(response.statusCode, response.headers, Uint8List(0),
+            digest: copied.sha256, transferredBytes: copied.bytes);
+      }
       final b = BytesBuilder(copy: false);
       await for (final c in response.stream) {
         if (abort.isCompleted || closed) cloudFail('cancelled');
@@ -107,6 +171,7 @@ class CloudWire {
     } finally {
       timer.cancel();
       if (!abort.isCompleted) abort.complete();
+      await fileRequest?.close();
     }
   }
 }
@@ -270,15 +335,19 @@ final class PublicClient {
 }
 
 final class RevisionObject {
-  RevisionObject(this.bytes, this.revision);
+  RevisionObject(this.bytes, this.revision, {String? digest, this.transferredBytes}) : _digest = digest;
   final Uint8List bytes;
   final String revision;
+  final String? _digest;
+  final int? transferredBytes;
+  int get size => transferredBytes ?? bytes.length;
+  String get digest => _digest ?? cloudDigest(bytes);
 }
 
 abstract interface class RevisionStore {
-  Future<RevisionObject?> get(String key, int limit);
+  Future<RevisionObject?> get(String key, int limit, {SyncCiphertext? outputFile, bool digest = false});
   Future<void> put(String key, Uint8List bytes, String? expected,
-      Future<void> Function() guard);
+      Future<void> Function() guard, {SyncCiphertext? bodyFile});
 }
 
 void checkKey(String key) {
@@ -316,15 +385,16 @@ final class DropboxStore implements RevisionStore {
   static bool revision(Object? v) =>
       v is String && RegExp(r'^[a-fA-F0-9]{9,128}$').hasMatch(v);
   @override
-  Future<RevisionObject?> get(String key, int limit) async {
+  Future<RevisionObject?> get(String key, int limit, {SyncCiphertext? outputFile, bool digest = false}) async {
     final p = name(key);
+    if ((outputFile != null || digest) && !key.endsWith('.ovb')) cloudFail('integrity');
     final r = await wire.req(
         'POST', Uri.https('content.dropboxapi.com', '/2/files/download'),
         headers: {
           ...headers,
           'Dropbox-API-Arg': jsonEncode({'path': p})
         },
-        limit: limit);
+        limit: limit, outputFile: outputFile, digest: digest);
     if (r.status == 409) {
       final e = r.object()['error'];
       if (e is Map &&
@@ -342,14 +412,16 @@ final class DropboxStore implements RevisionStore {
     }
     if (m['path_lower'] != p ||
         !revision(m['rev']) ||
-        m['size'] != r.bytes.length) cloudFail('integrity');
-    return RevisionObject(r.bytes, m['rev'] as String);
+        m['size'] != r.size) cloudFail('integrity');
+    return RevisionObject(r.bytes, m['rev'] as String, digest: r.digest, transferredBytes: r.transferredBytes);
   }
 
   @override
   Future<void> put(String key, Uint8List bytes, String? expected,
-      Future<void> Function() guard) async {
+      Future<void> Function() guard, {SyncCiphertext? bodyFile}) async {
     if (expected != null && !revision(expected)) cloudFail('integrity');
+    if (bodyFile != null && (bytes.isNotEmpty || !key.endsWith('.ovb'))) cloudFail('integrity');
+    final size = bodyFile == null ? bytes.length : await File(bodyFile.path).length();
     final p = name(key);
     final r = await wire.req(
         'POST', Uri.https('content.dropboxapi.com', '/2/files/upload'),
@@ -368,7 +440,7 @@ final class DropboxStore implements RevisionStore {
             'mute': true
           })
         },
-        body: bytes);
+        body: bodyFile == null ? bytes : null, bodyFile: bodyFile);
     if (r.status == 409) {
       final e = r.object()['error'];
       if (e is Map && e['.tag'] == 'path') {
@@ -383,6 +455,6 @@ final class DropboxStore implements RevisionStore {
     final m = r.object();
     if (m['path_lower'] != p ||
         !revision(m['rev']) ||
-        m['size'] != bytes.length) cloudFail('uncertain');
+        m['size'] != size) cloudFail('uncertain');
   }
 }

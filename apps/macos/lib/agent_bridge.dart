@@ -902,19 +902,24 @@ class AgentBridge {
     return Map<String, dynamic>.from(payloadOf(resp)['item'] as Map? ?? {});
   }
 
-  static Future<List<Map<String, dynamic>>> listCredentials([String? query, String? partitionId]) async {
+  static Future<List<Map<String, dynamic>>> listCredentials([
+    String? query, String? partitionId, bool Function()? isCurrent,
+  ]) async {
     // 分页取元数据，避免超过 200 条后旧账号和服务器关联选项静默消失。
     final items = <Map<String, dynamic>>[];
     final seen = <String>{};
     var offset = 0;
     final scope = partitionId ?? activePartitionId;
     while (true) {
+      // 已失效的页面不再读取后续分页，也不能把部分目录当成完整结果返回。
+      if (isCurrent?.call() == false) throw StateError('Credential request is no longer current');
       final resp = await request({
         'type': 'credential_list',
         if (query != null && query.isNotEmpty) 'query': query,
         'limit': 200,
         'offset': offset,
       }, partitionId: scope);
+      if (isCurrent?.call() == false) throw StateError('Credential request is no longer current');
       final page = payloadOf(resp)['items'] as List<dynamic>? ?? [];
       final previousCount = items.length;
       // 分页期间账号可能被更新而移动位置，避免重复项破坏选择框状态。

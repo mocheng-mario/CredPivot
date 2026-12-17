@@ -348,6 +348,7 @@ impl VaultSession {
 
     /// 丢掉内存中的密钥，不写恢复点。重置前使用，避免把即将删除的库再备份一份。
     pub fn discard_secrets(&mut self) {
+        crate::cloud_scratch::clear_sync();
         self.s3_receipt = None;
         self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();
@@ -373,6 +374,7 @@ impl VaultSession {
     }
 
     pub fn lock(&mut self) {
+        crate::cloud_scratch::clear_sync();
         self.s3_receipt = None;
         self.rehearsal_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.app_operations.clear();

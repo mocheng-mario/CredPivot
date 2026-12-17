@@ -2,6 +2,7 @@ import '../lib/google_drive_sync.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:credpivot_macos/agent_bridge.dart';
@@ -99,6 +100,30 @@ void main() {
     final messenger=TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     final profile=await Directory.systemTemp.createTemp('credpivot-idle-fixture-');
     addTearDown(()=>profile.delete(recursive:true));
+    var fileSerial=0,releasedFiles=0;
+    final ciphertextFiles=<String,File>{};
+    Future<Map<String,dynamic>> beginFile() async {
+      final id='idle-${++fileSerial}';
+      final file=await File('${profile.path}/$id.ovb').create();
+      ciphertextFiles[id]=file;
+      return {'file':{'id':id,'generation':9},'path':file.path,'bytes':0};
+    }
+    Future<Map<String,dynamic>> fileRequest(Map request) async {
+      if(request['type']=='sync_ciphertext_begin'){
+        expect(request['generation'],9);return beginFile();
+      }
+      final ticket=request['file'] as Map;
+      expect(ticket['generation'],9);
+      final id=ticket['id'] as String;
+      if(request['type']=='sync_ciphertext_end'){
+        final file=ciphertextFiles.remove(id);
+        if(file!=null){await file.delete();releasedFiles++;}
+        return {'released':true};
+      }
+      final file=ciphertextFiles[id]!;
+      final data=await file.readAsBytes();
+      return {'file':ticket,'path':file.path,'bytes':data.length,'sha256':sha256.convert(data).toString()};
+    }
     final loc='a'*64;
     Map<String,dynamic> head={'revision':'one','mac':'signed-one'};
     String? tag='"v1"';
@@ -132,7 +157,10 @@ void main() {
           expect((c.arguments as Map)['expected_location'],loc);
           probe++;if(offline)throw PlatformException(code:'sync.errors.network');
           return {'location':loc,'head_only':true,'etag':tag,'head':head};}
-        blob++;return {'location':loc,'head':head,'etag':tag,'remote_ovb':'aGVsbG8='};
+        blob++;
+        final remote=await beginFile(),data=utf8.encode('OVB1synthetic idle snapshot');
+        await File(remote['path'] as String).writeAsBytes(data);
+        return {'location':loc,'head':head,'etag':tag,'remote_file':remote['file'],'remote_bytes':data.length};
       }
       if(c.method=='webdavCleanup'){expect((c.arguments as Map)['cleanup_meter'],isA<int>());cleanup++;return {'completed':true};}
       if(c.method=='webdavSyncSettings'){settingsSync++;return {'failed':[]};}
@@ -143,6 +171,7 @@ void main() {
       final type=req['type'];ops.add(type as String);
       final res=switch(type){
         'status'=>{'unlocked':true,'vault_lock_generation':9},
+        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_end'=>await fileRequest(req),
         'app_settings_get'=>{'settings':{},'path':'${profile.path}/settings.json'},'sync_policy_get'=>{'policy':scopes},
         'sync_status'=>(){status++;return {'connected':true,'location':loc,'known_head':head,'pending_upload':pending,
           'version_check_ready':proofSaved && stateMatches && !pending,
@@ -150,11 +179,15 @@ void main() {
         'sync_prepare'=>(){
           prepared++;
           expect(req['version_token'], tag);
+          expect(req.containsKey('remote_ovb'),false);
+          expect(ciphertextFiles.containsKey((req['remote_file'] as Map)['id']),true);
           return {'plan_id':'p','conflicts':[]};
         }(),
         'sync_backup_for_plan'=>{'backup_ticket':'test-ticket','backup_required':false},
         'sync_apply' || 'sync_apply_prepared'=>(){
           applied++;
+          // Prepare must release the downloaded file; Apply owns only its output ticket.
+          expect(ciphertextFiles.keys,[(req['output_file'] as Map)['id']]);
           proofSaved=tag!=null;
           verifiedTag=tag??'';
           return {'verified_idle':proofSaved,'changed':false,'no_upload':true};
@@ -180,7 +213,7 @@ void main() {
     expect(settingsSync,baseSettings+2);expect(baseCleanup,greaterThanOrEqualTo(1));
     expect(cleanup,baseCleanup,reason:'read-only vault probes never run remote backup retention');
     expect(status,greaterThan(2));
-    final workBefore=[blob,prepared,applied,published,cleanup,settingsSync];
+    final workBefore=[blob,prepared,applied,published,cleanup,settingsSync,fileSerial,releasedFiles];
     ops.clear();
     final initialSamples = beginSamples;
     int versionRows() => ctrl.monitor.rows.where((row) => row.trigger == 'versionCheck').length;
@@ -210,7 +243,7 @@ void main() {
     offline=false;ctrl.status['pending_upload']=true;ops.clear();
     expect(await ctrl.checkVersionOnly(),VaultVersionVerdict.needsFull);expect(ops,isEmpty);
     ctrl.status['pending_upload']=false;
-    expect([blob,prepared,applied,published,cleanup,settingsSync],workBefore,
+    expect([blob,prepared,applied,published,cleanup,settingsSync,fileSerial,releasedFiles],workBefore,
         reason:'standalone never runs pending/ACK/cleanup/independent settings or any vault payload');
     expect(cfg['automatic'],true);
     stateMatches=false;await ctrl.check();expect(prepared,2);
@@ -218,6 +251,7 @@ void main() {
     tag=null;await ctrl.check();expect(prepared,4);
     pending=true;await ctrl.check();expect(published,1);expect(prepared,4);
     expect(ctrl.error,isEmpty);
+    expect(ciphertextFiles,isEmpty);expect(releasedFiles,fileSerial);
   });
 
   for (final fullSync in [false, true]) {

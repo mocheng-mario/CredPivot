@@ -20,6 +20,7 @@ import 'google_drive_sync.dart';
 import 'sync_scopes.dart';
 import 'sync_schedule.dart';
 import 'sync_monitor.dart';
+import 'sync_ciphertext.dart';
 
 enum VaultVersionVerdict { unchanged, needsFull, unavailable }
 
@@ -673,16 +674,18 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     bool isCurrent() => epoch == _epoch && unlocked && settings['location'] == location;
     progress = 'sync.progress.preparing';
     notifyListeners();
+    Map<String, dynamic>? source;
     try {
       monitor.stage('download');
       // Full fallback is unconditional. Keep only small metadata for Apply, not an
       // entire base64 OVB for as long as the user leaves a preview or password dialog open.
-      final source = await _native('webdavRead');
+      source = await _native('webdavRead');
       if (!isCurrent()) return;
       if (source['not_modified'] == true || source['location'] != location) throw StateError('sync context changed');
       _remote = {for (final key in ['head','etag','location','empty','legacy_head'])
         if (source.containsKey(key)) key:source[key]};
       if (source['remote_ovb'] is String) monitor.transferred(source['remote_ovb'] as String, upload:false);
+      if (source['remote_bytes'] is int) monitor.transferredBytes(source['remote_bytes'] as int, upload:false);
       monitor.stage('prepare');
       final result = await _agent({
         'type': 'sync_prepare',
@@ -690,7 +693,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         'head': source['head'],
         if (manualCloud && source['etag'] is String) 's3_etag': usesRevisionCloud?boundRevision(source['etag'] as String):source['etag'],
         if (!manualCloud && source['etag'] is String) 'version_token': source['etag'],
-        'remote_ovb': source['remote_ovb'],
+        if (source['remote_file'] != null) 'remote_file': source['remote_file']
+        else 'remote_ovb': source['remote_ovb'],
         if (source['legacy_head'] == true) 'legacy_head': true,
         if (!canUploadVault) 'download_only': true,
         if (strategy != null) 'strategy': strategy,
@@ -701,6 +705,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       preview = result;
     } catch (_) {
       if (isCurrent()) rethrow;
+    } finally {
+      await SyncCiphertext.release(source?['remote_file']);
     }
   }
 
@@ -866,10 +872,12 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     compatibilityResult = '';
     compatibilityPendingResult = '';
     notifyListeners();
+    Map<String, dynamic>? remoteSource;
     try {
       await AgentBridge.withVaultOperation(() async {
         // 独立读取，避免进入会确认待发布任务或自动应用的同步流程。
         final remote = await _native('webdavRead', {'compatibility_only': true});
+        remoteSource = remote;
         if (!isCurrent()) return;
         if (remote['location'] != location) throw AgentException('sync_error', 'sync.errors.configuration');
         if (remote['empty'] == true) {
@@ -882,7 +890,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           'type': 'sync_check_compatibility',
           'location': location,
           'head': remote['head'],
-          'remote_ovb': remote['remote_ovb'],
+          if (remote['remote_file'] != null) 'remote_file': remote['remote_file']
+          else 'remote_ovb': remote['remote_ovb'],
         });
         if (!isCurrent()) return;
         if (_compatibilityBlocked) {
@@ -911,6 +920,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         // 无法读取本机待发布状态时，保留原自检错误。
       }
     } finally {
+      await SyncCiphertext.release(remoteSource?['remote_file']);
       busy = false;
       progress = '';
       notifyListeners();
@@ -1266,6 +1276,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
     final remote = await _native('webdavRead');
+    await SyncCiphertext.release(remote['remote_file']);
     if (epoch != _epoch || !unlocked || settings['location'] != location || remote['location'] != location && remote['empty'] != true) {
       return true;
     }
@@ -1301,6 +1312,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     final Map<String, dynamic> remote;
     try {
       remote = await _native('webdavRead');
+      await SyncCiphertext.release(remote['remote_file']);
     } catch (_) {
       try { await lock.release(); } catch (_) {}
       rethrow;
@@ -1453,6 +1465,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       if (limit != null) 'storage_limit_bytes': limit * _bytesPerMiB,
     };
     if (request['ovb'] is String) monitor.transferred(request['ovb'] as String, upload:true);
+    if (request['ovb_bytes'] is int) monitor.transferredBytes(request['ovb_bytes'] as int, upload:true);
     if (_usesNutstoreWebDav) {
       if (!canUploadVault) return null;
       return _sendLockedPublication(epoch, location, payload);
@@ -1509,7 +1522,10 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
     bool current() => epoch == _epoch && unlocked && settings['location'] == location &&
         preview['plan_id'] == planId;
     var lockHandled = false;
+    SyncCiphertext? outputFile;
     try {
+      if (!current()) return;
+      outputFile = await SyncCiphertext.create();
       if (!current()) return;
       if (manualCloud && expectedHead != null) {
         // The native plan chooses archive, read-only verification or no work. Never send a writable fallback.
@@ -1518,8 +1534,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
         if (!current()) return;
       }
       final host=hostInfo['sync_host_name']?.toString()??'';
-      // 两个阶段共享一次重新认证机会。只重试 Agent 在写入前明确拒绝的请求。
-      var retryAuth = automatic || !Platform.isMacOS ? null : reauthenticate;
+      // 手动同步在各平台最多重新认证一次；macOS 的两个阶段共享此机会。
+      // 只重试 Agent 在写入前明确拒绝的请求。
+      var retryAuth = automatic ? null : reauthenticate;
       Future<Map<String, dynamic>?> authorized(Future<Map<String, dynamic>> Function() action) async {
         try {
           return await action();
@@ -1535,7 +1552,8 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       if (!current() || (Platform.isMacOS && saved == null)) return;
       monitor.stage('apply');progress='sync.progress.applying';notifyListeners();
       final request = {'type': saved==null?'sync_apply':'sync_apply_prepared', 'plan_id': planId,
-        if(saved!=null)'backup_ticket':saved['backup_ticket'], 'host_name':host};
+        if(saved!=null)'backup_ticket':saved['backup_ticket'], 'host_name':host,
+        'output_file':outputFile.ticket};
       final result = await authorized(() => _agent(request));
       if (result == null || epoch != _epoch || !unlocked) return;
       monitor.localBackup(result['local_backup_sample']);
@@ -1556,7 +1574,9 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
           'etag': tag,
           'expected_head': expectedHead,
           'head': result['head'],
-          'ovb': result['ovb'],
+          if (result['ovb_file'] != null) 'ovb_file': result['ovb_file']
+          else 'ovb': result['ovb'],
+          if (result['ovb_bytes'] != null) 'ovb_bytes': result['ovb_bytes'],
         });
         if (published == null) return;
         cleanupHead = result['head'];
@@ -1574,6 +1594,7 @@ class WebDavSync extends ChangeNotifier with WidgetsBindingObserver {
       }
       rethrow;
     } finally {
+      await outputFile?.dispose();
       // 包括备份后取消和会话失效。release 会保留 Head 写入结果未明的锁。
       if (heldLock != null && !lockHandled) {
         try { await heldLock.release(); } catch (_) {}

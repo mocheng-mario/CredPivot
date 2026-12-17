@@ -4,12 +4,14 @@ use crate::error::{CoreError, Result};
 use crate::{CpvcConfig, SlotType};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
-use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{params, types::{ToSqlOutput, Value as SqlValue, ValueRef}, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -149,7 +151,9 @@ pub(crate) const TABLES: &[&str] = &[
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
-    pub tables: BTreeMap<String, Vec<Value>>,
+    // Plans share unchanged records; every mutation must detach through Arc::make_mut.
+    // Serde's rc support preserves the existing on-disk and wire representation.
+    pub tables: Arc<BTreeMap<String, Vec<Value>>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -159,10 +163,50 @@ pub struct Document {
     pub tombstones: BTreeMap<String, i64>,
 }
 
+// Project only the fields a reader needs, while retaining Value's full syntax,
+// numeric-range and recursion checks (IgnoredAny alone would relax the last two).
+fn json_fields(text: &str, names: &[&str]) -> serde_json::Result<serde_json::Map<String, Value>> {
+    use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
+    struct Fields<'a>(&'a [&'a str]);
+    struct Skipped;
+    impl<'de> Deserialize<'de> for Skipped {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            d.deserialize_any(Fields(&[])).map(|_| Skipped)
+        }
+    }
+    impl<'de> Visitor<'de> for Fields<'_> {
+        type Value = serde_json::Map<String, Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("JSON value") }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if self.0.contains(&key.as_str()) {
+                    fields.insert(key, map.next_value()?);
+                } else { map.next_value::<Skipped>()?; }
+            }
+            Ok(fields)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<Skipped>()?.is_some() {}
+            Ok(serde_json::Map::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> { Ok(serde_json::Map::new()) }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> { Ok(serde_json::Map::new()) }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> { Ok(serde_json::Map::new()) }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> { Ok(serde_json::Map::new()) }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> { Ok(serde_json::Map::new()) }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> { Ok(serde_json::Map::new()) }
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let fields = deserializer.deserialize_any(Fields(names))?;
+    deserializer.end()?;
+    Ok(fields)
+}
+
 fn has_website_matching_state(document: &Document) -> bool {
     document.records.values().filter_map(|record| record.tables.get("items")).flatten()
         .filter_map(|row| row["details_json"].as_str())
-        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        .filter_map(|text| json_fields(text, &["website_matching_enabled"]).ok())
         .any(|details| details.get("website_matching_enabled").is_some())
 }
 
@@ -213,7 +257,7 @@ struct RecentRevision {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope {
+struct Envelope<D = Document> {
     format: String,
     version: u32,
     schema_version: i32,
@@ -221,17 +265,17 @@ struct Envelope {
     revision: String,
     parent: Option<String>,
     vault_json: String,
-    document: Document,
+    document: D,
     // 来源名称随快照加密，不放进远端明文 head.json，也不写入诊断日志。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     host_name: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Binding {
+pub struct Binding<D = Document> {
     pub location: String,
     pub head: Option<Head>,
-    pub baseline: Document,
+    pub baseline: D,
     pub control_hash: String,
     pub remote_control_hash: Option<String>,
     pub last_synced_ms: i64,
@@ -279,7 +323,11 @@ impl BootstrapPlan {
     pub fn restore(&self, dir: &Path) -> Result<()> {
         if self.expired() { return Err(CoreError::format("sync.errors.previewExpired")); }
         let (envelope, config, _) = decode_remote(&self.bytes, &self.head, &self.vmk, "", None)?;
-        restore_with_vmk(&self.bytes, dir, &self.vmk)?;
+        crate::ensure_empty_target(dir)?;
+        // Reuse this restore's authenticated document instead of decrypting and parsing
+        // the same immutable ciphertext again. Keep all restore validation below.
+        unpack_sync_envelope(&envelope, dir, &self.vmk)?;
+        crate::verify_database(dir, &self.vmk)?;
         let db = crate::open_database(dir, &self.vmk)?;
         let tx = db.unchecked_transaction()?;
         let state = Binding { location:self.location.clone(), head:Some(self.head.clone()), baseline:envelope.document,
@@ -326,9 +374,9 @@ pub fn bootstrap_finish(conn: &Connection, config: &CpvcConfig, vmk: &[u8;32], l
 }
 
 #[derive(Serialize, Deserialize)]
-struct Pending {
+struct Pending<D = Document> {
     head: Head,
-    document: Document,
+    document: D,
     #[serde(default)]
     host_name: String,
     #[serde(default)]
@@ -555,17 +603,54 @@ fn clear_password_changes(conn: &Connection) -> Result<()> {
     Ok(())
 }
 pub fn fingerprint(doc: &Document) -> Result<String> {
-    Ok(digest(&encoded(doc)?))
+    fingerprint_with(|writer| serde_json::to_writer(writer, doc).map_err(|_| invalid()))
+}
+
+fn fingerprint_with(write: impl FnOnce(&mut dyn std::io::Write) -> Result<()>) -> Result<String> {
+    use std::io::{BufWriter, Write};
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    // Batch small serializer writes without retaining a complete JSON snapshot.
+    let mut writer = BufWriter::with_capacity(64 * 1024, HashWriter(Sha256::new()));
+    write(&mut writer)?;
+    let hash = writer.into_inner().map_err(|_| invalid())?.0;
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn read_state<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> Result<Option<T>> {
-    let text: Option<String> = conn
-        .query_row("SELECT value FROM sync_state WHERE key=?1", [key], |r| {
-            r.get(0)
+    conn.query_row("SELECT value FROM sync_state WHERE key=?1", [key], |r| {
+        Ok(match r.get_ref(0)? {
+            rusqlite::types::ValueRef::Text(text) => serde_json::from_slice(text).map_err(|_| invalid()),
+            _ => Err(invalid()),
         })
-        .optional()?;
-    text.map(|s| serde_json::from_str(&s).map_err(|_| invalid()))
-        .transpose()
+    }).optional()?.transpose()
+}
+// Ignore document fields while reading controls; SQLite JSON functions would build
+// their own full-size intermediate representation before we could discard it.
+fn read_state_metadata<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> Result<Option<(String,T)>> {
+    conn.query_row("SELECT value FROM sync_state WHERE key=?1", [key], |r| {
+        Ok(match r.get_ref(0)? {
+            rusqlite::types::ValueRef::Text(text) => serde_json::from_slice(text)
+                .map(|state| (digest(text),state)).map_err(|_| invalid()),
+            _ => Err(invalid()),
+        })
+    }).optional()?.transpose()
+}
+fn read_state_document<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str, expected: &str) -> Result<T> {
+    conn.query_row("SELECT value FROM sync_state WHERE key=?1", [key], |r| {
+        Ok(match r.get_ref(0)? {
+            // Bind the selected document to the exact state from which controls were read.
+            rusqlite::types::ValueRef::Text(text) if digest(text) == expected =>
+                serde_json::from_slice(text).map_err(|_| invalid()),
+            _ => Err(CoreError::Conflict),
+        })
+    }).optional()?.ok_or(CoreError::Conflict)?
 }
 fn write_state(conn: &Connection, key: &str, value: &impl Serialize) -> Result<()> {
     conn.execute(
@@ -655,92 +740,148 @@ pub fn disconnect(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn normalize_legacy_ssh_item(row: &mut Value) -> Result<()> {
-    if row["kind"] != "ssh_key" { return Ok(()); }
+fn normalized_legacy_ssh_item(row: &Value) -> Result<Option<String>> {
+    if row["kind"] != "ssh_key" { return Ok(None); }
     let text = row["details_json"].as_str().ok_or_else(invalid)?;
-    let raw: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    let raw = json_fields(text, &["ssh_git_identity", "ssh_public_comment_default"]).map_err(|_| invalid())?;
     // 转换开发版保存的顶层字段，发布时沿用旧客户端可读取的格式。
     if raw.get("ssh_git_identity").is_some() || raw.get("ssh_public_comment_default").is_some() {
         let details = crate::credential_management::decode_ssh_details(text)?;
-        row["details_json"] = json!(crate::credential_management::encode_ssh_details(details)?);
+        return crate::credential_management::encode_ssh_details(details).map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn normalize_legacy_ssh_details(document: &mut Document) -> Result<()> {
     for record in document.records.values_mut() {
-        for row in record.tables.get_mut("items").into_iter().flatten() {
-            normalize_legacy_ssh_item(row)?;
+        let count = record.tables.get("items").map_or(0, Vec::len);
+        for index in 0..count {
+            if let Some(text) = normalized_legacy_ssh_item(&record.tables["items"][index])? {
+                Arc::make_mut(&mut record.tables).get_mut("items").ok_or_else(invalid)?[index]["details_json"] = json!(text);
+            }
         }
     }
     Ok(())
 }
 
-/// 固定白名单表和关系，不能将远端 JSON 中的名称拼入 SQL。
-pub fn capture(conn: &Connection) -> Result<Document> {
-    let tx = conn.unchecked_transaction()?;
-    let mut doc = Document::default();
-    for partition in rows(&tx,"SELECT * FROM partitions ORDER BY id",[])? {
-        let id=partition["id"].as_str().ok_or_else(invalid)?.to_string();
-        doc.records.insert(format!("partition:{id}"),Record {tables:BTreeMap::from([("partitions".into(),vec![partition])])});
+fn visit_rows(conn: &Connection, sql: &str, args: impl rusqlite::Params,
+    mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mut cursor = stmt.query(args)?;
+    while let Some(row) = cursor.next()? {
+        visit(crate::credential_management::row_value(row, &names)?)?;
     }
-    for group in rows(&tx, "SELECT * FROM credential_groups ORDER BY id", [])? {
-        let id = group["id"].as_str().ok_or_else(invalid)?.to_string();
-        doc.records.insert(
-            format!("group:{id}"),
-            Record {
-                tables: BTreeMap::from([("credential_groups".into(), vec![group])]),
-            },
-        );
-    }
-    for mut item in rows(&tx, "SELECT * FROM items ORDER BY id", [])? {
-        let id = item["id"].as_str().ok_or_else(invalid)?.to_string();
-        normalize_legacy_ssh_item(&mut item)?;
-        let mut tables = BTreeMap::from([("items".into(), vec![item])]);
-        for table in &TABLES[3..] {
-            let sql = match *table {
-                "password_history" | "password_candidates" => format!("SELECT * FROM {table} WHERE credential_id IN (SELECT id FROM login_credentials WHERE item_id=?1) ORDER BY id"),
-                "recovery_code_entries" => format!("SELECT * FROM {table} WHERE recovery_id IN (SELECT id FROM recovery_code_items WHERE item_id=?1) ORDER BY id"),
-                "import_mappings" => "SELECT * FROM import_mappings WHERE local_item_id=?1 ORDER BY source_namespace,source_item_id".into(),
-                "passkey_credentials" => format!("SELECT * FROM {table} WHERE item_id=?1 ORDER BY credential_id"),
-                "credential_links" => "SELECT * FROM credential_links WHERE account_item_id=?1 ORDER BY target_item_id, kind".into(),
-                "trashed_credential_links" => "SELECT * FROM trashed_credential_links WHERE owner_item_id=?1 ORDER BY account_item_id, target_item_id, kind".into(),
-                "server_stale_auth" => "SELECT * FROM server_stale_auth WHERE profile_id IN (SELECT id FROM server_login_profiles WHERE item_id=?1) ORDER BY profile_id".into(),
-                _ => format!("SELECT * FROM {table} WHERE item_id=?1 ORDER BY id"),
-            };
-            let mut values = rows(&tx, &sql, [&id])?;
-            if *table == "ssh_keys" {
-                // 默认 SSH 身份是本机选择，不覆盖其他设备的活动身份。
-                for row in &mut values {
-                    row.as_object_mut()
-                        .ok_or_else(invalid)?
-                        .remove("is_default");
-                }
-            }
-            if *table == "passkey_credentials" {
-                crate::passkey::omit_absent_prf_keys(&mut values);
-            }
-            if !values.is_empty() {
-                tables.insert(table.to_string(), values);
-            }
-        }
-        doc.records.insert(format!("item:{id}"), Record { tables });
-    }
-    for row in rows(
-        &tx,
-        "SELECT record_key,deleted_at_ms FROM sync_tombstones ORDER BY record_key",
-        [],
-    )? {
-        let key = row["record_key"].as_str().ok_or_else(invalid)?.to_string();
-        if !doc.records.contains_key(&key) {
-            doc.tombstones
-                .insert(key, row["deleted_at_ms"].as_i64().ok_or_else(invalid)?);
-        }
-    }
-    tx.commit()?;
-    Ok(doc)
+    Ok(())
 }
 
+/// 固定白名单表和关系；采集和指纹共用同一读取事务及规范化规则。
+fn visit_document(conn: &Connection, mut visit: impl FnMut(String, Record) -> Result<()>)
+    -> Result<BTreeMap<String, i64>> {
+    let tx = conn.unchecked_transaction()?;
+    let mut keys = BTreeSet::new();
+    let mut emit = |key: String, record| {
+        keys.insert(key.clone());
+        visit(key, record)
+    };
+    // Match Document.records' BTreeMap ordering, independently of column collations.
+    visit_rows(&tx, "SELECT * FROM credential_groups ORDER BY id COLLATE BINARY", [], |group| {
+        let id = group["id"].as_str().ok_or_else(invalid)?;
+        emit(format!("group:{id}"), Record {
+            tables: Arc::new(BTreeMap::from([("credential_groups".into(), vec![group])])),
+        })
+    })?;
+    let queries: Vec<(&str, String)> = TABLES[3..].iter().map(|table| {
+        let sql = match *table {
+            "password_history" | "password_candidates" => format!("SELECT * FROM {table} WHERE credential_id IN (SELECT id FROM login_credentials WHERE item_id=?1) ORDER BY id"),
+            "recovery_code_entries" => format!("SELECT * FROM {table} WHERE recovery_id IN (SELECT id FROM recovery_code_items WHERE item_id=?1) ORDER BY id"),
+            "import_mappings" => "SELECT * FROM import_mappings WHERE local_item_id=?1 ORDER BY source_namespace,source_item_id".into(),
+            "passkey_credentials" => format!("SELECT * FROM {table} WHERE item_id=?1 ORDER BY credential_id"),
+            "credential_links" => "SELECT * FROM credential_links WHERE account_item_id=?1 ORDER BY target_item_id, kind".into(),
+            "trashed_credential_links" => "SELECT * FROM trashed_credential_links WHERE owner_item_id=?1 ORDER BY account_item_id, target_item_id, kind".into(),
+            "server_stale_auth" => "SELECT * FROM server_stale_auth WHERE profile_id IN (SELECT id FROM server_login_profiles WHERE item_id=?1) ORDER BY profile_id".into(),
+            _ => format!("SELECT * FROM {table} WHERE item_id=?1 ORDER BY id"),
+        };
+        (*table, sql)
+    }).collect();
+    visit_rows(&tx, "SELECT * FROM items ORDER BY id COLLATE BINARY", [], |mut item| {
+        let id = item["id"].as_str().ok_or_else(invalid)?.to_string();
+        if let Some(text) = normalized_legacy_ssh_item(&item)? { item["details_json"] = json!(text); }
+        let mut tables = BTreeMap::from([("items".into(), vec![item])]);
+        for (table, sql) in &queries {
+            let mut values = Vec::new();
+            visit_rows(&tx, sql, [&id], |row| { values.push(row); Ok(()) })?;
+            if *table == "ssh_keys" {
+                // 默认 SSH 身份是本机选择，不覆盖其他设备的活动身份。
+                for row in &mut values { row.as_object_mut().ok_or_else(invalid)?.remove("is_default"); }
+            }
+            if *table == "passkey_credentials" { crate::passkey::omit_absent_prf_keys(&mut values); }
+            if !values.is_empty() { tables.insert(table.to_string(), values); }
+        }
+        emit(format!("item:{id}"), Record { tables: Arc::new(tables) })
+    })?;
+    visit_rows(&tx, "SELECT * FROM partitions ORDER BY id COLLATE BINARY", [], |partition| {
+        let id = partition["id"].as_str().ok_or_else(invalid)?;
+        emit(format!("partition:{id}"), Record {
+            tables: Arc::new(BTreeMap::from([("partitions".into(), vec![partition])])),
+        })
+    })?;
+    let mut tombstones = BTreeMap::new();
+    visit_rows(&tx, "SELECT record_key,deleted_at_ms FROM sync_tombstones ORDER BY record_key", [], |row| {
+        let key = row["record_key"].as_str().ok_or_else(invalid)?;
+        if !keys.contains(key) {
+            tombstones.insert(key.to_string(), row["deleted_at_ms"].as_i64().ok_or_else(invalid)?);
+        }
+        Ok(())
+    })?;
+    tx.commit()?;
+    Ok(tombstones)
+}
+
+pub fn capture(conn: &Connection) -> Result<Document> {
+    capture_shared(conn, None)
+}
+
+fn capture_shared(conn: &Connection, shared: Option<&Document>) -> Result<Document> {
+    let mut records = BTreeMap::new();
+    let tombstones = visit_document(conn, |key, mut record| {
+        // Reuse exact contents immediately, before the next large record is read.
+        if let Some(other) = shared.and_then(|doc| doc.records.get(&key)).filter(|other| **other == record) {
+            record.tables = other.tables.clone();
+        }
+        records.insert(key, record);
+        Ok(())
+    })?;
+    Ok(Document { records, tombstones })
+}
+
+fn write_captured_document(conn: &Connection, writer: &mut dyn std::io::Write) -> Result<()> {
+    writer.write_all(b"{\"records\":{").map_err(|_| invalid())?;
+    let mut previous: Option<String> = None;
+    let tombstones = visit_document(conn, |key, record| {
+        if let Some(previous) = &previous {
+            // Never hash noncanonical/duplicate keys if a damaged database violates ordering.
+            if previous >= &key { return Err(invalid()); }
+            writer.write_all(b",").map_err(|_| invalid())?;
+        }
+        serde_json::to_writer(&mut *writer, &key).map_err(|_| invalid())?;
+        writer.write_all(b":").map_err(|_| invalid())?;
+        serde_json::to_writer(&mut *writer, &record).map_err(|_| invalid())?;
+        previous = Some(key);
+        Ok(())
+    })?;
+    writer.write_all(b"},\"tombstones\":").map_err(|_| invalid())?;
+    serde_json::to_writer(&mut *writer, &tombstones).map_err(|_| invalid())?;
+    writer.write_all(b"}").map_err(|_| invalid())
+}
+
+/// Same fingerprint as capture + fingerprint, without retaining a second full document.
+pub fn fingerprint_connection(conn: &Connection) -> Result<String> {
+    fingerprint_with(|writer| write_captured_document(conn, writer))
+}
+
+// Keep the previous allocation-heavy comparison as an independent test oracle.
+#[cfg(test)]
 fn semantic_record(record: &Record) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
     if let Some(tables) = value.get_mut("tables").and_then(Value::as_object_mut) {
@@ -766,10 +907,32 @@ fn semantic_record(record: &Record) -> Value {
     }
     value
 }
+fn same_row(a: &Value, b: &Value) -> bool {
+    if a == b { return true; }
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return false; };
+    let ignored = |name: &str| matches!(name, "current_revision" | "created_at_ms" | "updated_at_ms");
+    if a.keys().filter(|name| !ignored(name)).count() != b.keys().filter(|name| !ignored(name)).count() {
+        return false;
+    }
+    a.iter().filter(|(name, _)| !ignored(name)).all(|(name, a)| {
+        let Some(b) = b.get(name) else { return false; };
+        if a == b { return true; }
+        if !matches!(name.as_str(), "details_json" | "codes_json") { return false; }
+        // Equal strings need no parsing; different JSON spellings retain the old semantics.
+        let parsed_a = a.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let parsed_b = b.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
+        parsed_a.as_ref().unwrap_or(a) == parsed_b.as_ref().unwrap_or(b)
+    })
+}
 fn same(a: Option<&Record>, b: Option<&Record>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => semantic_record(a) == semantic_record(b),
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.tables, &b.tables) || (
+            a.tables.len() == b.tables.len() && a.tables.iter().all(|(table, a)| {
+                b.tables.get(table).is_some_and(|b| a.len() == b.len()
+                    && a.iter().zip(b).all(|(a, b)| same_row(a, b)))
+            })
+        ),
         _ => false,
     }
 }
@@ -810,8 +973,8 @@ fn metadata(record: Option<&Record>, deleted_at: Option<i64>) -> Value {
         .or_else(|| first("server_login_profiles").and_then(|r| r["host"].as_str()))
         .or_else(|| first("passkey_credentials").and_then(|r| r["rp_id"].as_str()));
     let websites: Vec<String> = row.and_then(|r| r["details_json"].as_str())
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .map(|details| details["uris"].as_array().into_iter().flatten()
+        .and_then(|text| json_fields(text, &["uris"]).ok())
+        .map(|details| details.get("uris").and_then(Value::as_array).into_iter().flatten()
             .filter_map(|rule| rule["uri"].as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     let website = if websites.is_empty() { primary_website.map(str::to_owned) } else { Some(websites.join("\n")) };
@@ -958,7 +1121,7 @@ fn related_conflicts(
     let mut owners = BTreeMap::new();
     for doc in [local, remote] {
         for (key, record) in &doc.records {
-            for (table, rows) in &record.tables {
+            for (table, rows) in record.tables.iter() {
                 if ["login_credentials", "totp_credentials", "ssh_keys"].contains(&table.as_str()) {
                     for row in rows {
                         if let Some(id) = row["id"].as_str() {
@@ -976,7 +1139,7 @@ fn related_conflicts(
                 targets.push(format!("item:{target}"));
             }
         }
-        for (table, rows) in &record.tables {
+        for (table, rows) in record.tables.iter() {
             // 停用连接的旧引用只供查看，允许目标缺失或已迁到其他分区。
             if table == "server_stale_auth" { continue; }
             for row in rows {
@@ -994,10 +1157,10 @@ fn related_conflicts(
                 }
                 if let Some(details) = row["details_json"]
                     .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|s| json_fields(s, &["linked_mfa_ids"]).ok())
                 {
-                    for id in details["linked_mfa_ids"]
-                        .as_array()
+                    for id in details.get("linked_mfa_ids")
+                        .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
@@ -1121,7 +1284,7 @@ fn normalize_import_mappings(doc: &mut Document, local: &Document) {
     // 同一来源可能被两个独立保险库分别导入。保留两条业务记录，导入去重入口优先指向本地已有记录。
     let mut chosen = BTreeMap::<(String, String), String>::new();
     let mut keys: Vec<_> = doc.records.keys().cloned().collect();
-    keys.sort_by_key(|key| (!local.records.contains_key(key), key.clone()));
+    keys.sort_by(|a, b| (!local.records.contains_key(a), a).cmp(&(!local.records.contains_key(b), b)));
     for key in &keys {
         for row in doc.records[key]
             .tables
@@ -1140,16 +1303,15 @@ fn normalize_import_mappings(doc: &mut Document, local: &Document) {
         }
     }
     for (key, record) in &mut doc.records {
-        if let Some(rows) = record.tables.get_mut("import_mappings") {
-            rows.retain(|row| {
-                row["source_namespace"]
-                    .as_str()
-                    .zip(row["source_item_id"].as_str())
-                    .and_then(|(ns, id)| chosen.get(&(ns.into(), id.into())))
-                    .is_some_and(|owner| owner.as_str() == key.as_str())
-            });
-        }
-        record.tables.retain(|_, rows| !rows.is_empty());
+        let keep = |row: &Value| row["source_namespace"].as_str()
+            .zip(row["source_item_id"].as_str())
+            .and_then(|(ns, id)| chosen.get(&(ns.into(), id.into())))
+            .is_some_and(|owner| owner.as_str() == key.as_str());
+        if !record.tables.values().any(Vec::is_empty)
+            && record.tables.get("import_mappings").into_iter().flatten().all(keep) { continue; }
+        let tables = Arc::make_mut(&mut record.tables);
+        if let Some(rows) = tables.get_mut("import_mappings") { rows.retain(keep); }
+        tables.retain(|_, rows| !rows.is_empty());
     }
 }
 
@@ -1246,16 +1408,26 @@ fn decode_remote(
     password: &str,
     previous: Option<&str>,
 ) -> Result<(Envelope, CpvcConfig, Zeroizing<[u8; 32]>)> {
+    decode_remote_input(Cow::Borrowed(bytes), head, current_vmk, password, previous)
+}
+
+fn decode_remote_input(
+    bytes: Cow<'_, [u8]>,
+    head: &Head,
+    current_vmk: &[u8; 32],
+    password: &str,
+    previous: Option<&str>,
+) -> Result<(Envelope, CpvcConfig, Zeroizing<[u8; 32]>)> {
     if bytes.len() > MAX_SYNC_BYTES {
         return Err(CoreError::limit("sync snapshot"));
     }
     validate_head(head)?;
-    if digest(bytes) != head.sha256 {
+    if digest(&bytes) != head.sha256 {
         return Err(CoreError::format("sync.errors.integrity"));
     }
-    let (header, aad, ciphertext) = crate::parse_ovb_with_aad(bytes)?;
+    let (header, aad, ciphertext) = crate::ovb1::parse_ovb_with_aad_ref(&bytes)?;
     let mut vmk = Zeroizing::new(*current_vmk);
-    let decrypt = |key: &[u8; 32]| crate::decrypt_snapshot(key, &header, &aad, &ciphertext);
+    let decrypt = |key: &[u8; 32]| crate::decrypt_snapshot(key, &header, aad, ciphertext);
     let plain = Zeroizing::new(if !password.is_empty() {
         let slot = header
             .slots
@@ -1287,6 +1459,9 @@ fn decode_remote(
         return Err(CoreError::format("sync.errors.remotePassword"));
     });
     verify_head(head, &vmk).map_err(|_| CoreError::format("sync.errors.integrity"))?;
+    // Authentication and key fallback are complete. Owned ciphertext is no longer
+    // needed while parsing plaintext or constructing the validation database.
+    drop(bytes);
     let envelope = match serde_json::from_slice::<Envelope>(&plain) {
         Ok(envelope) if envelope.schema_version == crate::SCHEMA_USER_VERSION => envelope,
         _ => {
@@ -1323,6 +1498,8 @@ fn decode_remote(
             return Err(invalid());
         }
     };
+    // Envelope owns its fields; release and zeroize the JSON before database validation.
+    drop(plain);
     let config = crate::parse_config(&envelope.vault_json)?;
     config.verify_mac(&vmk).map_err(|_| CoreError::format("sync.errors.integrity"))?;
     if encoded(&config.key_slots)? != encoded(&header.slots)? {
@@ -1444,14 +1621,16 @@ fn compare_lineage(known: &Head, remote: &Head) -> LineageRelation {
 // Repair only records selected from local data, without modifying the source snapshot.
 // Old "keep copy" imports have no source mapping, so provenance cannot be a prerequisite.
 fn preserve_legacy_website_rules(record: &mut Record) -> Result<usize> {
-    let Some(item) = record.tables.get_mut("items").and_then(|rows| rows.first_mut()) else { return Ok(0); };
+    let Some(item) = record.tables.get("items").and_then(|rows| rows.first()) else { return Ok(0); };
     if item["kind"] != "login" && item["kind"] != "totp" { return Ok(0); }
     let Some(text) = item["details_json"].as_str() else { return Ok(0); };
     let Ok(mut details) = serde_json::from_str::<crate::credential_management::ItemDetails>(text) else { return Ok(0); };
     let changed = crate::website_rules::preserve_invalid_import_rules(&mut details)?;
     if changed != 0 {
-        item["details_json"] = Value::String(serde_json::to_string(&details).map_err(|_| invalid())?);
-        if let Some(login) = record.tables.get_mut("login_credentials").and_then(|rows| rows.first_mut()) {
+        let tables = Arc::make_mut(&mut record.tables);
+        tables.get_mut("items").and_then(|rows| rows.first_mut()).ok_or_else(invalid)?["details_json"] =
+            Value::String(serde_json::to_string(&details).map_err(|_| invalid())?);
+        if let Some(login) = tables.get_mut("login_credentials").and_then(|rows| rows.first_mut()) {
             // Never re-enable matching through the legacy origin fallback after archiving rules.
             login["origin"] = json!(details.uris.iter().find(|r|
                 matches!(r.match_mode.as_str(), "exact_origin" | "bitwarden_default"))
@@ -1471,11 +1650,40 @@ pub fn prepare(
     strategy: Option<&str>,
     remote_password: &str,
 ) -> Result<Plan> {
+    prepare_input(conn, config, vmk, location, head, remote_bytes.map(Cow::Borrowed), strategy, remote_password)
+}
+
+/// File-based callers transfer the ciphertext so it can be released before local capture/merge.
+pub fn prepare_owned(
+    conn: &Connection,
+    config: &CpvcConfig,
+    vmk: &[u8; 32],
+    location: &str,
+    head: Option<Head>,
+    remote_bytes: Option<Vec<u8>>,
+    strategy: Option<&str>,
+    remote_password: &str,
+) -> Result<Plan> {
+    prepare_input(conn, config, vmk, location, head, remote_bytes.map(Cow::Owned), strategy, remote_password)
+}
+
+fn prepare_input(
+    conn: &Connection,
+    config: &CpvcConfig,
+    vmk: &[u8; 32],
+    location: &str,
+    head: Option<Head>,
+    remote_bytes: Option<Cow<'_, [u8]>>,
+    strategy: Option<&str>,
+    remote_password: &str,
+) -> Result<Plan> {
     if location.len() != 64 || hex::decode(location).is_err() {
         return Err(invalid());
     }
-    let state = binding(conn)?;
-    let pending: Option<Pending> = read_state(conn, "pending")?;
+    let (state_digest,state): (Option<String>,Option<Binding<serde::de::IgnoredAny>>) =
+        read_state_metadata(conn,"binding")?.unzip();
+    let (pending_digest,pending): (Option<String>,Option<Pending<serde::de::IgnoredAny>>) =
+        read_state_metadata(conn,"pending")?.unzip();
     let initial = strategy.is_some();
     if !initial && state.as_ref().is_none_or(|s| s.location != location) {
         return Err(CoreError::format("sync.errors.initialRequired"));
@@ -1485,17 +1693,18 @@ pub fn prepare(
         return Err(invalid());
     }
     let use_remote_control = matches!(strategy, "remote" | "merge_remote");
-    let local = capture(conn)?;
     let previous = state
         .as_ref()
         .and_then(|s| s.previous_remote_vmk.as_deref());
-    let remote = match (&head, remote_bytes) {
+    let mut remote = match (&head, remote_bytes) {
         (Some(head), Some(bytes)) => {
-            Some(decode_remote(bytes, head, vmk, remote_password, previous)?)
+            Some(decode_remote_input(bytes, head, vmk, remote_password, previous)?)
         }
         (None, None) => None,
         _ => return Err(invalid()),
     };
+    // Do not hold full local copies alongside remote decoding or already-identical records.
+    let local = capture_shared(conn, remote.as_ref().map(|(envelope, _, _)| &envelope.document))?;
     let remote_host_name = remote.as_ref().map(|(envelope, _, _)| envelope.host_name.clone())
         .unwrap_or_default();
     config.verify_mac(vmk)?;
@@ -1600,9 +1809,10 @@ pub fn prepare(
             }
         }
     }
+    // The remaining envelope is used only for control metadata and the verified key.
     let remote_doc = remote
-        .as_ref()
-        .map(|(e, _, _)| e.document.clone())
+        .as_mut()
+        .map(|(e, _, _)| std::mem::take(&mut e.document))
         .unwrap_or_default();
     // 发布确认丢失后，只有经认证的后继记录证明待发布版本已生效，才能把它当作合并基准。
     let observed_pending = pending.as_ref().filter(|pending| {
@@ -1611,21 +1821,20 @@ pub fn prepare(
                 && compare_lineage(&pending.head, remote) == LineageRelation::Confirmed
         })
     });
+    let baseline = if !initial && matches!(strategy,"merge"|"merge_remote") {
+        if observed_pending.is_some() {
+            Some(read_state_document::<Pending>(conn,"pending",pending_digest.as_deref().ok_or_else(invalid)?)?.document)
+        } else if let Some(expected)=state_digest.as_deref() {
+            Some(read_state_document::<Binding>(conn,"binding",expected)?.baseline)
+        } else {None}
+    } else {None};
     let (mut result, mut conflicts) = match strategy {
         "remote" if remote.is_none() => return Err(CoreError::format("sync.errors.remoteEmpty")),
         "remote" => (remote_doc.clone(), vec![]),
         "local" => (local.clone(), vec![]),
-        _ => merge(
-            if initial {
-                None
-            } else {
-                observed_pending.map(|pending| &pending.document)
-                    .or_else(|| state.as_ref().map(|s| &s.baseline))
-            },
-            &local,
-            &remote_doc,
-        ),
+        _ => merge(baseline.as_ref(), &local, &remote_doc),
     };
+    drop(baseline);
     let known = observed_pending.map(|pending| &pending.head)
         .or_else(|| state.as_ref().and_then(|state| state.head.as_ref()));
     let local_sequence = known.and_then(|head| head.lineage.as_ref()).map(|lineage| lineage.sequence);
@@ -1647,6 +1856,8 @@ pub fn prepare(
             }
         }
     }
+    // The merge and lineage checks have consumed the baseline; don't keep it through preview preparation.
+    drop(state);
     if matches!(strategy, "merge" | "merge_remote") {
         related_conflicts(&local, &remote_doc, &result, &mut conflicts);
     }
@@ -1911,18 +2122,18 @@ impl Plan {
             }
         }
         for (record_key, record) in &mut self.result.records {
-            for entry in record
-                .tables
-                .get_mut("recovery_code_entries")
-                .into_iter()
-                .flatten()
-            {
+            if !record.tables.contains_key("recovery_code_entries") { continue; }
+            for index in 0..record.tables["recovery_code_entries"].len() {
+                let entry = &record.tables["recovery_code_entries"][index];
                 if let Some(ts) = entry["code"]
                     .as_str()
                     .and_then(|c| used.get(&(record_key.clone(), c.into())))
                     .copied()
                 {
-                    entry["used_at_ms"] = json!(ts);
+                    let timestamp = json!(ts);
+                    if entry["used_at_ms"] != timestamp {
+                        Arc::make_mut(&mut record.tables).get_mut("recovery_code_entries").ok_or_else(invalid)?[index]["used_at_ms"] = timestamp;
+                    }
                 }
             }
             let last_used = record
@@ -1934,9 +2145,12 @@ impl Plan {
                 .max();
             if let Some(timestamp) = last_used {
                 for table in ["items", "recovery_code_items"] {
-                    for row in record.tables.get_mut(table).into_iter().flatten() {
-                        let modified = row["updated_at_ms"].as_i64().unwrap_or(0).max(timestamp);
-                        row["updated_at_ms"] = json!(modified);
+                    for index in 0..record.tables.get(table).map_or(0, Vec::len) {
+                        let row = &record.tables[table][index];
+                        let modified = json!(row["updated_at_ms"].as_i64().unwrap_or(0).max(timestamp));
+                        if row["updated_at_ms"] != modified {
+                            Arc::make_mut(&mut record.tables).get_mut(table).ok_or_else(invalid)?[index]["updated_at_ms"] = modified;
+                        }
                     }
                 }
             }
@@ -1949,7 +2163,7 @@ impl Plan {
                 && !same(Some(record), self.local.records.get(key))
             {
                 let revision = Uuid::new_v4().to_string();
-                for row in record.tables.values_mut().flatten() {
+                for row in Arc::make_mut(&mut record.tables).values_mut().flatten() {
                     if let Some(object) = row.as_object_mut() {
                         if object.contains_key("current_revision") {
                             object.insert("current_revision".into(), json!(revision));
@@ -1995,8 +2209,17 @@ impl Plan {
         } else {
             (!self.legacy_empty_head).then_some(HeadLineage { sequence: 1, recent: Vec::new() })
         };
-        let mut document = self.result.clone();
-        normalize_legacy_ssh_details(&mut document)?;
+        // Plan.result is public: preserve normalization for callers that changed it,
+        // but borrow the already-normalized document on the normal prepare/resolve path.
+        let mut document = Cow::Borrowed(&self.result);
+        for (key,record) in &self.result.records {
+            for (index,item) in record.tables.get("items").into_iter().flatten().enumerate() {
+                if let Some(text)=normalized_legacy_ssh_item(item)? {
+                    let record=document.to_mut().records.get_mut(key).ok_or_else(invalid)?;
+                    Arc::make_mut(&mut record.tables).get_mut("items").ok_or_else(invalid)?[index]["details_json"]=json!(text);
+                }
+            }
+        }
         // Feature-version gates prevent older clients from reading or overwriting state they cannot honor.
         let version = document_version(&document);
         let envelope = Envelope {
@@ -2007,7 +2230,7 @@ impl Plan {
             revision: revision.clone(),
             parent: parent.clone(),
             vault_json: crate::serialize_config(&self.target_config)?,
-            document,
+            document: document.as_ref(),
             host_name: self.host_name.clone(),
         };
         let plain = Zeroizing::new(encoded(&envelope)?);
@@ -2018,6 +2241,9 @@ impl Plan {
             self.target_config.key_slots.clone(),
             &plain,
         )?;
+        drop(plain);
+        drop(envelope);
+        drop(document);
         if archive.len() > MAX_SYNC_BYTES {
             return Err(CoreError::limit("sync snapshot"));
         }
@@ -2042,53 +2268,62 @@ impl Plan {
     }
 }
 
-fn insert_row(conn: &Connection, table: &str, value: &Value) -> Result<()> {
+fn insert_row(
+    conn: &Connection, table: &str, value: &Value,
+    columns: &mut Option<BTreeMap<String, String>>,
+) -> Result<()> {
     if !TABLES.contains(&table) {
         return Err(invalid());
     }
     let object = value.as_object().ok_or_else(invalid)?;
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(|_| CoreError::format("sync.errors.recordSchema"))?;
-    let columns: BTreeMap<String, String> = stmt
-        .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?
-        .collect::<std::result::Result<_, _>>()?;
+    let columns = match columns {
+        Some(columns) => columns,
+        None => {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|_| CoreError::format("sync.errors.recordSchema"))?;
+            let loaded = stmt
+                .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            columns.insert(loaded)
+        }
+    };
     if object.is_empty() || object.keys().any(|k| !columns.contains_key(k)) {
         return Err(CoreError::format("sync.errors.recordSchema"));
     }
-    let mut names = Vec::new();
-    let mut values = Vec::new();
+    let mut names = Vec::with_capacity(object.len());
+    let mut values = Vec::with_capacity(object.len());
     for (key, value) in object {
         names.push(key.as_str());
         values.push(match value {
-            Value::Null => SqlValue::Null,
-            Value::Number(n) => SqlValue::Integer(n.as_i64().ok_or_else(|| CoreError::format("sync.errors.recordSchema"))?),
-            Value::String(s) => SqlValue::Text(s.clone()),
-            Value::Object(o) if o.len() == 1 && o.contains_key("base64") => SqlValue::Blob(
+            Value::Null => ToSqlOutput::Borrowed(ValueRef::Null),
+            Value::Number(n) => ToSqlOutput::Borrowed(ValueRef::Integer(
+                n.as_i64().ok_or_else(|| CoreError::format("sync.errors.recordSchema"))?,
+            )),
+            Value::String(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
+            Value::Object(o) if o.len() == 1 && o.contains_key("base64") => ToSqlOutput::Owned(SqlValue::Blob(
                 STANDARD
                     .decode(o["base64"].as_str().ok_or_else(invalid)?)
                     .map_err(|_| invalid())?,
-            ),
+            )),
             _ => return Err(CoreError::format("sync.errors.recordSchema")),
         });
         let valid_type = matches!(
             (columns[key].as_str(), values.last()),
-            (_, Some(SqlValue::Null))
-                | ("TEXT", Some(SqlValue::Text(_)))
-                | ("INTEGER", Some(SqlValue::Integer(_)))
-                | ("BLOB", Some(SqlValue::Blob(_)))
+            (_, Some(ToSqlOutput::Borrowed(ValueRef::Null)))
+                | ("TEXT", Some(ToSqlOutput::Borrowed(ValueRef::Text(_))))
+                | ("INTEGER", Some(ToSqlOutput::Borrowed(ValueRef::Integer(_))))
+                | ("BLOB", Some(ToSqlOutput::Owned(SqlValue::Blob(_))))
         );
         if !valid_type {
             return Err(CoreError::format("sync.errors.recordSchema"));
         }
     }
     let placeholders = vec!["?"; names.len()].join(",");
-    conn.execute(
-        &format!(
-            "INSERT INTO {table} ({}) VALUES ({placeholders})",
-            names.join(",")
-        ),
-        rusqlite::params_from_iter(values),
-    ).map_err(|error| {
+    // 复用编译后的 SQL；CachedStatement 归还缓存时会清除绑定参数。
+    conn.prepare_cached(&format!(
+        "INSERT INTO {table} ({}) VALUES ({placeholders})",
+        names.join(",")
+    )).and_then(|mut stmt| stmt.execute(rusqlite::params_from_iter(values))).map_err(|error| {
         // SQLite 正文可能带字段值；只返回固定分类，不暴露 SQL 或具体数据。
         let key = match error {
             rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::ConstraintViolation => "sync.errors.recordConstraint",
@@ -2101,9 +2336,12 @@ fn insert_row(conn: &Connection, table: &str, value: &Value) -> Result<()> {
 
 fn load_rows(conn: &Connection, doc: &Document) -> Result<()> {
     for table in TABLES {
+        // 表结构只在本次装载内复用，不跨连接或 Schema 变更缓存。
+        let mut columns = None;
         for (key, record) in &doc.records {
             for row in record.tables.get(*table).into_iter().flatten() {
-                insert_row(conn, table, row).map_err(|source| record_error(key, Some(record), source))?;
+                insert_row(conn, table, row, &mut columns)
+                    .map_err(|source| record_error(key, Some(record), source))?;
             }
         }
     }
@@ -2165,11 +2403,10 @@ fn validate_relations(conn: &Connection, doc: &Document) -> Result<()> {
         .into_iter()
         .filter_map(|v| v["id"].as_str().map(str::to_string))
         .collect();
-    for row in rows(conn, "SELECT id,details_json FROM items", [])? {
+    visit_rows(conn, "SELECT id,details_json FROM items", [], |row| {
         let key = format!("item:{}", row["id"].as_str().ok_or_else(invalid)?);
-        let details: Value =
-            serde_json::from_str(row["details_json"].as_str().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
+        let details = json_fields(row["details_json"].as_str().ok_or_else(invalid)?, &["linked_mfa_ids"])
+            .map_err(|_| invalid())?;
         if let Some(links) = details.get("linked_mfa_ids").and_then(Value::as_array) {
             if links
                 .iter()
@@ -2178,7 +2415,8 @@ fn validate_relations(conn: &Connection, doc: &Document) -> Result<()> {
                 return Err(record_error(&key, doc.records.get(&key), CoreError::format("sync.errors.relatedMfa")));
             }
         }
-    }
+        Ok(())
+    })?;
     let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
     if stmt.query([])?.next()?.is_some() {
         return Err(invalid());
@@ -2211,7 +2449,7 @@ pub fn validate_document(doc: &Document) -> Result<()> {
             if root["id"].as_str() != Some(id) {
                 return Err(invalid());
             }
-            for (table, rows) in &record.tables {
+            for (table, rows) in record.tables.iter() {
                 if !TABLES.contains(&table.as_str())
                     || (prefix != "item" && table != primary)
                     || (prefix == "item" && ["credential_groups","partitions"].contains(&table.as_str()))
@@ -2399,9 +2637,20 @@ pub fn apply_plan_guarded(conn:&Connection,plan:&Plan,head:&Head,versions:Option
     Ok(())
 }
 
+/// Same-vault no-upload application needs no newly encrypted snapshot or pending publication.
+pub fn apply_current_guarded(conn:&Connection,plan:&Plan,versions:Option<(i64,i64)>)->Result<()> {
+    if !plan.no_upload {return Err(invalid());}
+    validate_document(&plan.result)?;
+    let tx=guarded_write(conn,versions)?;
+    apply_contents(&tx,&plan.result)?;
+    store_current_contents(&tx,plan)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn store_applied(conn: &Connection, plan: &Plan, published_head: &Head) -> Result<()> {
     if plan.download_only { return store_current_contents(conn, plan); }
-    let old = binding(conn)?;
+    let old: Option<Binding<serde::de::IgnoredAny>> = read_state(conn,"binding")?;
     if let Some(head) = old.as_ref().and_then(|state| state.head.as_ref()) {
         remember_head(conn, head)?;
     }
@@ -2411,7 +2660,7 @@ pub fn store_applied(conn: &Connection, plan: &Plan, published_head: &Head) -> R
     let state = Binding {
         location: plan.location.clone(),
         head: plan.remote_head.clone(),
-        baseline: plan.remote.clone(),
+        baseline: &plan.remote,
         control_hash: control_hash(&plan.target_config)?,
         remote_control_hash: plan.remote_control_hash.clone(),
         control_config: Some(plan.target_config.clone()),
@@ -2429,7 +2678,7 @@ pub fn store_applied(conn: &Connection, plan: &Plan, published_head: &Head) -> R
         "pending",
         &Pending {
             head: published_head.clone(),
-            document: plan.result.clone(),
+            document: &plan.result,
             host_name: plan.host_name.clone(),
             preserve_previous: plan.preserve_previous,
             s3_protected_parent: plan.s3_protected_parent.clone(),
@@ -2570,7 +2819,7 @@ fn store_current_contents(conn: &Connection, plan: &Plan) -> Result<()> {
     let state = Binding {
         location: plan.location.clone(),
         head: plan.remote_head.clone(),
-        baseline: plan.remote.clone(),
+        baseline: &plan.remote,
         control_hash: control_hash(&plan.target_config)?,
         remote_control_hash: plan.remote_control_hash.clone(),
         control_config: Some(plan.target_config.clone()),
@@ -2580,7 +2829,7 @@ fn store_current_contents(conn: &Connection, plan: &Plan) -> Result<()> {
         previous_remote_vmk: if plan.download_only { plan.previous_remote_vmk.clone() } else { None },
         host_name: plan.remote_host_name.clone(),
     };
-    if let Some(previous) = binding(conn)?.and_then(|state| state.head) {
+    if let Some(previous) = read_state::<Binding<serde::de::IgnoredAny>>(conn,"binding")?.and_then(|state|state.head) {
         remember_head(conn, &previous)?;
     }
     if let Some(head) = &plan.remote_head {
@@ -2625,17 +2874,18 @@ pub fn backup_with_observer(
 ) -> Result<LocalSyncBackup> {
     let config = crate::read_vault_json(dir)?;
     config.verify_mac(vmk)?;
-    let plain = Zeroizing::new(crate::snapshot::pack_snapshot_from_dir(dir, vmk)?);
+    let mut snapshot = crate::snapshot::PreparedSnapshot::from_dir(dir, vmk)?;
     sample();
     let id = Uuid::parse_str(&config.vault_id).map_err(|_| invalid())?;
-    let bytes = crate::build_ovb_file(vmk, &id, config.key_slots.clone(), &plain)?;
-    let (header, aad, cipher) = crate::parse_ovb_with_aad(&bytes)?;
-    let verified = Zeroizing::new(crate::decrypt_snapshot(vmk, &header, &aad, &cipher)?);
+    let bytes = crate::ovb1::build_ovb_file_with(vmk, &id, config.key_slots.clone(),
+        snapshot.len(), |output| snapshot.write_to(output))?;
+    let (header, aad, cipher) = crate::ovb1::parse_ovb_with_aad_ref(&bytes)?;
+    let verified = Zeroizing::new(crate::decrypt_snapshot(vmk, &header, aad, cipher)?);
     sample();
-    if *verified != *plain {
+    if !snapshot.matches(&verified)? {
         return Err(CoreError::Auth);
     }
-    drop(verified); drop(plain); drop(cipher);
+    drop(verified); drop(snapshot);
     let backup_dir = dir.join("sync-backups");
     match std::fs::symlink_metadata(&backup_dir) {
         Ok(meta) if meta.is_dir() => (),
@@ -2651,7 +2901,8 @@ pub fn backup_with_observer(
     let on_disk_digest = {
         use std::io::Read;
         let mut file=std::fs::File::open(&path).map_err(|_|CoreError::io("sync.errors.backup"))?;
-        let mut hash=Sha256::new(); let mut buf=[0u8;64*1024]; let mut left=bytes.len();
+        // Keep the verification buffer off the thread stack, including in Debug builds.
+        let mut hash=Sha256::new(); let mut buf=vec![0u8;64*1024]; let mut left=bytes.len();
         sample();
         while left>0 {
             let want=left.min(buf.len());
@@ -2677,6 +2928,10 @@ pub(crate) fn unpack_sync_snapshot(
     vmk: &Zeroizing<[u8; 32]>,
 ) -> Result<()> {
     let envelope: Envelope = serde_json::from_slice(plain).map_err(|_| invalid())?;
+    unpack_sync_envelope(&envelope, dir, vmk)
+}
+
+fn unpack_sync_envelope(envelope: &Envelope, dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<()> {
     if envelope.format != FORMAT
         || !(1..=MAX_VERSION).contains(&envelope.version)
         || envelope.schema_version != crate::SCHEMA_USER_VERSION
@@ -2698,8 +2953,263 @@ pub(crate) fn unpack_sync_snapshot(
 
 pub fn restore_with_vmk(bytes: &[u8], dir: &Path, vmk: &Zeroizing<[u8; 32]>) -> Result<()> {
     crate::ensure_empty_target(dir)?;
-    let (head, aad, cipher) = crate::parse_ovb_with_aad(bytes)?;
-    let plain = Zeroizing::new(crate::decrypt_snapshot(vmk, &head, &aad, &cipher)?);
+    let (head, aad, cipher) = crate::ovb1::parse_ovb_with_aad_ref(bytes)?;
+    let plain = Zeroizing::new(crate::decrypt_snapshot(vmk, &head, aad, cipher)?);
     unpack_sync_snapshot(&plain, dir, vmk)?;
     crate::verify_database(dir, vmk)
+}
+
+#[cfg(test)]
+mod data_flow_tests {
+    use super::*;
+
+    // Preserve the pre-streaming reader as an independent ordering/normalization oracle.
+    fn legacy_capture(conn: &Connection) -> Result<Document> {
+        let tx = conn.unchecked_transaction()?;
+        let mut doc = Document::default();
+        for (table, prefix) in [("partitions", "partition"), ("credential_groups", "group")] {
+            for row in rows(&tx, &format!("SELECT * FROM {table} ORDER BY id"), [])? {
+                let id = row["id"].as_str().ok_or_else(invalid)?;
+                doc.records.insert(format!("{prefix}:{id}"), Record {
+                    tables: Arc::new(BTreeMap::from([(table.into(), vec![row])])),
+                });
+            }
+        }
+        for mut item in rows(&tx, "SELECT * FROM items ORDER BY id", [])? {
+            let id = item["id"].as_str().ok_or_else(invalid)?.to_string();
+            if let Some(text) = normalized_legacy_ssh_item(&item)? { item["details_json"] = json!(text); }
+            let mut tables = BTreeMap::from([("items".into(), vec![item])]);
+            for table in &TABLES[3..] {
+                let sql = match *table {
+                    "password_history" | "password_candidates" => format!("SELECT * FROM {table} WHERE credential_id IN (SELECT id FROM login_credentials WHERE item_id=?1) ORDER BY id"),
+                    "recovery_code_entries" => format!("SELECT * FROM {table} WHERE recovery_id IN (SELECT id FROM recovery_code_items WHERE item_id=?1) ORDER BY id"),
+                    "import_mappings" => "SELECT * FROM import_mappings WHERE local_item_id=?1 ORDER BY source_namespace,source_item_id".into(),
+                    "passkey_credentials" => format!("SELECT * FROM {table} WHERE item_id=?1 ORDER BY credential_id"),
+                    "credential_links" => "SELECT * FROM credential_links WHERE account_item_id=?1 ORDER BY target_item_id, kind".into(),
+                    "trashed_credential_links" => "SELECT * FROM trashed_credential_links WHERE owner_item_id=?1 ORDER BY account_item_id, target_item_id, kind".into(),
+                    "server_stale_auth" => "SELECT * FROM server_stale_auth WHERE profile_id IN (SELECT id FROM server_login_profiles WHERE item_id=?1) ORDER BY profile_id".into(),
+                    _ => format!("SELECT * FROM {table} WHERE item_id=?1 ORDER BY id"),
+                };
+                let mut values = rows(&tx, &sql, [&id])?;
+                if *table == "ssh_keys" {
+                    for row in &mut values { row.as_object_mut().ok_or_else(invalid)?.remove("is_default"); }
+                }
+                if *table == "passkey_credentials" { crate::passkey::omit_absent_prf_keys(&mut values); }
+                if !values.is_empty() { tables.insert(table.to_string(), values); }
+            }
+            doc.records.insert(format!("item:{id}"), Record { tables: Arc::new(tables) });
+        }
+        for row in rows(&tx, "SELECT record_key,deleted_at_ms FROM sync_tombstones ORDER BY record_key", [])? {
+            let key = row["record_key"].as_str().ok_or_else(invalid)?;
+            if !doc.records.contains_key(key) {
+                doc.tombstones.insert(key.into(), row["deleted_at_ms"].as_i64().ok_or_else(invalid)?);
+            }
+        }
+        tx.commit()?;
+        Ok(doc)
+    }
+
+    fn populate(conn: &Connection) {
+        crate::initialize_schema(conn).unwrap();
+        for name in ["z", "a", "中文\n\"quoted\""] {
+            crate::insert_login_credential(conn, "https://example.invalid", name, "synthetic").unwrap();
+        }
+        conn.execute("INSERT INTO credential_groups(id,name,scope,created_at_ms) VALUES (?1,'group','login',1)",
+            [Uuid::new_v4().to_string()]).unwrap();
+    }
+
+    #[test]
+    fn streamed_document_matches_legacy_bytes_and_tracks_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        populate(&conn);
+        // Exercise escaping/buffer boundaries and a stale tombstone shadowed by a live row.
+        conn.execute("UPDATE items SET details_json=?1", [json!({"notes":format!("{}中文\n\u{0}\\\"", "x".repeat(65537))}).to_string()]).unwrap();
+        let id: String = conn.query_row("SELECT id FROM items ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap();
+        for key in [format!("item:{id}"), "item:deleted".into(), "partition:deleted".into()] {
+            conn.execute("INSERT INTO sync_tombstones(record_key,deleted_at_ms) VALUES (?1,7)", [key]).unwrap();
+        }
+        let reference = legacy_capture(&conn).unwrap();
+        let expected = serde_json::to_vec(&reference).unwrap();
+        let mut streamed = Vec::new();
+        write_captured_document(&conn, &mut streamed).unwrap();
+        assert_eq!(streamed, expected);
+        assert_eq!(serde_json::to_vec(&capture(&conn).unwrap()).unwrap(), expected);
+        assert_eq!(fingerprint_connection(&conn).unwrap(), digest(&expected));
+        let shared = capture_shared(&conn, Some(&reference)).unwrap();
+        for (key, record) in &shared.records {
+            assert!(Arc::ptr_eq(&record.tables, &reference.records[key].tables));
+        }
+        conn.execute("UPDATE items SET updated_at_ms=updated_at_ms+1 WHERE id=?1", [&id]).unwrap();
+        let changed = capture_shared(&conn, Some(&reference)).unwrap();
+        let key = format!("item:{id}");
+        assert!(same(changed.records.get(&key), reference.records.get(&key)));
+        assert!(!Arc::ptr_eq(&changed.records[&key].tables, &reference.records[&key].tables));
+        assert_ne!(fingerprint_connection(&conn).unwrap(), digest(&expected));
+    }
+
+    #[test]
+    fn streamed_reader_keeps_one_snapshot_and_releases_failed_reads() {
+        // Synthetic WAL database only: a second writer changes data mid-read.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.db");
+        let conn = Connection::open(&path).unwrap();
+        populate(&conn);
+        conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        let writer = Connection::open(&path).unwrap();
+        let expected = legacy_capture(&conn).unwrap();
+        let mut changed = false;
+        let mut observed = Document::default();
+        observed.tombstones = visit_document(&conn, |key, record| {
+            if !changed {
+                writer.execute_batch("BEGIN; UPDATE items SET title='concurrent'; INSERT INTO sync_tombstones VALUES ('item:concurrent',1); COMMIT;").unwrap();
+                changed = true;
+            }
+            observed.records.insert(key, record);
+            Ok(())
+        }).unwrap();
+        assert!(observed == expected);
+        assert_ne!(fingerprint_connection(&conn).unwrap(), fingerprint(&expected).unwrap());
+        assert!(visit_document(&conn, |_, _| Err(CoreError::Conflict)).is_err());
+        assert!(conn.is_autocommit());
+        assert!(fingerprint_connection(&conn).is_ok());
+    }
+
+    #[test]
+    fn borrowed_comparison_matches_original_semantics() {
+        let mut values = vec![Value::Null, json!(true), json!(1), json!([1,2]), json!("text"), json!({}),
+            json!({"title":"one"}), json!({"title":"one","current_revision":"a","created_at_ms":1}),
+            json!({"title":"one","updated_at_ms":9}), json!({"details_json":"{\"a\":1,\"b\":2}"}),
+            json!({"details_json":" { \"b\":2, \"a\":1 } "}), json!({"details_json":"not-json"}),
+            json!({"details_json":"null"}), json!({"details_json":null}), json!({"details_json":"\"text\""}),
+            json!({"details_json":"text"}), json!({"codes_json":"[1,2]"}), json!({"codes_json":"[2,1]"})];
+        values.push(json!({"details_json":json!({"notes":"x".repeat(65537)}).to_string(),"updated_at_ms":1}));
+        values.push(json!({"details_json":json!({"notes":"x".repeat(65537)}).to_string(),"updated_at_ms":2}));
+        let record = |row: &Value| Record { tables: Arc::new(BTreeMap::from([("items".into(), vec![row.clone()])])) };
+        for a in &values { for b in &values {
+            let (a, b) = (record(a), record(b));
+            assert_eq!(same(Some(&a), Some(&b)), semantic_record(&a) == semantic_record(&b));
+        }}
+        let a = record(&json!({}));
+        assert!(same(None, None));
+        assert!(!same(Some(&a), None));
+        let mut b = a.clone();
+        Arc::make_mut(&mut b.tables).insert("other".into(), vec![]);
+        assert!(!same(Some(&a), Some(&b)));
+    }
+
+    #[test]
+    fn recovery_usage_only_detaches_when_values_change_and_never_reenables_codes() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::initialize_schema(&conn).unwrap();
+        let item = Uuid::new_v4().to_string();
+        let recovery = Uuid::new_v4().to_string();
+        conn.execute("INSERT INTO items(id,kind,title,current_revision,created_at_ms,updated_at_ms) VALUES (?1,'recovery_codes','synthetic',?2,1,10)", params![item,Uuid::new_v4().to_string()]).unwrap();
+        conn.execute("INSERT INTO recovery_code_items(id,item_id,service_name,codes_json,current_revision,created_at_ms,updated_at_ms) VALUES (?1,?2,'synthetic','[]',?3,1,10)", params![recovery,item,Uuid::new_v4().to_string()]).unwrap();
+        conn.execute("INSERT INTO recovery_code_entries(id,recovery_id,code,used_at_ms,position) VALUES (?1,?2,'synthetic-code',10,0)", params![Uuid::new_v4().to_string(),recovery]).unwrap();
+        let material = crate::create_vault_config("synthetic").unwrap();
+        let mut plan = prepare(&conn,&material.config,&material.vmk,&"a".repeat(64),None,None,Some("local"),"").unwrap();
+        let key = format!("item:{item}");
+        plan.finish().unwrap();
+        assert!(Arc::ptr_eq(&plan.local.records[&key].tables, &plan.result.records[&key].tables));
+        // Selecting an older remote state must not undo the known used timestamp.
+        plan.remote = plan.local.clone();
+        Arc::make_mut(&mut plan.remote.records.get_mut(&key).unwrap().tables)
+            .get_mut("recovery_code_entries").unwrap()[0]["used_at_ms"] = Value::Null;
+        plan.result = plan.remote.clone();
+        let remote_before = fingerprint(&plan.remote).unwrap();
+        plan.finish().unwrap();
+        assert_eq!(plan.result.records[&key].tables["recovery_code_entries"][0]["used_at_ms"], json!(10));
+        assert_eq!(fingerprint(&plan.remote).unwrap(), remote_before);
+        assert!(!Arc::ptr_eq(&plan.remote.records[&key].tables, &plan.result.records[&key].tables));
+    }
+
+    #[test]
+    fn owned_decoder_keeps_password_previous_key_and_authentication_behavior() {
+        let conn = Connection::open_in_memory().unwrap();
+        populate(&conn);
+        let material = crate::create_vault_config("synthetic").unwrap();
+        let plan = prepare(&conn,&material.config,&material.vmk,&"a".repeat(64),None,None,Some("local"),"").unwrap();
+        let (head, bytes) = plan.archive().unwrap();
+        let previous = STANDARD.encode(material.vmk.as_ref());
+        for (password, previous) in [("synthetic", None), ("", Some(previous.as_str()))] {
+            let borrowed = decode_remote(&bytes,&head,&[9;32],password,previous).unwrap();
+            let owned = decode_remote_input(Cow::Owned(bytes.clone()),&head,&[9;32],password,previous).unwrap();
+            assert!(borrowed.0.document == owned.0.document && borrowed.2 == owned.2);
+            assert!(encoded(&borrowed.1).unwrap() == encoded(&owned.1).unwrap());
+        }
+        let old = decode_remote(&bytes,&head,&material.vmk,"wrong-password",None).err().unwrap();
+        let new = decode_remote_input(Cow::Owned(bytes.clone()),&head,&material.vmk,"wrong-password",None).err().unwrap();
+        assert_eq!(old.to_string(), new.to_string());
+        let mut wrong_head = head.clone();
+        wrong_head.revision = Uuid::new_v4().to_string();
+        let old = decode_remote(&bytes,&wrong_head,&material.vmk,"",None).err().unwrap();
+        let new = decode_remote_input(Cow::Owned(bytes),&wrong_head,&material.vmk,"",None).err().unwrap();
+        assert_eq!(old.to_string(), new.to_string());
+    }
+
+    #[test]
+    fn field_projection_does_not_replace_full_details_validation() {
+        let conn = Connection::open_in_memory().unwrap();
+        populate(&conn);
+        conn.execute("UPDATE items SET details_json=?1", [r#"{"notes":7,"linked_mfa_ids":[]}"#]).unwrap();
+        // Projection alone can read the links, but malformed business fields must still fail.
+        assert!(json_fields(r#"{"notes":7,"linked_mfa_ids":[]}"#, &["linked_mfa_ids"]).is_ok());
+        assert!(crate::partitions::validate(&conn).is_err());
+        assert!(validate_document(&capture(&conn).unwrap()).is_err());
+    }
+
+    #[test]
+    fn projected_json_matches_value_including_rejections() {
+        let mut samples = vec!["null".into(), "true".into(), "123".into(), "1.5".into(), "\"text\"".into(),
+            "[]".into(), "{}".into(), "{\"uris\":null}".into(),
+            r#"{"uris":[1],"notes":{"uris":[9]},"uris":[2],"\u0075ris":[3]}"#.into(),
+            r#"{"notes":"\uD800","uris":[]}"#.into(), r#"{"notes":1e999,"uris":[]}"#.into(),
+            "{\"uris\":[]} trailing".into(), "{\"uris\":[],\"notes\":[}".into(),
+            json!({"notes":"x".repeat(65537),"uris":[{"uri":"https://example.invalid"}],"linked_mfa_ids":[]}).to_string()];
+        for depth in [125,126,127,128,129,300] {
+            samples.push(format!("{{\"notes\":{}0{},\"uris\":[]}}", "[".repeat(depth), "]".repeat(depth)));
+        }
+        let names = ["uris", "linked_mfa_ids", "website_matching_enabled"];
+        for text in samples {
+            let reference = serde_json::from_str::<Value>(&text).map(|value| names.iter()
+                .filter_map(|name| value.get(*name).map(|value| (name.to_string(), value.clone())))
+                .collect::<serde_json::Map<_, _>>());
+            let projected = json_fields(&text, &names);
+            assert_eq!(reference.is_ok(), projected.is_ok(), "projection changed JSON acceptance");
+            if let (Ok(reference), Ok(projected)) = (reference, projected) { assert_eq!(reference, projected); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod state_read_tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct State<D> { marker: u8, document: D }
+
+    #[test]
+    fn borrowed_state_checks_document_changes_not_only_controls() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sync_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)").unwrap();
+        write_state(&conn,"fixture",&json!({"marker":1,"document":{"text":"before"}})).unwrap();
+        let (expected,controls) = read_state_metadata::<State<serde::de::IgnoredAny>>(&conn,"fixture").unwrap().unwrap();
+        assert_eq!(controls.marker,1);
+        let state = read_state_document::<State<Value>>(&conn,"fixture",&expected).unwrap();
+        assert_eq!(state.document["text"],"before");
+        // Unchanged controls must not allow a different document to use the old receipt.
+        write_state(&conn,"fixture",&json!({"marker":1,"document":{"text":"after"}})).unwrap();
+        assert!(matches!(read_state_document::<State<Value>>(&conn,"fixture",&expected),Err(CoreError::Conflict)));
+        conn.execute("DELETE FROM sync_state",[]).unwrap();
+        assert!(matches!(read_state_document::<State<Value>>(&conn,"fixture",&expected),Err(CoreError::Conflict)));
+    }
+
+    #[test]
+    fn ignored_state_documents_still_require_valid_json() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sync_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)").unwrap();
+        conn.execute("INSERT INTO sync_state VALUES ('fixture',?1)",[r#"{"marker":1,"document":{"text":"unterminated}}"#]).unwrap();
+        assert!(read_state_metadata::<State<serde::de::IgnoredAny>>(&conn,"fixture").is_err());
+        assert!(read_state::<State<serde::de::IgnoredAny>>(&conn,"fixture").is_err());
+    }
 }

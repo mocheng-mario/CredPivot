@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'agent_bridge.dart';
+import 'sync_ciphertext.dart';
 import 'app_presentation.dart';
 
 /// Android 只负责 HTTPS 密文传输；合并、MAC 校验及提交仍由同一 Rust Core 完成。
@@ -225,7 +226,8 @@ class AndroidWebDav {
   }
 
   Future<_DavReply> _request(Map<String, dynamic> config, String path, int epoch,
-      {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024 * 1024,
+      {String method = 'GET', List<int>? body, SyncCiphertext? bodyFile, SyncCiphertext? outputFile, bool digest = false,
+      Map<String, String> headers = const {}, int limit = 64 * 1024 * 1024,
       Map<String, dynamic>? publishing, Uri? listingPage, bool lockCommit = false}) async {
     final location = config['location'] as String;
     final compatibilityLocation = config['_compatibility_only'] == true ? location : null;
@@ -277,12 +279,21 @@ class AndroidWebDav {
         request.headers.set('User-Agent', 'CredPivot/1');
         request.headers.set('Content-Type', 'application/octet-stream');
         headers.forEach(request.headers.set);
-        if (body != null) { request.contentLength = body.length; request.add(body); }
+        if (bodyFile != null) {
+          if (body != null || bodyFile.bytes == null) _fail('sync.errors.format');
+          request.contentLength = bodyFile.bytes!;
+          await request.addStream(bodyFile.openRead());
+        } else if (body != null) { request.contentLength = body.length; request.add(body); }
         final response = await request.close();
-        if (response.contentLength > limit) _fail('sync.errors.responseTooLarge');
+        final ceiling = (outputFile != null || digest) && response.statusCode != 200 ? min(limit, 64 * 1024) : limit;
+        if (response.contentLength > ceiling) _fail('sync.errors.responseTooLarge');
+        if ((outputFile != null || digest) && response.statusCode == 200) {
+          final copied = await SyncCiphertext.consume(response, path: outputFile?.path, limit: ceiling);
+          return _DavReply(response.statusCode, Uint8List(0), response.headers, digest: copied.sha256, bytes: copied.bytes);
+        }
         final buffer = BytesBuilder(copy: false);
         await for (final chunk in response) {
-          if (buffer.length + chunk.length > limit) _fail('sync.errors.responseTooLarge');
+          if (buffer.length + chunk.length > ceiling) _fail('sync.errors.responseTooLarge');
           buffer.add(chunk);
         }
         return _DavReply(response.statusCode, buffer.takeBytes(), response.headers);
@@ -583,14 +594,17 @@ class AndroidWebDav {
     catch (_) { _fail('sync.errors.format'); }
   }
 
-  Future<void> _unique(Map<String, dynamic> config, String path, List<int> bytes, int epoch, {Map<String, dynamic>? publishing}) async {
-    final exists = await _request(config, path, epoch, publishing: publishing);
-    if (exists.status == 200) { if (!_same(exists.body, bytes)) _fail('sync.errors.integrity'); return; }
+  Future<void> _unique(Map<String, dynamic> config, String path, List<int>? bytes, int epoch,
+      {Map<String, dynamic>? publishing, SyncCiphertext? file}) async {
+    bool matches(_DavReply reply) => file != null
+        ? reply.digest == file.sha256Hex && reply.bytes == file.bytes : bytes != null && _same(reply.body, bytes);
+    final exists = await _request(config, path, epoch, publishing: publishing, digest: file != null);
+    if (exists.status == 200) { if (!matches(exists)) _fail('sync.errors.integrity'); return; }
     if (exists.status != 404) _fail('sync.errors.upload');
-    final reply = await _request(config, path, epoch, method: 'PUT', body: bytes, publishing: publishing, limit: 1024);
+    final reply = await _request(config, path, epoch, method: 'PUT', body: bytes, bodyFile: file, publishing: publishing, limit: 1024);
     if (![200, 201, 204].contains(reply.status)) _fail('sync.errors.upload');
-    final actual = await _request(config, path, epoch, publishing: publishing);
-    if (actual.status != 200 || !_same(actual.body, bytes)) _fail('sync.errors.integrity');
+    final actual = await _request(config, path, epoch, publishing: publishing, digest: file != null);
+    if (actual.status != 200 || !matches(actual)) _fail('sync.errors.integrity');
   }
 
   String _commitToken(_DavCommit commit) => '${commit.sequence?.toString() ?? 'legacy'}:${_tag(commit.reply)}';
@@ -630,12 +644,20 @@ class AndroidWebDav {
       if (attempt == 0 && tag != null && args['etag'] == tag) {
         return {'not_modified': true, 'location': config['location']};
       }
-      final snapshot = await _request(config, _snapshot(head), epoch);
-      if (snapshot.status == 404 && attempt < 2) continue;
-      if (snapshot.status != 200 || await _hash(snapshot.body) != head['sha256']) _fail('sync.errors.integrity');
-      final modified = current.reply.headers.value('last-modified');
-      return {'head': head, if (tag != null) 'etag': tag, 'remote_ovb': base64Encode(snapshot.body), 'location': config['location'],
-        if (_bootstrapRead && modified != null) 'modified': modified};
+      final file = await SyncCiphertext.create(empty: _bootstrapRead);
+      var handedOff = false;
+      try {
+        final snapshot = await _request(config, _snapshot(head), epoch, outputFile: file);
+        if (snapshot.status == 404 && attempt < 2) continue;
+        if (snapshot.status != 200 || snapshot.digest != head['sha256']) _fail('sync.errors.integrity');
+        final modified = current.reply.headers.value('last-modified');
+        handedOff = true;
+        return {'head': head, if (tag != null) 'etag': tag, 'remote_file': file.ticket,
+          'remote_bytes': snapshot.bytes, 'location': config['location'],
+          if (_bootstrapRead && modified != null) 'modified': modified};
+      } finally {
+        if (!handedOff) await file.dispose();
+      }
     }
     _fail('sync.errors.remoteChanged');
   }
@@ -803,8 +825,8 @@ class AndroidWebDav {
     final old = prior?.head;
     bool sameHead(Map? left, Map? right) => jsonEncode(_sorted(left)) == jsonEncode(_sorted(right));
     if (resume && prior != null && sameHead(old, head)) {
-      final snapshot = await _request(config, path, epoch, publishing: publishing);
-      if (snapshot.status != 200 || await _hash(snapshot.body) != head['sha256']) _fail('sync.errors.integrity');
+      final snapshot = await _request(config, path, epoch, publishing: publishing, digest: true);
+      if (snapshot.status != 200 || snapshot.digest != head['sha256']) _fail('sync.errors.integrity');
       if (!lockedPublish) return {'published': true, 'etag': _commitToken(prior)};
       String? resumed;
       try { resumed = _commitToken(prior); } on PlatformException { resumed = null; }
@@ -825,15 +847,16 @@ class AndroidWebDav {
       _fail('sync.errors.remoteChanged');
     }
     Uint8List? archive;
+    SyncCiphertext? archiveFile;
     if (commitOnly) {
-      final stagedSnapshot = await _request(config, path, epoch, publishing: publishing);
-      if (stagedSnapshot.status != 200 || await _hash(stagedSnapshot.body) != head['sha256']) {
+      final stagedSnapshot = await _request(config, path, epoch, publishing: publishing, digest: true);
+      if (stagedSnapshot.status != 200 || stagedSnapshot.digest != head['sha256']) {
         return {'published': false, 'head_not_attempted': true};
       }
     } else if (resume) {
-      final staged = await _request(config, path, epoch, publishing: publishing);
+      final staged = await _request(config, path, epoch, publishing: publishing, digest: true);
       if (staged.status == 404) return {'published': false};
-      if (staged.status != 200 || await _hash(staged.body) != head['sha256']) _fail('sync.errors.integrity');
+      if (staged.status != 200 || staged.digest != head['sha256']) _fail('sync.errors.integrity');
       // 没有入口引用的快照超过七天后可被常规清理。只接续离回收窗口仍有余量的文件。
       DateTime modified, serverTime;
       try {
@@ -842,6 +865,9 @@ class AndroidWebDav {
       } catch (_) { return {'published': false}; }
       final now = serverTime.isBefore(DateTime.now()) ? serverTime : DateTime.now();
       if (modified.isBefore(now.subtract(const Duration(days: 6)))) return {'published': false};
+    } else if (args['ovb_file'] != null) {
+      archiveFile = await SyncCiphertext.inspect(args['ovb_file']);
+      if (archiveFile.sha256Hex != head['sha256']) _fail('sync.errors.integrity');
     } else {
       final text = args['ovb'] as String;
       if (text.length > 90 * 1024 * 1024) _fail('sync.errors.format');
@@ -866,7 +892,7 @@ class AndroidWebDav {
       }
       final authorization = await _agent({'type': 'sync_publish_authorize', ...publishing});
       final important = prior != null && authorization['preserve_previous'] == true;
-      var remaining = (archive?.length ?? 0) + bytes.length;
+      var remaining = (archiveFile?.bytes ?? archive?.length ?? 0) + bytes.length;
       if (prior == null) {
         final stagedHead = await _request(config, staged, epoch, publishing: publishing, limit: 64 * 1024);
         if (stagedHead.status == 200 && _same(stagedHead.body, bytes)) {
@@ -908,7 +934,7 @@ class AndroidWebDav {
       if (!nutstore && _verifiedLocation != config['location']) await _probe(config, epoch, []);
       await _directory(config, 'snapshots/', epoch);
       if (historyPath != null) await _directory(config, 'backups/', epoch);
-      if (archive != null) await _unique(config, path, archive, epoch, publishing: publishing);
+      if (archive != null || archiveFile != null) await _unique(config, path, archive, epoch, publishing: publishing, file: archiveFile);
       if (historyBody != null) await _unique(config, historyPath!, historyBody, epoch, publishing: publishing);
     }
     if (deferHead) return {'prepared': true};
@@ -1086,15 +1112,16 @@ class AndroidWebDav {
         status['location'] == config['location'] && await _scopeAllowed(config, writing: true) &&
         (await _writePauseStatus(config['location'] as String?))['writes_paused'] == false;
     if ((resume || selected.isNotEmpty) && !allowed) _fail('sync.cleanup.changed');
+    Map<String, dynamic>? current;
     try {
-      final current = await _read(readConfig, const {}, epoch);
+      current = await _read(readConfig, const {}, epoch);
       if (current['head'] is! Map || current['etag'] is! String) {
         if (resume || selected.isNotEmpty) _fail('sync.cleanup.changed');
         return {'files': rows, 'unverified': rows.isNotEmpty};
       }
       final head = Map<String, dynamic>.from(current['head'] as Map);
       await _agent({'type': 'sync_check_compatibility', 'location': config['location'],
-        'head': head, 'remote_ovb': current['remote_ovb'], 'current': true});
+        'head': head, 'remote_file': current['remote_file'], 'current': true});
       final currentSnapshot = _snapshot(head);
       for (final row in rows) {
         if (row['id'] == currentSnapshot) {
@@ -1115,6 +1142,8 @@ class AndroidWebDav {
           'sync.errors.etagMissing', 'sync.errors.etagWeak', 'sync.errors.etagFormat', 'sync.errors.format',
           'sync.errors.integrity', 'sync.errors.clientUpgrade'].contains(problem.code)) rethrow;
       return {'files': rows, 'unverified': true};
+    } finally {
+      await SyncCiphertext.release(current?['remote_file']);
     }
   }
 
@@ -1152,9 +1181,11 @@ class AndroidWebDav {
     if (!manual && DateTime.now().isBefore(_cleanupDue)) return {'throttled': true};
     if (!manual) _cleanupDue = DateTime.now().add(const Duration(minutes: 15));
     var remaining = manual ? 50000 : 64;
-    Future<_DavReply> request(String path, {String method = 'GET', List<int>? body, Map<String, String> headers = const {}, int limit = 64 * 1024}) async {
+    Future<_DavReply> request(String path, {String method = 'GET', List<int>? body, Map<String, String> headers = const {},
+        int limit = 64 * 1024, SyncCiphertext? outputFile, bool digest = false}) async {
       if (remaining-- <= 0) _fail('sync.cleanup.deferred');
-      return _request(config, path, epoch, method: method, body: body, headers: headers, limit: limit);
+      return _request(config, path, epoch, method: method, body: body, headers: headers, limit: limit,
+          outputFile: outputFile, digest: digest);
     }
     Future<_DavReply> current() async {
       final observed = await _currentCommit(config, epoch);
@@ -1373,8 +1404,8 @@ class AndroidWebDav {
             final snapshot = snapshotsByPath[path];
             if (snapshot != null) {
               if (!accepted.containsKey(path)) { unconfirmed++; continue; }
-              final source = await request(path, limit: 64 * 1024 * 1024);
-              if (source.status != 200 || _tag(source) != snapshot.etag || await _hash(source.body) != expectedHash) {
+              final source = await request(path, limit: 64 * 1024 * 1024, digest: true);
+              if (source.status != 200 || _tag(source) != snapshot.etag || source.digest != expectedHash) {
                 unconfirmed++;
                 continue;
               }
@@ -1388,10 +1419,10 @@ class AndroidWebDav {
               final moved = await _move(config, path, destination, epoch);
               if (![200, 201, 204, 404, 409, 412].contains(moved.status)) { unconfirmed++; continue; }
             }
-            final original = await request(path, limit: 64 * 1024 * 1024);
-            final target = await request(destination, limit: 64 * 1024 * 1024);
+            final original = await request(path, limit: 64 * 1024 * 1024, digest: true);
+            final target = await request(destination, limit: 64 * 1024 * 1024, digest: true);
             if (original.status == 404 && target.status == 404) { missing++; continue; }
-            if (original.status != 404 || target.status != 200 || await _hash(target.body) != expectedHash) {
+            if (original.status != 404 || target.status != 200 || target.digest != expectedHash) {
               unconfirmed++;
               continue;
             }
@@ -1424,10 +1455,13 @@ class AndroidWebDav {
             _fail('sync.cleanup.changed');
           }
           final snapshot = snapshotsByPath[path]!;
-          final reply = await request(path, headers: {'If-Match': snapshot.etag}, limit: 64 * 1024 * 1024);
-          if (reply.status != 200 || _tag(reply) != snapshot.etag) _fail('sync.cleanup.changed');
-          await _agent({'type': 'sync_check_compatibility', 'location': config['location'],
-            'head': version, 'remote_ovb': base64Encode(reply.body)});
+          final file = await SyncCiphertext.create();
+          try {
+            final reply = await request(path, headers: {'If-Match': snapshot.etag}, limit: 64 * 1024 * 1024, outputFile: file);
+            if (reply.status != 200 || _tag(reply) != snapshot.etag) _fail('sync.cleanup.changed');
+            await _agent({'type': 'sync_check_compatibility', 'location': config['location'],
+              'head': version, 'remote_file': file.ticket});
+          } finally { await file.dispose(); }
           if (moveToPendingDelete) {
             approvedMoves[path] = jsonEncode({'sha256': version['sha256'],
               'after': ((activeBySnapshot[path]?.isNotEmpty ?? false) ? now.add(const Duration(minutes: 10)) : now).millisecondsSinceEpoch,
@@ -1742,8 +1776,10 @@ class _DavHistory {
 }
 
 class _DavReply {
-  _DavReply(this.status, this.body, this.headers);
+  _DavReply(this.status, this.body, this.headers, {this.digest, this.bytes});
   final int status;
   final Uint8List body;
   final HttpHeaders headers;
+  final String? digest;
+  final int? bytes;
 }

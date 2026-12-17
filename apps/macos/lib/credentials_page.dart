@@ -198,7 +198,10 @@ Future<bool> showLoginEditor(BuildContext context, {Map<String, dynamic>? existi
                 onChanged: (v) => setLocal(() => passwordActiveSince = v)),
               WebsiteRulesEditor(rules: websiteRules, enabled: !validating, matchingEnabled: websiteMatchingEnabled,
                 onMatchingChanged: (value) => setLocal(() { websiteMatchingEnabled = value; formError = ''; }),
-                onChanged: () => setLocal(() => formError = '')),
+                onChanged: () {
+                  // 规则组件会自行更新；只有清除表单错误才需要重建整个编辑窗口。
+                  if (formError.isNotEmpty) setLocal(() => formError = '');
+                }),
               LinkChoice(
                 title: tr('mfa.links.add'),
                 buttonLabel: tr('mfa.links.add'),
@@ -427,6 +430,8 @@ class _LoginPasswordPanelState extends State<_LoginPasswordPanel> {
   String _status = '';
   bool _busy = false;
   int _refreshGeneration = 0;
+  Future<void>? _refreshFlight;
+  bool _refreshPending = false;
 
   void _onVaultChanged() { if (mounted) _refresh(); }
 
@@ -446,34 +451,55 @@ class _LoginPasswordPanelState extends State<_LoginPasswordPanel> {
     super.dispose();
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh() {
     _searchDebounce?.cancel();
-    if (!mounted) return;
-    final generation = ++_refreshGeneration;
+    if (!mounted) return Future<void>.value();
+    ++_refreshGeneration;
+    _refreshPending = true;
+    return _refreshFlight ??= _drainRefreshes();
+  }
+
+  Future<void> _drainRefreshes() async {
+    try {
+      // 重叠通知只保留一次最新刷新，不能让旧目录查询与新查询同时累积。
+      while (mounted && _refreshPending) {
+        _refreshPending = false;
+        await _refreshOnce(_refreshGeneration);
+      }
+    } finally {
+      _refreshFlight = null;
+    }
+  }
+
+  Future<void> _refreshOnce(int generation) async {
+    bool current() => mounted && generation == _refreshGeneration;
     setState(() => _busy = true);
     try {
       final q = _search.text.trim();
       final partition = AgentBridge.activePartitionId;
-      final items = await AgentBridge.listCredentials(q.isEmpty ? null : q, partition);
+      final items = await AgentBridge.listCredentials(q.isEmpty ? null : q, partition, current);
+      if (!current()) return;
       final groups = await loadCredentialGroups('login', partitionId: partition);
+      if (!current()) return;
       List<Map<String, dynamic>> totps = [];
       List<Map<String, dynamic>> sshKeys = [];
       var catalogsUnavailable = false;
       try { totps = await AgentBridge.listTotp(partitionId: partition); }
       catch (_) { catalogsUnavailable = true; }
+      if (!current()) return;
       try { sshKeys = await AgentBridge.listSshKeys(partitionId: partition); }
       catch (_) { catalogsUnavailable = true; }
+      if (!current()) return;
       List<Map<String, dynamic>> passkeys = [];
       var passkeysUnavailable = false;
       try {
         final response = AgentBridge.payloadOf(await AgentBridge.request({'type': 'passkey_list'}, partitionId: partition));
+        if (!current()) return;
         passkeys = (response['items'] as List? ?? []).map((row) => Map<String, dynamic>.from(row as Map)).toList();
       } catch (_) { passkeysUnavailable = true; }
+      if (!current()) return;
       final sites = await AgentBridge.passkeySites();
-      if (!mounted || generation != _refreshGeneration) {
-        if (mounted && generation == _refreshGeneration) setState(() => _busy = false);
-        return;
-      }
+      if (!current()) return;
       final selectedId = _selected?['id']?.toString();
       setState(() {
         _items = items;
@@ -639,6 +665,7 @@ class _LoginPasswordPanelState extends State<_LoginPasswordPanel> {
                     onSearchChanged: (_) {
                       _searchDebounce?.cancel();
                       ++_refreshGeneration;
+                      _refreshPending = false;
                       _searchDebounce = Timer(const Duration(milliseconds: 250), _refresh);
                     },
                     onSearchSubmitted: (_) => _refresh(),

@@ -1,5 +1,5 @@
 use crate::crypto::{
-    aes_gcm_decrypt, aes_gcm_encrypt, derive_ovb_snapshot_key, random_bytes, VMK_LEN,
+    aes_gcm_decrypt, aes_gcm_encrypt_in_place_detached, derive_ovb_snapshot_key, random_bytes, VMK_LEN,
 };
 use crate::error::{CoreError, Result};
 use crate::key_slot::KeySlot;
@@ -7,6 +7,7 @@ use crate::limits::{MAX_HEADER_SLOTS_BYTES, MAX_OVB_FILE_BYTES};
 use std::io::Read;
 use std::path::Path;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub const OVB_MAGIC: &[u8; 4] = b"OVB1";
 
@@ -42,6 +43,16 @@ pub fn build_ovb_file(
     slots: Vec<KeySlot>,
     snapshot_plaintext: &[u8],
 ) -> Result<Vec<u8>> {
+    build_ovb_file_with(vmk, vault_id, slots, snapshot_plaintext.len(), |output| {
+        output.write_all(snapshot_plaintext)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn build_ovb_file_with(
+    vmk: &[u8; VMK_LEN], vault_id: &Uuid, slots: Vec<KeySlot>, plaintext_len: usize,
+    write_plaintext: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
+) -> Result<Vec<u8>> {
     if slots.len() > crate::limits::MAX_KEY_SLOTS {
         return Err(CoreError::limit("slots"));
     }
@@ -52,25 +63,38 @@ pub fn build_ovb_file(
         return Err(CoreError::limit("header slots"));
     }
 
-    let mut header = Vec::new();
-    header.extend_from_slice(OVB_MAGIC);
-    header.push(1); // major
-    header.push(0); // minor
-    header.extend_from_slice(vault_id.as_bytes());
-    header.extend_from_slice(&archive_id);
-    header.push(1); // cipher aes-256-gcm
-    header.extend_from_slice(&nonce);
-    header.extend_from_slice(&(slots_bytes.len() as u32).to_be_bytes());
-    header.extend_from_slice(&slots_bytes);
-    let aad = header.clone();
-    let key = derive_ovb_snapshot_key(vmk, vault_id.as_bytes(), &archive_id)?;
-    let ciphertext = aes_gcm_encrypt(&key, &nonce, &aad, snapshot_plaintext)?;
-    header.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
-    header.extend_from_slice(&ciphertext);
-    if header.len() as u64 > MAX_OVB_FILE_BYTES {
-        return Err(CoreError::limit("ovb file"));
+    let ciphertext_len = plaintext_len.checked_add(16)
+        .and_then(|len| u32::try_from(len).ok())
+        .ok_or_else(|| CoreError::limit("ovb file"))?;
+    let total_len = (71 + slots_bytes.len() + 4).checked_add(ciphertext_len as usize)
+        .filter(|&len| len as u64 <= MAX_OVB_FILE_BYTES)
+        .ok_or_else(|| CoreError::limit("ovb file"))?;
+    // Encrypt directly in the final OVB buffer. Keep it zeroizing while it can
+    // contain plaintext, including any failure before the authentication tag exists.
+    let mut output = Zeroizing::new(Vec::with_capacity(total_len));
+    output.extend_from_slice(OVB_MAGIC);
+    output.push(1); // major
+    output.push(0); // minor
+    output.extend_from_slice(vault_id.as_bytes());
+    output.extend_from_slice(&archive_id);
+    output.push(1); // cipher aes-256-gcm
+    output.extend_from_slice(&nonce);
+    output.extend_from_slice(&(slots_bytes.len() as u32).to_be_bytes());
+    output.extend_from_slice(&slots_bytes);
+    let aad_len = output.len();
+    output.extend_from_slice(&ciphertext_len.to_be_bytes());
+    let plaintext_start = output.len();
+    write_plaintext(&mut *output)?;
+    if output.len() - plaintext_start != plaintext_len {
+        return Err(CoreError::format("snapshot length mismatch"));
     }
-    Ok(header)
+    let key = derive_ovb_snapshot_key(vmk, vault_id.as_bytes(), &archive_id)?;
+    let tag = {
+        let (prefix, plaintext) = output.split_at_mut(plaintext_start);
+        aes_gcm_encrypt_in_place_detached(&key, &nonce, &prefix[..aad_len], plaintext)?
+    };
+    output.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *output))
 }
 
 pub fn parse_ovb_file(data: &[u8]) -> Result<(OvbHeader, Vec<u8>)> {
@@ -165,4 +189,56 @@ pub fn parse_ovb_with_aad(data: &[u8]) -> Result<(OvbHeader, Vec<u8>, Vec<u8>)> 
     let slots_end = 71 + slots_len;
     let aad = header_aad(data, slots_end)?;
     Ok((header, aad, ciphertext))
+}
+
+// Sync already owns the complete OVB while decrypting; another ciphertext copy is unnecessary.
+pub(crate) fn parse_ovb_with_aad_ref(data: &[u8]) -> Result<(OvbHeader, &[u8], &[u8])> {
+    let (header, ciphertext) = parse_ovb_parts(data)?;
+    let slots_len = u32::from_be_bytes(data[67..71].try_into().unwrap()) as usize;
+    let slots_end = 71 + slots_len;
+    Ok((header, &data[..slots_end], ciphertext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ovb_writer_requires_exact_length_and_propagates_failure() {
+        let material = crate::create_vault_config("ovb-writer-fixture").unwrap();
+        let id = Uuid::parse_str(&material.config.vault_id).unwrap();
+        for size in [2, 4] {
+            assert!(build_ovb_file_with(&material.vmk, &id, material.config.key_slots.clone(), 3,
+                |out| { out.write_all(&vec![7; size])?; Ok(()) }).is_err());
+        }
+        assert!(build_ovb_file_with(&material.vmk, &id, material.config.key_slots.clone(), 3,
+            |out| { out.write_all(b"abc")?; Err(CoreError::Auth) }).is_err());
+        let bytes = build_ovb_file_with(&material.vmk, &id, material.config.key_slots.clone(), 3,
+            |out| { out.write_all(b"a")?; out.write_all(b"bc")?; Ok(()) }).unwrap();
+        assert_eq!(bytes.len(), bytes.capacity());
+        let (header, aad, ciphertext) = parse_ovb_with_aad_ref(&bytes).unwrap();
+        assert_eq!(decrypt_snapshot(&material.vmk, &header, aad, ciphertext).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn single_buffer_ovb_matches_existing_aead_and_rejects_tampering() {
+        let material = crate::create_vault_config("ovb-buffer-fixture").unwrap();
+        let id = Uuid::parse_str(&material.config.vault_id).unwrap();
+        for len in [0, 1, 15, 16, 17, 65535, 65536, 65537] {
+            let plaintext: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut bytes = build_ovb_file(&material.vmk, &id, material.config.key_slots.clone(), &plaintext).unwrap();
+            assert_eq!(bytes.capacity(), bytes.len(), "output should not grow with the final tag");
+            let (header, aad, ciphertext) = parse_ovb_with_aad_ref(&bytes).unwrap();
+            let key = derive_ovb_snapshot_key(&material.vmk, id.as_bytes(), &header.archive_id).unwrap();
+            let expected = crate::crypto::aes_gcm_encrypt(&key, &header.nonce, aad, &plaintext).unwrap();
+            assert_eq!(ciphertext, expected, "existing AEAD wire bytes at length {len}");
+            assert_eq!(decrypt_snapshot(&material.vmk, &header, aad, ciphertext).unwrap(), plaintext);
+            let mut wrong_key = *material.vmk;
+            wrong_key[0] ^= 1;
+            assert!(decrypt_snapshot(&wrong_key, &header, aad, ciphertext).is_err());
+            *bytes.last_mut().unwrap() ^= 1;
+            let (header, aad, ciphertext) = parse_ovb_with_aad_ref(&bytes).unwrap();
+            assert!(decrypt_snapshot(&material.vmk, &header, aad, ciphertext).is_err());
+        }
+    }
 }

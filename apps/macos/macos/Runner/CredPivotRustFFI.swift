@@ -35,6 +35,35 @@ private func credpivot_webdav_concurrent_probe(_ first: Int32, _ second: Int32, 
 enum CredPivotRustFFI {
   static var matchesAppBuild: Bool { (credpivot_macos_debug_build() == 1) == AppDelegate.isDebugBuild }
 
+  private static let requestQueue = DispatchQueue(label: "credpivot.agent.requests", qos: .userInitiated)
+
+  static func perform<T>(_ work: @escaping () -> T, completion: @escaping (T) -> Void) {
+    // 保留提交顺序，尤其不能让取消先于尚未开始的恢复预览执行。
+    requestQueue.async {
+      let finished = DispatchSemaphore(value: 0)
+      let worker = Thread {
+        let value = autoreleasepool(invoking: work)
+        DispatchQueue.main.async {
+          // 先处理本次返回的切库/策略副作用，再启动下一项重计算，避免主线程反向等锁。
+          defer { finished.signal() }
+          completion(value)
+        }
+      }
+      // Rust block_on 在调用线程执行；Debug 解密/恢复不能使用 GCD 的小栈。
+      worker.name = "credpivot.agent.worker"
+      worker.qualityOfService = .userInitiated
+      worker.stackSize = 8 * 1024 * 1024
+      worker.start()
+      finished.wait()
+    }
+  }
+
+  static func perform<T>(_ work: @escaping () -> T) async -> T {
+    await withCheckedContinuation { continuation in
+      perform(work) { continuation.resume(returning: $0) }
+    }
+  }
+
   private static let webDAVLogQueue = DispatchQueue(label: "credpivot.webdav.log", qos: .utility)
   static func logWebDAVConcurrentProbe(_ first: Int, _ second: Int, _ firstMs: UInt64, _ secondMs: UInt64,
                                      readbackStatus: Int, matched: Bool, passed: Bool) {
