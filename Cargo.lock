@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-agent"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-askpass"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "credpivot-agent",
  "hex",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-cli"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "clap",
  "credpivot-core",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-core"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-ffi"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "credpivot-agent",
  "serde_json",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "credpivot-native-host"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "credpivot-agent",
  "libc",
@@ -1217,7 +1217,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "ovb1-structure"
-version = "0.1.31"
+version = "0.1.32"
 
 [[package]]
 name = "p256"

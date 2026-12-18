@@ -30,7 +30,7 @@ pub(crate) fn finish(id:Uuid)->AgentResponse{
     if work.close().is_err(){return failed();}AgentResponse::ok(json!({"released":true}))
 }
 
-struct SyncFile { ticket: SyncCiphertextRef, vault: PathBuf, empty: bool, work: Work }
+struct SyncFile { ticket: SyncCiphertextRef, vault: PathBuf, empty: bool, work: Work, identity: (u64, u64) }
 // A few attempts may overlap during cancellation/readback, but tickets cannot grow without bound.
 static SYNC_FILES: Mutex<Vec<SyncFile>> = Mutex::new(Vec::new());
 fn new_cloud_work(path:&std::path::Path)->std::io::Result<Work>{
@@ -63,9 +63,13 @@ fn open_ciphertext(path: &std::path::Path, allow_empty: bool) -> Result<(File, u
     // Use this validated size for allocation; a later stat could observe an unchecked growth.
     Ok((file, meta.len()))
 }
-pub(crate) async fn begin_sync(state: &Arc<AsyncMutex<IpcState>>, generation: u64, empty: bool) -> AgentResponse {
+pub(crate) async fn begin_sync(state: &Arc<AsyncMutex<IpcState>>, generation: Option<u64>, empty: bool) -> AgentResponse {
     let vault = { let st=state.lock().await; if st.shutting_down { return failed(); } st.vault.clone() };
-    let path = { let v=vault.lock().await; if !current(&v,generation,empty) { return AgentResponse::err("locked","sync.errors.locked"); } v.vault_dir.clone() };
+    let (path, generation) = { let v = vault.lock().await;
+        let generation = generation.unwrap_or_else(crate::paths::read_vault_lock_generation);
+        if !current(&v, generation, empty) { return AgentResponse::err("locked", "sync.errors.locked"); }
+        (v.vault_dir.clone(), generation)
+    };
     let target=path.clone();
     let made=tokio::task::spawn_blocking(move || new_cloud_work(&target)).await;
     let Ok(Ok(work))=made else { return failed(); };
@@ -74,8 +78,10 @@ pub(crate) async fn begin_sync(state: &Arc<AsyncMutex<IpcState>>, generation: u6
     let Ok(mut leases)=SYNC_FILES.lock() else { return failed(); };
     if leases.len() >= MAX_SYNC_FILES { return AgentResponse::err("busy","sync.errors.busy"); }
     let ticket=SyncCiphertextRef { id:Uuid::new_v4(), generation };
+    let Ok((file, 0)) = open_ciphertext(&work.path().join("ciphertext"), true) else { return failed(); };
+    let Ok(identity) = identity(&file) else { return failed(); };
     let answer=json!({"file":ticket,"path":work.path().join("ciphertext")});
-    leases.push(SyncFile {ticket,vault:path,empty,work});
+    leases.push(SyncFile {ticket,vault:path,empty,work,identity});
     AgentResponse::ok(answer)
 }
 pub(crate) fn end_sync(file: &SyncCiphertextRef) -> AgentResponse {
@@ -91,10 +97,45 @@ pub(crate) fn clear_sync() {
     let leases = SYNC_FILES.lock().map(|mut files|std::mem::take(&mut *files)).unwrap_or_default();
     drop(leases);
 }
+fn identity(file: &File) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().map_err(|_| sync_error())?;
+    Ok((meta.dev(), meta.ino()))
+}
+fn check_identity(file: &File, ticket: &SyncCiphertextRef, leases: &[SyncFile]) -> Result<()> {
+    let lease = leases.iter().find(|l| l.ticket.id == ticket.id && l.ticket.generation == ticket.generation)
+        .ok_or_else(sync_error)?;
+    if identity(file)? != lease.identity { return Err(sync_error()); }
+    Ok(())
+}
+
+pub(crate) fn write_chunk(vault: &VaultSession, ticket: &SyncCiphertextRef, offset: u64, text: &str) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::{Seek, SeekFrom};
+    // Local transport blocks are bounded even before Base64 decoding; never truncate or create a path.
+    if text.len() > 64 * 1024 / 3 * 4 + 4 { return Err(sync_error()); }
+    let bytes = STANDARD.decode(text).map_err(|_| sync_error())?;
+    if bytes.len() > 64 * 1024 || offset > credpivot_core::sync::MAX_SYNC_BYTES as u64
+        || bytes.len() as u64 > credpivot_core::sync::MAX_SYNC_BYTES as u64 - offset { return Err(sync_error()); }
+    let leases = SYNC_FILES.lock().map_err(|_| sync_error())?;
+    let path = file_path(vault, ticket, &leases)?;
+    let mut options = OpenOptions::new(); options.write(true);
+    use std::os::unix::fs::{OpenOptionsExt, MetadataExt};
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options.open(path).map_err(|_| sync_error())?;
+    let meta = file.metadata().map_err(|_| sync_error())?;
+    if !meta.is_file() || meta.len() != offset || meta.nlink() != 1 || meta.mode() & 0o777 != 0o600
+        || meta.uid() != unsafe { libc::geteuid() } { return Err(sync_error()); }
+    check_identity(&file, ticket, &leases)?;
+    file.seek(SeekFrom::Start(offset)).map_err(|_| sync_error())?;
+    file.write_all(&bytes).map_err(|_| sync_error())
+}
+
 pub(crate) fn inspect_sync(vault: &VaultSession, ticket: &SyncCiphertextRef, metadata_only: bool) -> Result<serde_json::Value> {
     let leases=SYNC_FILES.lock().map_err(|_|sync_error())?;
     let path=file_path(vault,ticket,&leases)?;
     let (mut file,expected)=open_ciphertext(&path,metadata_only)?;
+    check_identity(&file, ticket, &leases)?;
     if metadata_only { return Ok(json!({"file":ticket,"path":path,"bytes":expected})); }
     let mut hash=Sha256::new(); let mut bytes=0u64; let mut block=vec![0u8;64*1024];
     loop {
@@ -112,6 +153,7 @@ pub(crate) fn read_sync(vault: &VaultSession, ticket: &SyncCiphertextRef) -> Res
     let leases=SYNC_FILES.lock().map_err(|_|sync_error())?;
     let path=file_path(vault,ticket,&leases)?;
     let (mut file,expected)=open_ciphertext(&path,false)?;
+    check_identity(&file, ticket, &leases)?;
     let mut bytes=vec![0u8;expected as usize];
     file.read_exact(&mut bytes).map_err(|_|sync_error())?;
     if file.read(&mut [0u8;1]).map_err(|_|sync_error())?!=0 { return Err(sync_error()); }
@@ -130,6 +172,7 @@ pub(crate) fn write_sync(vault: &VaultSession, ticket: &SyncCiphertextRef, bytes
     #[cfg(unix)] { use std::os::unix::fs::MetadataExt;
         if meta.nlink()!=1 || meta.mode()&0o777!=0o600 || meta.uid()!=unsafe{libc::geteuid()} { return Err(sync_error()); }
     }
+    check_identity(&file, ticket, &leases)?;
     file.write_all(bytes).map_err(|_|sync_error())
 }
 pub(crate) fn rebind_sync(vault:&VaultSession, ticket:&SyncCiphertextRef, previous:&std::path::Path)->Result<()> {
@@ -179,6 +222,53 @@ mod tests {
     }
 
     #[test]
+    fn chunk_writes_reject_replaced_paths_and_never_truncate_external_files() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        const CHILD: &str = "CREDPIVOT_TEST_SAFE_CHUNK_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cloud_scratch::tests::chunk_writes_reject_replaced_paths_and_never_truncate_external_files", "--nocapture"])
+                .env(CHILD, home.path()).env("HOME", home.path()).env("CREDPIVOT_VAULT_DIR", home.path().join("vault"))
+                .status().unwrap(); assert!(result.success()); return;
+        }
+        let home = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let mut vault = VaultSession::new_at(home.join("vault"));
+        vault.create_vault("synthetic-safe-file-password", None).unwrap();
+        for kind in ["symlink", "hardlink", "regular"] {
+            let ticket = SyncCiphertextRef { id: Uuid::new_v4(), generation: crate::paths::read_vault_lock_generation() };
+            let work = Work::new_cloud(&home, &vault.vault_dir).unwrap();
+            let path = work.path().join("ciphertext");
+            let file_identity = identity(&File::open(&path).unwrap()).unwrap();
+            SYNC_FILES.lock().unwrap().push(SyncFile { ticket: ticket.clone(), vault: vault.vault_dir.clone(), empty: false, work, identity: file_identity });
+            let external = home.join(format!("outside-{kind}"));
+            let expected = if kind == "regular" { &b""[..] } else { &b"untouched external file"[..] };
+            std::fs::write(&external, expected).unwrap();
+            std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let original = path.with_extension("original");
+            std::fs::rename(&path, &original).unwrap();
+            match kind {
+                "symlink" => symlink(&external, &path).unwrap(),
+                "hardlink" => std::fs::hard_link(&external, &path).unwrap(),
+                _ => std::fs::rename(&external, &path).unwrap(),
+            }
+            assert!(write_chunk(&vault, &ticket, 0, &STANDARD.encode(b"OVB1ciphertext")).is_err());
+            assert_eq!(std::fs::read(if kind == "regular" { &path } else { &external }).unwrap(), expected);
+            assert_eq!(std::fs::read(&original).unwrap(), b"");
+            if kind == "regular" { std::fs::rename(&path, &external).unwrap(); } else { std::fs::remove_file(&path).unwrap(); }
+            std::fs::rename(&original, &path).unwrap();
+            write_chunk(&vault, &ticket, 0, &STANDARD.encode(b"OVB1")).unwrap();
+            assert!(write_chunk(&vault, &ticket, 0, &STANDARD.encode(b"overwrite")).is_err());
+            assert!(write_chunk(&vault, &ticket, 8, &STANDARD.encode(b"gap")).is_err());
+            assert!(write_chunk(&vault, &ticket, 4, &STANDARD.encode(vec![0; 65537])).is_err());
+            write_chunk(&vault, &ticket, 4, &STANDARD.encode(b"ciphertext")).unwrap();
+            assert_eq!(read_sync(&vault, &ticket).unwrap(), b"OVB1ciphertext");
+            let _ = end_sync(&ticket);
+        }
+    }
+
+    #[test]
     fn sync_tickets_reject_other_sessions_paths_and_rewrites_and_release_on_lock() {
         const CHILD:&str="CREDPIVOT_TEST_SYNC_TICKETS_HOME";
         if std::env::var_os(CHILD).is_none() {
@@ -195,7 +285,9 @@ mod tests {
         let ticket=SyncCiphertextRef{id:Uuid::new_v4(),generation:crate::paths::read_vault_lock_generation()};
         let work=Work::new_cloud(&home,&vault.vault_dir).unwrap();
         let path=work.path().join("ciphertext");
-        SYNC_FILES.lock().unwrap().push(SyncFile{ticket:ticket.clone(),vault:vault.vault_dir.clone(),empty:false,work});
+        let original = File::open(&path).unwrap();
+        let file_identity = identity(&original).unwrap();
+        SYNC_FILES.lock().unwrap().push(SyncFile{ticket:ticket.clone(),vault:vault.vault_dir.clone(),empty:false,work,identity:file_identity});
         assert_eq!(inspect_sync(&vault,&ticket,true).unwrap()["bytes"],0);
         assert!(inspect_sync(&vault,&ticket,false).is_err());
         assert!(serde_json::from_value::<SyncCiphertextRef>(json!({"id":ticket.id,"generation":ticket.generation,"path":path})).is_err());

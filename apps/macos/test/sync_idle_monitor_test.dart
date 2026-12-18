@@ -110,7 +110,7 @@ void main() {
     }
     Future<Map<String,dynamic>> fileRequest(Map request) async {
       if(request['type']=='sync_ciphertext_begin'){
-        expect(request['generation'],9);return beginFile();
+        expect(request.containsKey('generation'),false);return beginFile();
       }
       final ticket=request['file'] as Map;
       expect(ticket['generation'],9);
@@ -121,6 +121,12 @@ void main() {
         return {'released':true};
       }
       final file=ciphertextFiles[id]!;
+      if(request['type']=='sync_ciphertext_write'){
+        final output=await file.open(mode:FileMode.append);
+        try{expect(await output.length(),request['offset']);await output.writeFrom(base64Decode(request['bytes'] as String));}
+        finally{await output.close();}
+        return {'written':true};
+      }
       final data=await file.readAsBytes();
       return {'file':ticket,'path':file.path,'bytes':data.length,'sha256':sha256.convert(data).toString()};
     }
@@ -171,7 +177,7 @@ void main() {
       final type=req['type'];ops.add(type as String);
       final res=switch(type){
         'status'=>{'unlocked':true,'vault_lock_generation':9},
-        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_end'=>await fileRequest(req),
+        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end'=>await fileRequest(req),
         'app_settings_get'=>{'settings':{},'path':'${profile.path}/settings.json'},'sync_policy_get'=>{'policy':scopes},
         'sync_status'=>(){status++;return {'connected':true,'location':loc,'known_head':head,'pending_upload':pending,
           'version_check_ready':proofSaved && stateMatches && !pending,

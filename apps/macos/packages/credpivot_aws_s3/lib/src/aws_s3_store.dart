@@ -9,6 +9,8 @@ import 'package:http/http.dart' as http;
 
 import 'sign_s3_headers.dart';
 
+typedef S3SnapshotWriter = Future<void> Function(int offset, List<int> bytes);
+
 // Keep the file lazy until HTTP subscribes, and cancel it independently of socket cleanup.
 final class _S3FileRequest extends http.BaseRequest with http.Abortable {
   _S3FileRequest(super.method, super.url, this.file, this.abortTrigger, this.check);
@@ -237,7 +239,7 @@ final class AwsS3VaultStore {
     Uint8List? body,
     File? bodyFile,
     String? expectedBodyHash,
-    File? outputFile,
+    S3SnapshotWriter? writeSnapshot,
     bool digest = false,
     Future<void> Function()? beforeSend,
   }) async {
@@ -322,28 +324,21 @@ final class AwsS3VaultStore {
       check();
       final ceiling = res.statusCode == 200 ? limit : _errorBytes;
       if ((res.contentLength ?? 0) > ceiling) _fail(S3Failure.tooLarge);
-      if (res.statusCode == 200 && (outputFile != null || digest)) {
-        RandomAccessFile? output;
-        try {
-          if (outputFile != null) {
-            if (await outputFile.length() != 0) _fail(S3Failure.invalidObject);
-            output = await outputFile.open(mode: FileMode.write);
-          }
-          var count = 0;
-          Stream<List<int>> chunks() async* {
-            await for (final chunk in res.stream) {
-              check();
-              if (chunk.length > ceiling - count) _fail(S3Failure.tooLarge);
-              count += chunk.length;
-              if (output != null) await output.writeFrom(chunk);
-              yield chunk;
-            }
+      if (res.statusCode == 200 && (writeSnapshot != null || digest)) {
+        var count = 0;
+        Stream<List<int>> chunks() async* {
+          await for (final chunk in res.stream) {
             check();
+            if (chunk.length > ceiling - count) _fail(S3Failure.tooLarge);
+            if (writeSnapshot != null) await writeSnapshot(count, chunk);
+            count += chunk.length;
+            yield chunk;
           }
-          final hash = (await sha256.bind(chunks()).first).toString();
-          return _Reply(res.statusCode, res.headers['etag'], res.headers['x-amz-error-code'],
-              Uint8List(0), digest: hash, bytes: count);
-        } finally { await output?.close(); }
+          check();
+        }
+        final hash = (await sha256.bind(chunks()).first).toString();
+        return _Reply(res.statusCode, res.headers['etag'], res.headers['x-amz-error-code'],
+            Uint8List(0), digest: hash, bytes: count);
       }
       final buffer = BytesBuilder(copy: false);
       await for (final chunk in res.stream) {
@@ -411,11 +406,11 @@ final class AwsS3VaultStore {
     return S3HeadObservation._(_identity, r.body.asUnmodifiableView(), token);
   }
 
-  Future<Uint8List> readSnapshot(S3HeadObservation observation, {File? outputFile}) async {
+  Future<Uint8List> readSnapshot(S3HeadObservation observation, {S3SnapshotWriter? writeSnapshot}) async {
     if (observation._store != _identity || observation.isMissing)
       _fail(S3Failure.invalidObject);
     final epoch = _epoch;
-    final body = await _verifiedSnapshot(epoch, _reference(observation.bytes!), outputFile: outputFile);
+    final body = await _verifiedSnapshot(epoch, _reference(observation.bytes!), writeSnapshot: writeSnapshot);
     final latest = await _readHead(epoch);
     if (latest.isMissing ||
         latest.etag != observation.etag ||
@@ -424,9 +419,9 @@ final class AwsS3VaultStore {
     return body;
   }
 
-  Future<Uint8List> _verifiedSnapshot(int epoch, _HeadRef ref, {File? outputFile, bool digestOnly = false}) async {
+  Future<Uint8List> _verifiedSnapshot(int epoch, _HeadRef ref, {S3SnapshotWriter? writeSnapshot, bool digestOnly = false}) async {
     final r = await _request(epoch, false, ref.snapshot, maxSnapshotBytes,
-        outputFile: outputFile, digest: digestOnly);
+        writeSnapshot: writeSnapshot, digest: digestOnly);
     if (_noSuchKey(r)) _fail(S3Failure.missingSnapshot);
     if (r.status != 200) _httpFailure(r);
     final size = r.digest == null ? r.body.length : r.bytes;
@@ -447,12 +442,14 @@ final class AwsS3VaultStore {
     S3HeadObservation old,
     Future<void> Function() guard, {
     File? snapshotFile,
+    S3SnapshotWriter? writeSnapshot,
   }) async {
+    if ((snapshotFile == null) != (writeSnapshot == null)) _fail(S3Failure.invalidObject);
     if (old._store != _identity || old.isMissing)
       _fail(S3Failure.invalidObject);
     final prefix = _archivePrefix(old.bytes!), epoch = _epoch;
     final ref = _reference(old.bytes!);
-    final bytes = await readSnapshot(old, outputFile: snapshotFile);
+    final bytes = await readSnapshot(old, writeSnapshot: writeSnapshot);
     for (final part in [
       (key: '$prefix/snapshot.ovb', bytes: bytes, file: snapshotFile, hash: ref.hash),
       (key: '$prefix/head.json', bytes: old.bytes!, file: null, hash: sha256.convert(old.bytes!).toString()),

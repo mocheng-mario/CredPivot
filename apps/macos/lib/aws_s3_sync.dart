@@ -217,7 +217,7 @@ final class AwsS3Sync {
     final file = await SyncCiphertext.create(empty: bootstrap, agent: agent);
     try {
       // Preserve SHA verification and the original conditional Head re-read.
-      await s.readSnapshot(h, outputFile: File(file.path));
+      await s.readSnapshot(h, writeSnapshot: file.writeChunk);
       final checked = await SyncCiphertext.inspect(file.ticket, agent: agent);
       return {
         'location': t.location,
@@ -396,7 +396,7 @@ final class AwsS3Sync {
                   lockCanonical(expected))
             throw const S3SyncException(S3Failure.conflict);
           final history = await SyncCiphertext.create(agent: agent);
-          try { await store.protectPrevious(h, check, snapshotFile: File(history.path)); }
+          try { await store.protectPrevious(h, check, snapshotFile: File(history.path), writeSnapshot: history.writeChunk); }
           finally { await history.dispose(); }
           await check();
           final queries = await store.proofQueries(h.bytes!, archived: true);

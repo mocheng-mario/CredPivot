@@ -253,8 +253,7 @@ private final class SyncCiphertextFile: @unchecked Sendable {
     self.ticket=ticket; self.path=path; self.bytes=value["bytes"] as? Int; self.digest=value["sha256"] as? String
   }
   static func begin(empty:Bool=false) throws -> SyncCiphertextFile {
-    guard let status=LocalVaultUnlock.request(["type":"status"]), let generation=status["vault_lock_generation"],
-          let value=LocalVaultUnlock.request(["type":"sync_ciphertext_begin","generation":generation,"empty":empty]) else {
+    guard let value=LocalVaultUnlock.request(["type":"sync_ciphertext_begin","empty":empty]) else {
       throw WebDAVFailure("sync.cloud.staging")
     }
     return try SyncCiphertextFile(value)
@@ -3879,7 +3878,7 @@ final class CredPivotPlatform: NSObject {
         TouchIdGate.invalidateInFlightAuthentication()
       }
       let action = (requestObject?["action"] as? [String: Any])?["action"] as? String
-      if ["ping", "status", "sync_status", "sync_unchanged", "app_settings_get", "browser_mfa_pending"].contains(requestType) ||
+      if ["ping", "status", "sync_status", "sync_unchanged", "app_settings_get", "browser_mfa_pending", "sync_ciphertext_write"].contains(requestType) ||
          (requestType == "vault_manage" && action == "ssh_auth_log") {
         let noticeKey = LocalVaultUnlock.setupNoticeKey
         // 后台入口的解锁由对应请求协调，避免 Flutter 启动时再弹一次验证。
@@ -3927,9 +3926,10 @@ final class CredPivotPlatform: NSObject {
         }
         return
       }
+      let executeRequest = CredPivotRustFFI.submittedRequest(json)
       CredPivotRustFFI.perform({
         let previousSettings = requestType == "app_settings_set" ? AppPreferences.settings() : nil
-        return (previousSettings, credpivotAgentRequestJsonString(json))
+        return (previousSettings, executeRequest())
       }) { reply in
         let previousSettings = reply.0
         var response = reply.1

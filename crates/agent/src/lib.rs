@@ -43,7 +43,8 @@ mod sync_backup_sample;
 mod sync_backup_stage;
 mod sync_checkpoint;
 
-pub use client::{call_agent, call_in_process};
+pub use client::{call_agent, call_in_process, call_in_process_for_generation};
+pub use paths::read_vault_lock_generation;
 pub use credpivot_core::MACOS_DEBUG_BUILD;
 pub use diagnostics::{init as init_diagnostics, log_file_path, tail_lines as diagnostic_log_tail};
 pub use error::{AgentError, Result};

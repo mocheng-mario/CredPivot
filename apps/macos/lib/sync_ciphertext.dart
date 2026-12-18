@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'agent_bridge.dart';
@@ -19,10 +20,7 @@ class SyncCiphertext {
 
   static Future<SyncCiphertext> create({bool empty = false, SyncCiphertextAgent? agent}) async {
     final call = agent ?? _agent;
-    final status = await call({'type': 'status'});
-    final generation = status['vault_lock_generation'];
-    if (generation is! int) throw AgentException('locked', 'sync.errors.locked');
-    final result = await call({'type': 'sync_ciphertext_begin', 'generation': generation, 'empty': empty});
+    final result = await call({'type': 'sync_ciphertext_begin', 'empty': empty});
     return _parse(result, call);
   }
 
@@ -52,10 +50,22 @@ class SyncCiphertext {
   Future<void> dispose() => release(ticket, agent: _call);
   Stream<List<int>> openRead() => File(path).openRead(0, bytes);
 
+  /// The ticket, not a Dart path, authorizes each bounded write to the original private file.
+  Future<void> writeChunk(int offset, List<int> chunk) async {
+    if (offset < 0 || offset > maxBytes || chunk.length > maxBytes - offset) {
+      throw AgentException('vault', 'sync.errors.responseTooLarge');
+    }
+    for (var start = 0; start < chunk.length; start += 64 * 1024) {
+      final end = start + 64 * 1024 < chunk.length ? start + 64 * 1024 : chunk.length;
+      final reply = await _call({'type': 'sync_ciphertext_write', 'file': ticket,
+        'offset': offset + start, 'bytes': base64Encode(chunk.sublist(start, end))});
+      if (reply['written'] != true) throw AgentException('vault', 'sync.cloud.staging');
+    }
+  }
+
   /// Backpressure is awaited per chunk; neither the file sink nor SHA retains the whole snapshot.
   static Future<({int bytes, String sha256})> consume(Stream<List<int>> input,
-      {String? path, int limit = maxBytes, bool ciphertext = true}) async {
-    final output = path == null ? null : await File(path).open(mode: FileMode.writeOnly);
+      {SyncCiphertext? outputFile, int limit = maxBytes, bool ciphertext = true}) async {
     var length = 0;
     const magic = [79, 86, 66, 49];
     Stream<List<int>> checked() async* {
@@ -66,17 +76,13 @@ class SyncCiphertext {
             if (chunk[i] != magic[length + i]) throw AgentException('vault', 'sync.errors.integrity');
           }
         }
-        if (output != null) await output.writeFrom(chunk);
+        if (outputFile != null) await outputFile.writeChunk(length, chunk);
         length += chunk.length;
         yield chunk;
       }
       if (ciphertext && length < magic.length) throw AgentException('vault', 'sync.errors.integrity');
     }
-    try {
-      final digest = await sha256.bind(checked()).single;
-      return (bytes: length, sha256: digest.toString());
-    } finally {
-      await output?.close();
-    }
+    final digest = await sha256.bind(checked()).single;
+    return (bytes: length, sha256: digest.toString());
   }
 }

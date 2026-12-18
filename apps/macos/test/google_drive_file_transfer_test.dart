@@ -61,7 +61,7 @@ class _DriveFixture {
           result = {'vault_exists': !fresh, 'unlocked': !fresh, 'vault_lock_generation': 7};
           break;
         case 'sync_ciphertext_begin':
-          expect(request['generation'], 7);
+          expect(request.containsKey('generation'), false);
           expect(request['empty'], fresh);
           final id = 'ticket-${++serial}';
           final file = await File('${root.path}/$id.ovb').create();

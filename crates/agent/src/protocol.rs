@@ -116,8 +116,9 @@ pub enum AgentRequest {
         #[serde(default)]
         current: bool,
     },
-    SyncCiphertextBegin { generation: u64, #[serde(default)] empty: bool },
+    SyncCiphertextBegin { #[serde(default)] generation: Option<u64>, #[serde(default)] empty: bool },
     SyncCiphertextInspect { file: SyncCiphertextRef, #[serde(default)] metadata_only: bool },
+    SyncCiphertextWrite { file: SyncCiphertextRef, offset: u64, bytes: String },
     SyncCiphertextEnd { file: SyncCiphertextRef },
     CloudStageBegin { id: uuid::Uuid, generation: u64, #[serde(default)] empty: bool },
     CloudStageEnd { id: uuid::Uuid },
@@ -452,9 +453,9 @@ pub enum AgentRequest {
         #[serde(default)]
         force_kind: Option<String>,
     },
-    VaultCreate { password: String },
-    VaultCreateFromTemplate { password: String, template: credpivot_core::settings_sync::TemplateSelection },
-    VaultCreateAt { password: String, path: String, #[serde(default)] template: Option<credpivot_core::settings_sync::TemplateSelection> },
+    VaultCreate { password: String, #[serde(default)] expected_generation: Option<u64> },
+    VaultCreateFromTemplate { password: String, template: credpivot_core::settings_sync::TemplateSelection, #[serde(default)] expected_generation: Option<u64> },
+    VaultCreateAt { password: String, path: String, #[serde(default)] template: Option<credpivot_core::settings_sync::TemplateSelection>, #[serde(default)] expected_generation: Option<u64> },
     VaultChangePassword {
         old_password: String,
         new_password: String,
@@ -530,7 +531,9 @@ pub enum AgentRequest {
 
 impl AgentRequest {
     pub(crate) fn is_read_only_vault_check(&self) -> bool {
-        self.is_sync_compatibility_request() || matches!(self, Self::SyncUnchanged { .. } | Self::DiagnosticGoogleDriveAuth { .. } | Self::RestorePointsList | Self::RestorePointVerify { .. }
+        self.is_sync_compatibility_request() || matches!(self, Self::SyncCiphertextBegin { .. } | Self::SyncCiphertextInspect { .. }
+            | Self::SyncCiphertextWrite { .. } | Self::CloudStageBegin { .. }
+            | Self::SyncUnchanged { .. } | Self::DiagnosticGoogleDriveAuth { .. } | Self::RestorePointsList | Self::RestorePointVerify { .. }
             | Self::VaultRehearseOvb { .. } | Self::AppPasskey { validate_only: true, complete: false, .. })
     }
 
@@ -545,7 +548,7 @@ impl AgentRequest {
         #[cfg(not(target_os = "android"))]
         if self.is_ssh_auth_log() { return true; }
         matches!(self, Self::VaultRehearseOvb { .. } | Self::SyncS3Verify { .. } | Self::SyncSessionWork { .. }
-            | Self::SyncCiphertextBegin { .. } | Self::SyncCiphertextInspect { .. } | Self::SyncCiphertextEnd { .. }
+            | Self::SyncCiphertextBegin { .. } | Self::SyncCiphertextInspect { .. } | Self::SyncCiphertextWrite { .. } | Self::SyncCiphertextEnd { .. }
             | Self::Ping | Self::Status | Self::SyncStatus | Self::SyncUnchanged {..} | Self::AppSettingsGet
             | Self::AppOperation { .. } | Self::BrowserMfaPending { .. } | Self::PasskeyRequestsPending { .. }
             | Self::SshAuthorizationsPending | Self::TerminalConnectPending)
@@ -571,6 +574,7 @@ impl AgentRequest {
             Self::SyncCheckCompatibility { .. } => "sync_check_compatibility",
             Self::SyncCiphertextBegin {..} => "sync_ciphertext_begin",
             Self::SyncCiphertextInspect {..} => "sync_ciphertext_inspect",
+            Self::SyncCiphertextWrite {..} => "sync_ciphertext_write",
             Self::SyncCiphertextEnd {..} => "sync_ciphertext_end",
             Self::CloudStageBegin {..} => "cloud_stage_begin",
             Self::CloudStageEnd {..} => "cloud_stage_end",

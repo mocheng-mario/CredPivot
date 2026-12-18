@@ -125,6 +125,11 @@ class Fixture {
         final file = await File('${scratch!.path}/$id.ovb').create();
         files[id] = file;
         return {'file': {'id': id, 'generation': gen}, 'path': file.path, 'bytes': 0};
+      case 'sync_ciphertext_write':
+        final file = files[(req['file'] as Map)['id']]!, output = await file.open(mode: FileMode.append);
+        try { expect(await output.length(), req['offset']); await output.writeFrom(base64Decode(req['bytes'] as String)); }
+        finally { await output.close(); }
+        return {'written': true};
       case 'sync_ciphertext_inspect':
         final file = files[(req['file'] as Map)['id']]!;
         final data = await file.readAsBytes();
@@ -335,15 +340,20 @@ void main() {
       final prepared = Uint8List.fromList(utf8.encode(jsonEncode({...head, 'sha256': sha256.convert(payload).toString()})));
       final published = await store.publishPrepared(expected: await store.readHead(),
           preparedHead: prepared, snapshotFile: source, authorize: (_, __) async {});
+      S3SnapshotWriter writer(File file) => (offset, chunk) async {
+        final output = await file.open(mode: FileMode.append);
+        try { expect(await output.length(), offset); await output.writeFrom(chunk); }
+        finally { await output.close(); }
+      };
       final download = await File('${dir.path}/download.ovb').create();
-      expect(await store.readSnapshot(published, outputFile: download), isEmpty);
+      expect(await store.readSnapshot(published, writeSnapshot: writer(download)), isEmpty);
       expect(await download.readAsBytes(), payload);
       final history = await File('${dir.path}/history.ovb').create();
-      await store.protectPrevious(published, () async {}, snapshotFile: history);
+      await store.protectPrevious(published, () async {}, snapshotFile: history, writeSnapshot: writer(history));
       expect(f.objects['history/protected/v1/${'ab' * 32}/snapshot.ovb'], payload);
       f.objects[head['snapshot'] as String] = utf8.encode('OVB1 corrupt');
       final corrupt = await File('${dir.path}/corrupt.ovb').create();
-      await expectLater(store.readSnapshot(published, outputFile: corrupt),
+      await expectLater(store.readSnapshot(published, writeSnapshot: writer(corrupt)),
           throwsA(isA<S3SyncException>().having((e) => e.code, 'code', S3Failure.invalidObject)));
     } finally { store.close(); await dir.delete(recursive: true); }
   });
@@ -456,6 +466,7 @@ void main() {
           break;
         case 'sync_ciphertext_begin':
         case 'sync_ciphertext_inspect':
+        case 'sync_ciphertext_write':
         case 'sync_ciphertext_end':
           reply = await f.agent(r.cast<String, dynamic>());
           break;
@@ -766,7 +777,7 @@ void main() {
         await f.files[(r['output_file'] as Map)['id']]!.writeAsBytes(utf8.encode('hello'));
       }
       final result = switch (type) {
-        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_end' => await f.agent(r.cast<String, dynamic>()),
+        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await f.agent(r.cast<String, dynamic>()),
         'status' => {'unlocked': true, 'vault_lock_generation': f.gen},
         'app_settings_get' => {
             'settings': {awsS3Provider: config}

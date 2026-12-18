@@ -112,9 +112,17 @@ final class CipherFixture {
       }
       final id = 'file-${++serial}', file = await File('${root!.path}/$serial.ovb').create();
       files[id] = file;
-      return {'file': {'id': id, 'generation': q['generation']}, 'path': file.path, 'bytes': 0};
+      return {'file': {'id': id, 'generation': q['generation'] ?? 1}, 'path': file.path, 'bytes': 0};
     }
     final id = (q['file'] as Map)['id'] as String;
+    if (q['type'] == 'sync_ciphertext_write') {
+      final file = files[id]!, output = await file.open(mode: FileMode.append);
+      try {
+        expect(await output.length(), q['offset']);
+        await output.writeFrom(base64Decode(q['bytes'] as String));
+      } finally { await output.close(); }
+      return {'written': true};
+    }
     if (q['type'] == 'sync_ciphertext_inspect') {
       final b = await files[id]!.readAsBytes();
       return {'file': q['file'], 'path': files[id]!.path, 'bytes': b.length, 'sha256': cloudDigest(b)};
@@ -292,12 +300,51 @@ void main() {
       }
     });
   }
+  test('ciphertext allocation never asks ordinary status and bounded writes carry the ticket', () async {
+    final fixture = CipherFixture(), calls = <Map<String, dynamic>>[];
+    Future<Map<String, dynamic>> agent(Map<String, dynamic> request) async {
+      calls.add(request);
+      if (request['type'] == 'status') throw StateError('ordinary status would expire a read-only session');
+      return fixture.agent(request);
+    }
+    final file = await SyncCiphertext.create(agent: agent);
+    try {
+      final data = <int>[79, 86, 66, 49, ...List.filled(65536, 0)];
+      final result = await SyncCiphertext.consume(Stream.value(data), outputFile: file);
+      expect(result.bytes, data.length);
+      final writes = calls.where((r) => r['type'] == 'sync_ciphertext_write').toList();
+      expect(writes, hasLength(2));
+      expect(writes.map((r) => r['offset']).toList(), [0, 65536]);
+      for (final request in writes) {
+        expect(request['file'], file.ticket);
+        expect(base64Decode(request['bytes'] as String).length, lessThanOrEqualTo(65536));
+        expect(request.containsKey('path'), false);
+      }
+    } finally { await file.dispose(); }
+  });
+  test('ciphertext propagates native rejection without touching a replaced download path', () async {
+    final fixture = CipherFixture();
+    Future<Map<String, dynamic>> agent(Map<String, dynamic> request) async {
+      if (request['type'] == 'sync_ciphertext_write') throw AgentException('vault', 'sync.cloud.staging');
+      return fixture.agent(request);
+    }
+    final file = await SyncCiphertext.create(agent: agent);
+    final external = await File('${fixture.root!.path}/outside').writeAsBytes([1, 2, 3]);
+    final original = fixture.files[file.ticket['id']]!;
+    await original.delete(); await Link(file.path).create(external.path);
+    try {
+      await expectLater(SyncCiphertext.consume(Stream.value([79, 86, 66, 49]), outputFile: file),
+          throwsA(isA<AgentException>()));
+      expect(await external.readAsBytes(), [1, 2, 3]);
+    } finally { await Link(file.path).delete(); fixture.files.remove(file.ticket['id']); await file.dispose(); }
+    // The platform test proves no Dart open occurs; real no-follow/inode rejection is covered in Rust.
+  });
   test('ciphertext consumes a split OVB prefix and verifies count and digest', () async {
     final fixture = CipherFixture();
     final file = await SyncCiphertext.create(agent: fixture.agent);
     try {
       final result = await SyncCiphertext.consume(Stream.fromIterable([[79], [86, 66], [49, 0, 255]]),
-          path: file.path, limit: 6);
+          outputFile: file, limit: 6);
       expect(result.bytes, 6);
       expect(result.sha256, cloudDigest([79, 86, 66, 49, 0, 255]));
       final inspected = await SyncCiphertext.inspect(file.ticket, agent: fixture.agent);
@@ -314,7 +361,7 @@ void main() {
       final fixture = CipherFixture();
       final file = await SyncCiphertext.create(agent: fixture.agent);
       try {
-        await expectLater(SyncCiphertext.consume(Stream.fromIterable(entry.value), path: file.path, limit: 4),
+        await expectLater(SyncCiphertext.consume(Stream.fromIterable(entry.value), outputFile: file, limit: 4),
             throwsA(isA<AgentException>().having((e) => e.message, 'message',
                 entry.key == 'over limit' ? 'sync.errors.responseTooLarge' : 'sync.errors.integrity')));
       } finally { await file.dispose(); }
@@ -326,7 +373,7 @@ void main() {
     final file = await SyncCiphertext.create(agent: fixture.agent);
     try {
       Stream<List<int>> broken() async* { yield [79, 86, 66, 49]; throw StateError('test stream failure'); }
-      await expectLater(SyncCiphertext.consume(broken(), path: file.path), throwsStateError);
+      await expectLater(SyncCiphertext.consume(broken(), outputFile: file), throwsStateError);
     } finally { await file.dispose(); }
     expect(fixture.files, isEmpty);
   });
@@ -354,7 +401,7 @@ void main() {
       yield [79, 86, 66, 49];throw AgentException('locked', 'sync.errors.locked');
     }
     try {
-      await expectLater(SyncCiphertext.consume(cancelled(), path: file.path),
+      await expectLater(SyncCiphertext.consume(cancelled(), outputFile: file),
           throwsA(isA<AgentException>().having((e) => e.code, 'code', 'locked')));
     } finally { await file.dispose(); }
     expect(fixture.files, isEmpty);

@@ -1572,16 +1572,19 @@ async fn handle_request_inner(
         request @ (AgentRequest::VaultCreate { .. } | AgentRequest::VaultCreateFromTemplate { .. }
             | AgentRequest::VaultCreateAt { .. }) => {
             let operation = request.operation();
-            let (password, template, target) = match request {
-                AgentRequest::VaultCreate { password } => (password, None, None),
-                AgentRequest::VaultCreateFromTemplate { password, template } => (password, Some(template), None),
-                AgentRequest::VaultCreateAt { password, template, path } => (password, template, Some(std::path::PathBuf::from(path))),
+            let (password, template, target, expected_generation) = match request {
+                AgentRequest::VaultCreate { password, expected_generation } => (password, None, None, expected_generation),
+                AgentRequest::VaultCreateFromTemplate { password, template, expected_generation } => (password, Some(template), None, expected_generation),
+                AgentRequest::VaultCreateAt { password, template, path, expected_generation } => (password, template, Some(std::path::PathBuf::from(path)), expected_generation),
                 _ => unreachable!(),
             };
             if credpivot_core::read_app_settings().is_err() {
                 return vault_directory_failure(operation, "vault_directory_bad_settings");
             }
             let mut vault = st.vault.lock().await;
+            if expected_generation.is_some_and(|g| g != crate::paths::read_vault_lock_generation()) {
+                return AgentResponse::err("locked", "stale queued session request");
+            }
             match vault.create_vault(&password, target.as_deref()) {
                 Ok((recovery_display, vault_id, path, active)) => {
                     let template_failed = active && template.as_ref().is_some_and(|template| template.apply().is_err());
@@ -2522,7 +2525,7 @@ async fn handle_request_inner(
         }
         // The only supported entry is the direct in-process App request, never a socket or a wrapped request.
         AgentRequest::CloudStageBegin{..}|AgentRequest::CloudStageEnd{..}
-        |AgentRequest::SyncCiphertextBegin{..}|AgentRequest::SyncCiphertextInspect{..}|AgentRequest::SyncCiphertextEnd{..}
+        |AgentRequest::SyncCiphertextBegin{..}|AgentRequest::SyncCiphertextInspect{..}|AgentRequest::SyncCiphertextWrite{..}|AgentRequest::SyncCiphertextEnd{..}
             =>AgentResponse::err("forbidden","App-only private staging"),
         AgentRequest::SyncS3Verify { .. } => AgentResponse::err("forbidden", "App-only verification"),
         AgentRequest::VaultRehearseOvb { .. } => AgentResponse::err("forbidden", "App-only rehearsal"),

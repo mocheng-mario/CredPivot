@@ -341,7 +341,7 @@ class GoogleDriveSync {
       final ceiling = (outputFile != null || digest) && response.statusCode != 200 ? min(limit, 65536) : limit;
       if (response.contentLength > ceiling) throw error('sync.errors.responseTooLarge');
       if ((outputFile != null || digest) && response.statusCode == 200) {
-        final copied = await SyncCiphertext.consume(response.timeout(timeout), path: outputFile?.path, limit: ceiling);
+        final copied = await SyncCiphertext.consume(response.timeout(timeout), outputFile: outputFile, limit: ceiling);
         _check(generation);
         return _DriveReply(response.statusCode, Uint8List(0), response.headers.value('location'),
             response.headers.value(HttpHeaders.dateHeader), digest: copied.sha256, transferredBytes: copied.bytes);

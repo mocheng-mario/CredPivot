@@ -142,7 +142,7 @@ class CloudWire {
         if (outputFile != null && await File(outputFile.path).length() != 0) cloudFail('integrity');
         final copied = await SyncCiphertext.consume(response.stream.map((chunk) {
           if (abort.isCompleted || closed) cloudFail('cancelled'); return chunk;
-        }), path: outputFile?.path, limit: ceiling, ciphertext: false);
+        }), outputFile: outputFile, limit: ceiling, ciphertext: false);
         return CloudReply(response.statusCode, response.headers, Uint8List(0),
             digest: copied.sha256, transferredBytes: copied.bytes);
       }

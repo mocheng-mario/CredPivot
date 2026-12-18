@@ -288,7 +288,7 @@ class AndroidWebDav {
         final ceiling = (outputFile != null || digest) && response.statusCode != 200 ? min(limit, 64 * 1024) : limit;
         if (response.contentLength > ceiling) _fail('sync.errors.responseTooLarge');
         if ((outputFile != null || digest) && response.statusCode == 200) {
-          final copied = await SyncCiphertext.consume(response, path: outputFile?.path, limit: ceiling);
+          final copied = await SyncCiphertext.consume(response, outputFile: outputFile, limit: ceiling);
           return _DavReply(response.statusCode, Uint8List(0), response.headers, digest: copied.sha256, bytes: copied.bytes);
         }
         final buffer = BytesBuilder(copy: false);

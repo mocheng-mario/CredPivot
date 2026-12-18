@@ -223,6 +223,34 @@ pub extern "C" fn credpivot_agent_request_json(request_json: *const c_char) -> *
     })
 }
 
+/// Read only the generation file, without waiting for the runtime/request mutex.
+#[no_mangle]
+pub extern "C" fn credpivot_vault_lock_generation() -> u64 {
+    catch_ffi(credpivot_agent::read_vault_lock_generation).unwrap_or(u64::MAX)
+}
+
+#[no_mangle]
+pub extern "C" fn credpivot_agent_request_json_for_generation(
+    request_json: *const c_char, generation: u64,
+) -> *mut c_char {
+    ffi_json(|| {
+        if request_json.is_null() { return json_err("null request"); }
+        let result = (|| {
+            let text = unsafe { CStr::from_ptr(request_json) }.to_string_lossy();
+            let req: AgentRequest = serde_json::from_str(&text).map_err(|_| "bad json: invalid request".to_string())?;
+            with_state(|st| {
+                let agent = st.agent.as_ref().ok_or_else(|| "agent_not_started".to_string())?;
+                let response = st.runtime.block_on(credpivot_agent::call_in_process_for_generation(&agent.state, req, generation));
+                serde_json::to_string(&response).map_err(|e| e.to_string())
+            })
+        })();
+        match result {
+            Ok(json) => CString::new(json).map(CString::into_raw).unwrap_or(std::ptr::null_mut()),
+            Err(error) => json_err(&error),
+        }
+    })
+}
+
 fn json_err(message: &str) -> *mut c_char {
     let code = if message == "agent_not_started" {
         "agent_not_started"
