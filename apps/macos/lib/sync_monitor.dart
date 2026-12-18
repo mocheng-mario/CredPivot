@@ -122,6 +122,10 @@ class SyncMonitor extends ChangeNotifier {
   void transferred(String encoded,{required bool upload}) {
     final row=_current; if(row==null||encoded.isEmpty||encoded.length%4!=0)return;
     final size=encoded.length~/4*3-(encoded.endsWith('==')?2:encoded.endsWith('=')?1:0);
+    transferredBytes(size, upload: upload);
+  }
+  void transferredBytes(int size,{required bool upload}) {
+    final row=_current; if(row==null||size<0)return;
     if(upload){row.up+=size;}else{row.down+=size;}
   }
   Future<void> finish(SyncRun row,{required bool failed,required bool cancelled}) async {

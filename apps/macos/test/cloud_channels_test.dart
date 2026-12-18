@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:credpivot_macos/cloud_channel_transport.dart';
 import 'package:credpivot_macos/cloud_revision_sync.dart';
+import 'package:credpivot_macos/sync_ciphertext.dart';
+import 'package:credpivot_macos/agent_bridge.dart' show AgentException;
 import 'package:credpivot_macos/onedrive_backups.dart';
 import 'package:flutter/material.dart';
 import 'package:credpivot_macos/cloud_channel_setup.dart';
@@ -97,7 +99,41 @@ final class DropFixture {
   }
 }
 
+final class CipherFixture {
+  Directory? root;
+  int serial = 0;
+  final files = <String, File>{};
+  Future<Map<String, dynamic>> agent(Map<String, dynamic> q) async {
+    if (q['type'] == 'status') return {'vault_lock_generation': 1};
+    if (q['type'] == 'sync_ciphertext_begin') {
+      if (root == null) {
+        root = await Directory.systemTemp.createTemp('credpivot-revision-file-test-');
+        addTearDown(() async { await root!.delete(recursive: true); });
+      }
+      final id = 'file-${++serial}', file = await File('${root!.path}/$serial.ovb').create();
+      files[id] = file;
+      return {'file': {'id': id, 'generation': q['generation'] ?? 1}, 'path': file.path, 'bytes': 0};
+    }
+    final id = (q['file'] as Map)['id'] as String;
+    if (q['type'] == 'sync_ciphertext_write') {
+      final file = files[id]!, output = await file.open(mode: FileMode.append);
+      try {
+        expect(await output.length(), q['offset']);
+        await output.writeFrom(base64Decode(q['bytes'] as String));
+      } finally { await output.close(); }
+      return {'written': true};
+    }
+    if (q['type'] == 'sync_ciphertext_inspect') {
+      final b = await files[id]!.readAsBytes();
+      return {'file': q['file'], 'path': files[id]!.path, 'bytes': b.length, 'sha256': cloudDigest(b)};
+    }
+    if (q['type'] == 'sync_ciphertext_end') { await files.remove(id)?.delete(); return {'released': true}; }
+    throw StateError('unexpected file ticket operation');
+  }
+}
+
 final class CkFixture {
+  final tickets = CipherFixture();
   final values = <String, RevisionObject>{};
   final calls = <String>[];
   int version = 0;
@@ -109,17 +145,25 @@ final class CkFixture {
     final k = a['key'] as String;
     if (op == 'cloudKitRead') {
       final v = values[k];
-      return v == null
-          ? {'missing': true}
-          : {'revision': v.revision, 'bytes': v.bytes};
+      if (v == null) return {'missing': true};
+      if (a['output_file'] != null || a['digest_only'] == true) {
+        if (a['output_file'] is Map) {
+          await tickets.files[(a['output_file'] as Map)['id']]!.writeAsBytes(v.bytes);
+        }
+        return {'revision': v.revision, 'digest': cloudDigest(v.bytes), 'byte_count': v.bytes.length};
+      }
+      return {'revision': v.revision, 'bytes': v.bytes};
     }
     expect(op, 'cloudKitPut');
     if (a['bootstrap'] == true) throw PlatformException(code: 'cancelled');
     final before = values[k];
     if (changed || before?.revision != a['expected'])
       throw PlatformException(code: 'conflict');
-    values[k] =
-        RevisionObject(a['bytes'] as Uint8List, 'ck-' + (++version).toString());
+    final data = a['body_file'] is Map
+        ? await tickets.files[(a['body_file'] as Map)['id']]!.readAsBytes()
+        : a['bytes'] as Uint8List;
+    if (a['body_file'] != null) expect(a.containsKey('bytes'), false);
+    values[k] = RevisionObject(data, 'ck-' + (++version).toString());
     return {'revision': values[k]!.revision};
   }
 
@@ -221,6 +265,147 @@ final class GraphFixture {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final mode in ['unread failure', 'midstream failure', 'paused cancellation']) {
+    test('cloud file upload terminates after $mode', () async {
+      // 在上传体订阅前失败，或停在首块后失败/取消；不能等待全长上传超时。
+      final fixture = CipherFixture();
+      final file = await SyncCiphertext.create(agent: fixture.agent);
+      await File(file.path).writeAsBytes(List.generate(256 * 1024, (i) => i % 256));
+      final entered = Completer<void>();
+      StreamIterator<List<int>>? reader;
+      final wire = CloudWire(MockClient.streaming((request, body) async {
+        if (mode != 'unread failure') {
+          reader = StreamIterator(body);
+          expect(await reader!.moveNext(), isTrue);
+        }
+        entered.complete();
+        if (mode == 'paused cancellation') {
+          await (request as http.Abortable).abortTrigger;
+          throw http.RequestAbortedException(request.url);
+        }
+        throw http.ClientException('synthetic connection failure');
+      }));
+      try {
+        final result = expectLater(wire.req('POST', Uri.https('content.dropboxapi.com', '/2/files/upload'),
+            bodyFile: file, write: true).timeout(const Duration(seconds: 2)),
+            failure(mode == 'paused cancellation' ? 'cancelled' : 'uncertain'));
+        await entered.future.timeout(const Duration(seconds: 2));
+        if (mode == 'paused cancellation') wire.close();
+        await result;
+      } finally {
+        wire.close();
+        await reader?.cancel();
+        await file.dispose();
+        expect(fixture.files, isEmpty);
+      }
+    });
+  }
+  test('ciphertext allocation never asks ordinary status and bounded writes carry the ticket', () async {
+    final fixture = CipherFixture(), calls = <Map<String, dynamic>>[];
+    Future<Map<String, dynamic>> agent(Map<String, dynamic> request) async {
+      calls.add(request);
+      if (request['type'] == 'status') throw StateError('ordinary status would expire a read-only session');
+      return fixture.agent(request);
+    }
+    final file = await SyncCiphertext.create(agent: agent);
+    try {
+      final data = <int>[79, 86, 66, 49, ...List.filled(65536, 0)];
+      final result = await SyncCiphertext.consume(Stream.value(data), outputFile: file);
+      expect(result.bytes, data.length);
+      final writes = calls.where((r) => r['type'] == 'sync_ciphertext_write').toList();
+      expect(writes, hasLength(2));
+      expect(writes.map((r) => r['offset']).toList(), [0, 65536]);
+      for (final request in writes) {
+        expect(request['file'], file.ticket);
+        expect(base64Decode(request['bytes'] as String).length, lessThanOrEqualTo(65536));
+        expect(request.containsKey('path'), false);
+      }
+    } finally { await file.dispose(); }
+  });
+  test('ciphertext propagates native rejection without touching a replaced download path', () async {
+    final fixture = CipherFixture();
+    Future<Map<String, dynamic>> agent(Map<String, dynamic> request) async {
+      if (request['type'] == 'sync_ciphertext_write') throw AgentException('vault', 'sync.cloud.staging');
+      return fixture.agent(request);
+    }
+    final file = await SyncCiphertext.create(agent: agent);
+    final external = await File('${fixture.root!.path}/outside').writeAsBytes([1, 2, 3]);
+    final original = fixture.files[file.ticket['id']]!;
+    await original.delete(); await Link(file.path).create(external.path);
+    try {
+      await expectLater(SyncCiphertext.consume(Stream.value([79, 86, 66, 49]), outputFile: file),
+          throwsA(isA<AgentException>()));
+      expect(await external.readAsBytes(), [1, 2, 3]);
+    } finally { await Link(file.path).delete(); fixture.files.remove(file.ticket['id']); await file.dispose(); }
+    // The platform test proves no Dart open occurs; real no-follow/inode rejection is covered in Rust.
+  });
+  test('ciphertext consumes a split OVB prefix and verifies count and digest', () async {
+    final fixture = CipherFixture();
+    final file = await SyncCiphertext.create(agent: fixture.agent);
+    try {
+      final result = await SyncCiphertext.consume(Stream.fromIterable([[79], [86, 66], [49, 0, 255]]),
+          outputFile: file, limit: 6);
+      expect(result.bytes, 6);
+      expect(result.sha256, cloudDigest([79, 86, 66, 49, 0, 255]));
+      final inspected = await SyncCiphertext.inspect(file.ticket, agent: fixture.agent);
+      expect(inspected.bytes, result.bytes);expect(inspected.sha256Hex, result.sha256);
+      expect(await inspected.openRead().expand((chunk) => chunk).toList(), [79, 86, 66, 49, 0, 255]);
+    } finally { await file.dispose(); }
+    expect(fixture.files, isEmpty);
+  });
+  for (final entry in <String, List<List<int>>>{
+    'empty': [], 'short magic': [[79, 86, 66]],
+    'wrong magic': [[79, 86, 66, 50]], 'over limit': [[79, 86, 66, 49, 0]],
+  }.entries) {
+    test('ciphertext rejects ${entry.key} and releases its ticket', () async {
+      final fixture = CipherFixture();
+      final file = await SyncCiphertext.create(agent: fixture.agent);
+      try {
+        await expectLater(SyncCiphertext.consume(Stream.fromIterable(entry.value), outputFile: file, limit: 4),
+            throwsA(isA<AgentException>().having((e) => e.message, 'message',
+                entry.key == 'over limit' ? 'sync.errors.responseTooLarge' : 'sync.errors.integrity')));
+      } finally { await file.dispose(); }
+      expect(fixture.files, isEmpty);
+    });
+  }
+  test('ciphertext closes after a broken stream and permits ticket cleanup', () async {
+    final fixture = CipherFixture();
+    final file = await SyncCiphertext.create(agent: fixture.agent);
+    try {
+      Stream<List<int>> broken() async* { yield [79, 86, 66, 49]; throw StateError('test stream failure'); }
+      await expectLater(SyncCiphertext.consume(broken(), outputFile: file), throwsStateError);
+    } finally { await file.dispose(); }
+    expect(fixture.files, isEmpty);
+  });
+  test('ciphertext forwards generation rejection and release tolerates an already released ticket', () async {
+    final fixture = CipherFixture();var releases = 0;
+    Future<Map<String, dynamic>> agent(Map<String, dynamic> q) async {
+      if (q['type'] == 'sync_ciphertext_end') releases++;
+      if (q['type'] == 'sync_ciphertext_inspect' && (q['file'] as Map)['generation'] != 1) {
+        throw AgentException('locked', 'sync.errors.locked');
+      }
+      return fixture.agent(q);
+    }
+    final file = await SyncCiphertext.create(agent: agent);
+    try {
+      expect(() => file.ticket['generation'] = 2, throwsUnsupportedError);
+      await expectLater(SyncCiphertext.inspect({...file.ticket, 'generation': 2}, agent: agent),
+          throwsA(isA<AgentException>().having((e) => e.code, 'code', 'locked')));
+    } finally { await file.dispose();await file.dispose(); }
+    expect(releases, 2);expect(fixture.files, isEmpty);
+  });
+  test('ciphertext propagates transport cancellation without returning a successful digest', () async {
+    final fixture = CipherFixture();
+    final file = await SyncCiphertext.create(agent: fixture.agent);
+    Stream<List<int>> cancelled() async* {
+      yield [79, 86, 66, 49];throw AgentException('locked', 'sync.errors.locked');
+    }
+    try {
+      await expectLater(SyncCiphertext.consume(cancelled(), outputFile: file),
+          throwsA(isA<AgentException>().having((e) => e.code, 'code', 'locked')));
+    } finally { await file.dispose(); }
+    expect(fixture.files, isEmpty);
+  });
   testWidgets('unsigned macOS stops before Dropbox login or remote restore', (t) async {
     if(!Platform.isMacOS)return;
     final calls=<String>[],messenger=TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -347,7 +532,7 @@ void main() {
       final DropFixture? db = channel == 'dropbox' ? DropFixture() : null;
       final ck = CkFixture();
       final raw = db?.store() ?? ck.create();
-      final v = RevisionVault(raw),
+      final v = RevisionVault(raw, agent: ck.tickets.agent),
           a = bytes('OVB1syntheticA'),
           b = bytes('OVB1syntheticB');
       final h1 = head('a', a), h2 = head('b', b, 'a');
@@ -378,7 +563,10 @@ void main() {
           failure('conflict'));
       final count =
           db?.writes ?? ck.calls.where((s) => s == 'cloudKitPut').length;
-      expect((await v.pair('loc'))['remote_ovb'], base64Encode(b));
+      final pair = await v.pair('loc');
+      expect(pair.containsKey('remote_ovb'), false);
+      expect(await ck.tickets.files[(pair['remote_file'] as Map)['id']]!.readAsBytes(), b);
+      await SyncCiphertext.release(pair['remote_file'], agent: ck.tickets.agent);
       expect(
           (await v.publish({'head': h2, 'expected_head': h1, 'resume': true},
               'loc', ok))['etag'],
@@ -420,9 +608,11 @@ void main() {
       'vault_lock_generation': 3
     };
     Map? saved;
+    final tickets = CipherFixture();
     final sec = <String>[], events = <String>[];
     final v = RevisionCloud((q) async {
       events.add(q['type'] as String);
+      if ((q['type'] as String).startsWith('sync_ciphertext_')) return tickets.agent(q);
       switch (q['type']) {
         case 'status':
           return status;

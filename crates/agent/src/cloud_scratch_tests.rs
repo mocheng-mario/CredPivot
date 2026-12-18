@@ -1,4 +1,24 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn concurrent_ciphertext_files_keep_separate_ownership_and_one_namespace_lease(){
+    let root=tempfile::tempdir().unwrap();
+    let cache=root.path().join("cache"); let active=root.path().join("active");
+    fs::create_dir(&cache).unwrap(); fs::create_dir(&active).unwrap();
+    let first=Work::new_cloud(&cache,&active).unwrap();
+    let second=first.sibling_cloud(&active).unwrap();
+    let first_path=first.path().to_owned(); let second_path=second.path().to_owned();
+    assert_ne!(first_path,second_path);
+    assert_eq!(fs::metadata(second_path.join("ciphertext")).unwrap().permissions().mode()&0o777,0o600);
+    first.close().unwrap();
+    assert!(!first_path.exists()); assert!(second_path.join("ciphertext").exists());
+    // Releasing one download must not unlock/sweep another pending upload.
+    assert!(Work::new_cloud(&cache,&active).is_err());
+    second.close().unwrap();
+    assert!(!second_path.exists());
+    Work::new_cloud(&cache,&active).unwrap().close().unwrap();
+}
 use std::{os::unix::fs::symlink,process::{Command,Stdio},thread,time::{Duration,Instant}};
 #[test]
 fn cloud_ciphertext_sweep_requires_ownership_and_a_dead_process() {

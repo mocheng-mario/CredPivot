@@ -193,9 +193,17 @@ fn backup_connection(src: &Connection, key: &[u8; 32], target: &Path) -> Result<
     let mut dest = Connection::open(target).map_err(|e| CoreError::io(e.to_string()))?;
     apply_cipher_key(&mut dest, &key)?;
     let backup = Backup::new(&src, &mut dest).map_err(|e| CoreError::io(e.to_string()))?;
-    backup
-        .run_to_completion(100, Duration::from_millis(50), None)
-        .map_err(|e| CoreError::io(e.to_string()))?;
+    loop {
+        match backup.step(100).map_err(|e| CoreError::io(e.to_string()))? {
+            rusqlite::backup::StepResult::Done => break,
+            // 每批仍释放 SQLite 的锁并让出执行机会；正常推进不固定休眠。
+            rusqlite::backup::StepResult::More => std::thread::yield_now(),
+            rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => return Err(CoreError::io("unexpected SQLite backup result")),
+        }
+    }
 
     drop(backup);
     Ok(dest)
@@ -212,16 +220,11 @@ pub(crate) fn copy_database_for_migration(
 }
 
 /// 一致性副本，用于不包含本机状态的导出和恢复点。
-pub fn export_database_bytes(vault_dir: &Path, vmk: &[u8; 32]) -> Result<Vec<u8>> {
+pub(crate) fn export_database_file(vault_dir: &Path, vmk: &[u8; 32]) -> Result<tempfile::NamedTempFile> {
     let tmp = tempfile::NamedTempFile::new().map_err(|e| CoreError::io(e.to_string()))?;
     let (src, id) = open_database_with_id(vault_dir, vmk)?;
     copy_sanitized_database(&src, vmk, &id, tmp.path())?;
-    // OVB callers need bytes; its bounded file-to-file step is shared with native restore points.
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    fs::File::open(tmp.path())?.take(MAX_OVB_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_OVB_FILE_BYTES { return Err(CoreError::limit("database export")); }
-    Ok(bytes)
+    Ok(tmp)
 }
 
 /// Destination is a new file in a caller-owned private staging directory. The SQLite backup
@@ -270,4 +273,42 @@ pub fn sqlcipher_sidecar_paths(vault_dir: &Path) -> Vec<PathBuf> {
     ]
     .into_iter()
     .collect()
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn chunked_backup_waits_for_writer_and_keeps_committed_data() {
+        // Force transient contention, then copy more than one 100-page batch.
+        // The faster More branch must not remove Busy/Locked handling or consistency.
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let key = [7u8; 32];
+        let mut src = Connection::open(&source).unwrap();
+        apply_cipher_key(&mut src, &key).unwrap();
+        src.execute_batch("CREATE TABLE sample(revision INTEGER NOT NULL, body BLOB NOT NULL);
+            WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<300)
+            INSERT INTO sample SELECT 1,zeroblob(4096) FROM n;").unwrap();
+        src.busy_timeout(Duration::ZERO).unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut conn = Connection::open(source).unwrap();
+            apply_cipher_key(&mut conn, &key).unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE; UPDATE sample SET revision=2;").unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let dest = backup_connection(&src, &key, &dir.path().join("copy.db")).unwrap();
+        writer.join().unwrap();
+        let state: (i64, i64, i64) = dest.query_row(
+            "SELECT count(*),min(revision),max(revision) FROM sample", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(state, (300, 2, 2));
+        check_database_integrity(&dest).unwrap();
+    }
 }

@@ -66,6 +66,7 @@ async fn unlock_then_save_then_lock_blocks_again() {
         &mut st,
         AgentRequest::VaultCreate {
             password: "test-vault-pass".into(),
+            expected_generation: None,
         },
         RequestPeerContext::app(),
     )

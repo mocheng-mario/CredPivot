@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'agent_bridge.dart';
 import 'cloud_channel_transport.dart';
+import 'sync_ciphertext.dart';
 import 'remote_lock.dart' show lockCanonical;
 
 const revisionProvider = 'revision_cloud';
@@ -37,37 +38,39 @@ String boundRevision(String value) =>
     '"' + cloudDigest(utf8.encode(value)) + '"';
 
 final class RevisionVault {
-  RevisionVault(this.store);
+  RevisionVault(this.store, {this.agent, this.bootstrap = false});
   final RevisionStore store;
-  Future<Map<String, dynamic>> pair(String location) async {
+  final RevAgent? agent;
+  final bool bootstrap;
+  Future<Map<String, dynamic>> pair(String location, {bool digestOnly = false}) async {
     final first = await store.get('head.json', maxCloudHead);
     if (first == null) return {'empty': true, 'location': location};
     final h = parseHead(first.bytes);
-    final blob = await store.get(h['snapshot'] as String, maxCloudBlob);
-    if (blob == null ||
-        blob.bytes.isEmpty ||
-        cloudDigest(blob.bytes) != h['sha256']) cloudFail('integrity');
-    final check = await store.get('head.json', maxCloudHead);
-    if (check == null ||
-        check.revision != first.revision ||
-        cloudDigest(check.bytes) != cloudDigest(first.bytes))
-      cloudFail('conflict');
-    return {
-      'location': location,
-      'head': h,
-      'etag': check.revision,
-      'remote_ovb': base64Encode(blob.bytes)
-    };
+    final file = digestOnly ? null : await SyncCiphertext.create(empty: bootstrap, agent: agent);
+    try {
+      final blob = await store.get(h['snapshot'] as String, maxCloudBlob,
+          outputFile: file, digest: digestOnly);
+      if (blob == null || blob.size == 0 || blob.digest != h['sha256']) cloudFail('integrity');
+      final check = await store.get('head.json', maxCloudHead);
+      if (check == null || check.revision != first.revision || check.digest != first.digest)
+        cloudFail('conflict');
+      return {
+        'location': location, 'head': h, 'etag': check.revision,
+        if (file != null) 'remote_file': file.ticket,
+        'remote_bytes': blob.size,
+      };
+    } catch (_) { await file?.dispose(); rethrow; }
   }
 
   Future<void> snapshot(
-      String key, Uint8List bytes, Future<void> Function() guard) async {
+      String key, Uint8List bytes, Future<void> Function() guard, {SyncCiphertext? file}) async {
+    if (file != null && file.sha256Hex == null) cloudFail('integrity');
     try {
-      await store.put(key, bytes, null, guard);
+      await store.put(key, bytes, null, guard, bodyFile: file);
     } on CloudProblem catch (e) {
       if (e.code != 'conflict') rethrow;
-      final existing = await store.get(key, maxCloudBlob);
-      if (existing == null || cloudDigest(existing.bytes) != cloudDigest(bytes))
+      final existing = await store.get(key, maxCloudBlob, digest: true);
+      if (existing == null || existing.digest != (file?.sha256Hex ?? cloudDigest(bytes)))
         cloudFail('conflict');
     }
   }
@@ -79,38 +82,35 @@ final class RevisionVault {
         boundRevision(current.revision) != proofTag ||
         lockCanonical(parseHead(current.bytes)) != lockCanonical(expected))
       cloudFail('conflict');
-    final blob = await store.get(expected['snapshot'] as String, maxCloudBlob);
-    if (blob == null || cloudDigest(blob.bytes) != expected['sha256'])
-      cloudFail('integrity');
-    final base = 'history/protected/v1/${expected['mac']}';
-    Future<void> ensure(String k, Uint8List bytes, int limit) async {
-      Future<bool> checkExisting() async {
-        final r = await store.get(k, limit);
-        if (r == null) return false;
-        if (cloudDigest(r.bytes) != cloudDigest(bytes)) cloudFail('conflict');
-        return true;
-      }
-
-      if (await checkExisting()) return;
-      try {
-        await store.put(k, bytes, null, guard);
-      } on CloudProblem catch (e) {
-        if (e.code == 'uncertain') {
-          await checkExisting();
-          rethrow;
+    final file = await SyncCiphertext.create(agent: agent);
+    try {
+      final blob = await store.get(expected['snapshot'] as String, maxCloudBlob, outputFile: file);
+      if (blob == null || blob.digest != expected['sha256']) cloudFail('integrity');
+      final checked = await SyncCiphertext.inspect(file.ticket, agent: agent);
+      if (checked.sha256Hex != blob.digest) cloudFail('integrity');
+      final base = 'history/protected/v1/${expected['mac']}';
+      Future<void> ensure(String k, Uint8List bytes, int limit, {SyncCiphertext? source}) async {
+        Future<bool> checkExisting() async {
+          final r = await store.get(k, limit, digest: source != null);
+          if (r == null) return false;
+          if (r.digest != (source?.sha256Hex ?? cloudDigest(bytes))) cloudFail('conflict');
+          return true;
         }
-        if (e.code != 'conflict') rethrow;
+        if (await checkExisting()) return;
+        try {
+          await store.put(k, bytes, null, guard, bodyFile: source);
+        } on CloudProblem catch (e) {
+          if (e.code == 'uncertain') { await checkExisting(); rethrow; }
+          if (e.code != 'conflict') rethrow;
+        }
+        if (!await checkExisting()) cloudFail('uncertain');
       }
-      if (!await checkExisting()) cloudFail('uncertain');
-    }
-
-    await ensure('$base/snapshot.ovb', blob.bytes, maxCloudBlob);
-    await ensure('$base/head.json', current.bytes, maxCloudHead);
-    final end = await store.get('head.json', maxCloudHead);
-    if (end == null ||
-        end.revision != current.revision ||
-        cloudDigest(end.bytes) != cloudDigest(current.bytes))
-      cloudFail('conflict');
+      await ensure('$base/snapshot.ovb', Uint8List(0), maxCloudBlob, source: checked);
+      await ensure('$base/head.json', current.bytes, maxCloudHead);
+      final end = await store.get('head.json', maxCloudHead);
+      if (end == null || end.revision != current.revision || end.digest != current.digest)
+        cloudFail('conflict');
+    } finally { await file.dispose(); }
   }
 
   Future<Map<String, dynamic>> publish(
@@ -122,27 +122,29 @@ final class RevisionVault {
     final encoded = Uint8List.fromList(utf8.encode(jsonEncode(proposed)));
     parseHead(encoded);
     if (args['resume'] == true) {
-      final live = await pair(loc);
+      final live = await pair(loc, digestOnly: true);
       if (lockCanonical(live['head']) != lockCanonical(proposed))
         return {'published': false};
       await guard();
       return {'published': true, 'etag': live['etag']};
     }
+    final file = args['ovb_file'] == null ? null : await SyncCiphertext.inspect(args['ovb_file'], agent: agent);
     final raw = args['ovb'];
-    if (raw is! String ||
-        raw.isEmpty ||
-        raw.length > ((maxCloudBlob + 2) ~/ 3) * 4) cloudFail('size');
-    final bytes = base64Decode(raw);
-    if (bytes.isEmpty ||
-        bytes.length > maxCloudBlob ||
-        cloudDigest(bytes) != proposed['sha256']) cloudFail('integrity');
+    var bytes = Uint8List(0);
+    if (file == null) {
+      if (raw is! String || raw.isEmpty || raw.length > ((maxCloudBlob + 2) ~/ 3) * 4) cloudFail('size');
+      bytes = base64Decode(raw);
+      if (bytes.isEmpty || bytes.length > maxCloudBlob || cloudDigest(bytes) != proposed['sha256']) cloudFail('integrity');
+    } else if (raw != null || file.sha256Hex != proposed['sha256']) {
+      cloudFail('integrity');
+    }
     final old = await store.get('head.json', maxCloudHead);
     if (old?.revision != args['etag'] ||
         lockCanonical(old == null ? null : parseHead(old.bytes)) !=
             lockCanonical(expected)) cloudFail('conflict');
-    await snapshot(proposed['snapshot'] as String, bytes, guard);
+    await snapshot(proposed['snapshot'] as String, bytes, guard, file: file);
     await store.put('head.json', encoded, old?.revision, guard);
-    final readback = await pair(loc);
+    final readback = await pair(loc, digestOnly: true);
     if (lockCanonical(readback['head']) != lockCanonical(proposed))
       cloudFail('conflict');
     await guard();
@@ -164,28 +166,34 @@ final class DeviceCloudStore implements RevisionStore {
   }
 
   @override
-  Future<RevisionObject?> get(String key, int limit) async {
+  Future<RevisionObject?> get(String key, int limit, {SyncCiphertext? outputFile, bool digest = false}) async {
     checkKey(key);
-    final r = await _call('cloudKitRead', {'key': key});
+    if ((outputFile != null || digest) && !key.endsWith('.ovb')) cloudFail('integrity');
+    final r = await _call('cloudKitRead', {'key': key,
+      if (outputFile != null) 'output_file': outputFile.ticket,
+      if (digest) 'digest_only': true});
     if (r['missing'] == true) return null;
     final b = r['bytes'], v = r['revision'];
-    if (b is! Uint8List ||
-        b.isEmpty ||
-        b.length > limit ||
-        v is! String ||
-        v.isEmpty ||
-        v.length > 256) cloudFail('integrity');
+    if (v is! String || v.isEmpty || v.length > 256) cloudFail('integrity');
+    if (outputFile != null || digest) {
+      final hash = r['digest'], size = r['byte_count'];
+      if (hash is! String || !RegExp(r'^[a-f0-9]{64}$').hasMatch(hash) ||
+          size is! int || size == 0 || size > limit) cloudFail('integrity');
+      return RevisionObject(Uint8List(0), v, digest: hash, transferredBytes: size);
+    }
+    if (b is! Uint8List || b.isEmpty || b.length > limit) cloudFail('integrity');
     return RevisionObject(b, v);
   }
 
   @override
   Future<void> put(String key, Uint8List bytes, String? expected,
-      Future<void> Function() guard) async {
+      Future<void> Function() guard, {SyncCiphertext? bodyFile}) async {
     checkKey(key);
+    if (bodyFile != null && (bytes.isNotEmpty || !key.endsWith('.ovb'))) cloudFail('integrity');
     await guard();
     await _call('cloudKitPut', {
       'key': key,
-      'bytes': bytes,
+      if (bodyFile == null) 'bytes': bytes else 'body_file': bodyFile.ticket,
       if (expected != null) 'expected': expected
     });
   }
@@ -324,7 +332,7 @@ final class RevisionCloud {
         store = DeviceCloudStore(native, ctx);
       }
       await check();
-      final vault = RevisionVault(store);
+      final vault = RevisionVault(store, agent: agent, bootstrap: fresh);
       if (isSave) {
         final current = await store.get('head.json', maxCloudHead);
         if (restoring &&
@@ -360,8 +368,8 @@ final class RevisionCloud {
       }
       if (method == 'webdavBootstrapRead' || method == 'webdavRead') {
         final p = await vault.pair(loc);
-        await check();
-        return p;
+        try { await check(); return p; }
+        catch (_) { await SyncCiphertext.release(p['remote_file'], agent: agent); rethrow; }
       }
       if (method == 'webdavProbe') {
         await store.get('head.json', maxCloudHead);

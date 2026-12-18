@@ -66,10 +66,10 @@ fn legacy_unmapped_copy_is_repaired_without_deleting_source_values() {
         .any(|row| row["id"] == item)).unwrap().0.clone();
     plan.remote = plan.local.clone();
     let remote = plan.remote.records.get_mut(&key).unwrap();
-    remote.tables.get_mut("items").unwrap()[0]["details_json"] = json!(json!({"uris":[{
+    std::sync::Arc::make_mut(&mut remote.tables).get_mut("items").unwrap()[0]["details_json"] = json!(json!({"uris":[{
         "id":"remote-rule", "uri":"https://remote.example.invalid", "match_mode":"exact_origin"
     }]}).to_string());
-    remote.tables.get_mut("login_credentials").unwrap()[0]["origin"] = json!("https://remote.example.invalid");
+    std::sync::Arc::make_mut(&mut remote.tables).get_mut("login_credentials").unwrap()[0]["origin"] = json!("https://remote.example.invalid");
     let remote_value = plan.remote.records[&key].clone();
     plan.conflicts = vec![key.clone()];
     plan.resolve(std::collections::BTreeMap::from([(key.clone(), "remote".into())])).unwrap();

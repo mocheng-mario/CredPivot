@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'agent_bridge.dart';
+import 'sync_ciphertext.dart';
 import 'app_ui.dart';
 import 'android_webdav.dart';
 import 'google_drive_sync.dart';
@@ -90,23 +92,26 @@ class _BootstrapDialogState extends State<_BootstrapDialog> with WidgetsBindingO
     if(!aws||(opened&&!opening)||!mounted||!(state==AppLifecycleState.paused||state==AppLifecycleState.hidden||state==AppLifecycleState.detached))return;
     ++generation;widget.aws.cancel();RevisionCloud.instance.cancel();draft.remove('cloud_session');draft.remove('s3_credentials');master.clear();
     agent({'type':'sync_bootstrap_cancel'}).catchError((Object _)=><String,dynamic>{});
+    unawaited(SyncCiphertext.release(remote['remote_file']));
     setState((){preview={};remote={};busy=false;opening=false;error=tr('sync.s3.restoreInterrupted');});
   }
 
   Future<void> load() async {
     if (busy || opened) return;
+    final previousFile = remote['remote_file'];
     final epoch = ++generation;
     setState(() {
       busy = true; error = ''; preview = {}; remote = {}; progress = 'sync.bootstrap.reading';
       template = null; templateChanges = {}; useTemplate = false; templateWarning = '';
     });
     try {
+      await SyncCiphertext.release(previousFile);
       await agent({'type': 'sync_bootstrap_cancel'});
       final value = await native('webdavBootstrapRead', draft);
       if (mounted && epoch == generation) {
         setState(() => remote = value);
         if(!aws)await loadTemplate(epoch);
-      }
+      } else { await SyncCiphertext.release(value['remote_file']); }
     } catch (problem) { if (mounted && epoch == generation) setState(() => error = message(problem)); }
     finally { if (mounted && epoch == generation) setState(() { busy = false; progress = ''; }); }
   }
@@ -194,15 +199,23 @@ class _BootstrapDialogState extends State<_BootstrapDialog> with WidgetsBindingO
   }
 
   Future<void> decrypt() async {
-    if (busy || remote['remote_ovb'] is! String || master.text.isEmpty) return;
+    if (busy || (remote['remote_file'] is! Map && remote['remote_ovb'] is! String) || master.text.isEmpty) return;
     final epoch = ++generation;
+    final input = remote;
+    var completed = false;
     setState(() { busy = true; error = ''; progress = 'sync.bootstrap.decrypting'; });
     try {
-      final value = await agent({'type': 'sync_bootstrap_prepare', 'head': remote['head'], 'location': remote['location'],
-        'remote_ovb': remote['remote_ovb'], 'password': master.text});
-      if (mounted && epoch == generation) setState(() { preview = value; remote.remove('remote_ovb'); });
+      final value = await agent({'type': 'sync_bootstrap_prepare', 'head': input['head'], 'location': input['location'],
+        if (input['remote_file'] != null) 'remote_file': input['remote_file'] else 'remote_ovb': input['remote_ovb'],
+        'password': master.text});
+      completed = true;
+      await SyncCiphertext.release(input['remote_file']);
+      if (mounted && epoch == generation) setState(() { preview = value; remote.remove('remote_ovb'); remote.remove('remote_file'); });
     } catch (problem) { if (mounted && epoch == generation) setState(() => error = message(problem)); }
-    finally { if (mounted && epoch == generation) setState(() { busy = false; progress = ''; }); }
+    finally {
+      if (!completed && (!mounted || epoch != generation)) await SyncCiphertext.release(input['remote_file']);
+      if (mounted && epoch == generation) setState(() { busy = false; progress = ''; });
+    }
   }
 
   dynamic sorted(dynamic value) {
@@ -215,15 +228,18 @@ class _BootstrapDialogState extends State<_BootstrapDialog> with WidgetsBindingO
     if (busy || preview['plan_id'] is! String) return;
     final epoch = ++generation;
     final secret = master.text;
+    Map<String, dynamic>? checkedRemote;
     setState(() { busy = true; opening = true; error = ''; warning = ''; progress = 'sync.bootstrap.opening'; });
     try {
       if (restoredPath == null) {
         // 确认前重读入口；无 ETag 的只读服务器也必须比较完整入口，不能凭文件名猜测版本。
         final current = await native('webdavBootstrapRead', {...draft, if (remote['etag'] is String) 'etag': remote['etag']});
+        checkedRemote = current;
         if (!mounted || epoch != generation) return;
         if ((aws && current['etag']!=remote['etag']) || (current['not_modified'] != true && jsonEncode(sorted(current['head'])) != jsonEncode(sorted(remote['head'])))) {
           await agent({'type': 'sync_bootstrap_cancel'});
           setState(() { preview = {}; remote = current; });
+          checkedRemote = null;
           throw AgentException('remote_changed', tr('sync.bootstrap.changed'));
         }
         final restored = await agent({'type': aws?'sync_bootstrap_activate':'sync_bootstrap_apply', 'plan_id': preview['plan_id']});
@@ -300,7 +316,10 @@ class _BootstrapDialogState extends State<_BootstrapDialog> with WidgetsBindingO
       if(aws){draft.remove('s3_credentials');draft.remove('cloud_session');}
       if (mounted) master.clear();
     } catch (problem) { if (mounted && epoch == generation) setState(() => error = message(problem)); }
-    finally { if (mounted && epoch == generation) setState(() { busy = false; opening = false; progress = ''; }); }
+    finally {
+      await SyncCiphertext.release(checkedRemote?['remote_file']);
+      if (mounted && epoch == generation) setState(() { busy = false; opening = false; progress = ''; });
+    }
   }
 
   Future<void> cancel() async {
@@ -311,7 +330,7 @@ class _BootstrapDialogState extends State<_BootstrapDialog> with WidgetsBindingO
     catch (_) { /* 取消网络失败也应释放本地待恢复计划。 */ }
     try { await agent({'type': 'sync_bootstrap_cancel'}); }
     catch (_) { /* 关闭窗口时的清理还有 dispose 兜底，失败不阻止用户退出。 */ }
-    finally { if (mounted) Navigator.pop(context); }
+    finally { await SyncCiphertext.release(remote['remote_file']); if (mounted) Navigator.pop(context); }
   }
 
   Future<void> reconfigure() async {
@@ -328,6 +347,7 @@ class _BootstrapDialogState extends State<_BootstrapDialog> with WidgetsBindingO
     ++generation;
     if (busy) native('webdavCancel').catchError((Object _) => <String, dynamic>{});
     agent({'type': 'sync_bootstrap_cancel'}).catchError((Object _) => <String, dynamic>{});
+    unawaited(SyncCiphertext.release(remote['remote_file']));
     if(aws){draft.remove('s3_credentials');draft.remove('cloud_session');}
     master.dispose(); host.dispose();
     super.dispose();

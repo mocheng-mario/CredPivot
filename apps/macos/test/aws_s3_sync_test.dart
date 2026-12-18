@@ -1,5 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'package:aws_common/aws_common.dart' show AWSHttpMethod;
+import 'package:credpivot_aws_s3/src/sign_s3_headers.dart';
+import 'package:crypto/crypto.dart';
 
 import 'package:credpivot_aws_s3/credpivot_aws_s3.dart';
 import 'package:credpivot_macos/agent_bridge.dart';
@@ -38,7 +42,39 @@ final head = <String, dynamic>{
 Matcher matcherFor(String key) =>
     throwsA(isA<PlatformException>().having((e) => e.code, 'code', key));
 
+class TrackedUploadFile extends Fake implements File {
+  TrackedUploadFile(this.payload, {this.failUploadRead = false});
+  final List<int> payload;
+  final bool failUploadRead;
+  int opened = 0, released = 0;
+  @override
+  Future<int> length() async => payload.length;
+  @override
+  Stream<List<int>> openRead([int? start, int? end]) {
+    late StreamController<List<int>> controller;
+    controller = StreamController<List<int>>(
+      onListen: () {
+        opened++;
+        final data = payload.sublist(start ?? 0, end ?? payload.length);
+        final middle = data.length ~/ 2;
+        controller.add(data.sublist(0, middle));
+        if (failUploadRead && opened == 2) {
+          controller.addError(const FileSystemException('synthetic read failure'));
+        } else {
+          controller.add(data.sublist(middle));
+        }
+        unawaited(controller.close());
+      },
+      onCancel: () { released++; },
+    );
+    return controller.stream;
+  }
+}
+
 class Fixture {
+  Directory? scratch;
+  int ticketSerial = 0;
+  final files = <String, File>{};
   Map<String, dynamic>? active;
   final records = <String, String>{},
       objects = <String, List<int>>{},
@@ -80,6 +116,29 @@ class Fixture {
     switch (req['type']) {
       case 'status':
         return status;
+      case 'sync_ciphertext_begin':
+        if (scratch == null) {
+          scratch = await Directory.systemTemp.createTemp('credpivot-s3-ticket-test-');
+          addTearDown(() async { await scratch!.delete(recursive: true); });
+        }
+        final id = 'fixture-${++ticketSerial}';
+        final file = await File('${scratch!.path}/$id.ovb').create();
+        files[id] = file;
+        return {'file': {'id': id, 'generation': gen}, 'path': file.path, 'bytes': 0};
+      case 'sync_ciphertext_write':
+        final file = files[(req['file'] as Map)['id']]!, output = await file.open(mode: FileMode.append);
+        try { expect(await output.length(), req['offset']); await output.writeFrom(base64Decode(req['bytes'] as String)); }
+        finally { await output.close(); }
+        return {'written': true};
+      case 'sync_ciphertext_inspect':
+        final file = files[(req['file'] as Map)['id']]!;
+        final data = await file.readAsBytes();
+        return {'file': req['file'], 'path': file.path, 'bytes': data.length,
+          'sha256': sha256.convert(data).toString()};
+      case 'sync_ciphertext_end':
+        final file = files.remove((req['file'] as Map)['id']);
+        if (file != null) await file.delete();
+        return {'released': file != null};
       case 'app_settings_get':
         return {
           'settings': {if (active != null) awsS3Provider: active}
@@ -195,6 +254,109 @@ class Fixture {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final mode in ['unread failure', 'midstream failure', 'body read failure', 'paused cancellation', 'paused timeout']) {
+    test('file upload releases its reader after $mode without publishing head', () async {
+      // 普通 MockClient 会先读完整个 body；这里特意不消费或停在第一块，验证失败出口。
+      final f = Fixture(), payload = utf8.encode('OVB1 synthetic streaming failure');
+      final source = TrackedUploadFile(payload, failUploadRead: mode == 'body read failure');
+      final entered = Completer<void>();
+      StreamIterator<List<int>>? reader;
+      Stream<List<int>>? abandonedBody;
+      final store = AwsS3VaultStore(target: target,
+          timeout: Duration(seconds: mode == 'paused timeout' ? 1 : 30),
+          credentials: () async => const AWSCredentials('SYNTHETICACCESS', 'fixture-secret'),
+          client: MockClient.streaming((request, body) async {
+            if (request.method == 'PUT' && request.url.path.endsWith('.ovb')) {
+              if (mode != 'unread failure') {
+                reader = StreamIterator(body);
+                expect(await reader!.moveNext(), isTrue);
+              } else {
+                abandonedBody = body;
+              }
+              entered.complete();
+              if (mode == 'body read failure') await reader!.moveNext();
+              if (mode == 'paused cancellation' || mode == 'paused timeout') {
+                await (request as http.Abortable).abortTrigger;
+                throw http.RequestAbortedException(request.url);
+              }
+              throw http.ClientException('synthetic connection failure');
+            }
+            final response = await f.httpRequest(http.Request(request.method, request.url)
+              ..headers.addAll(request.headers)
+              ..bodyBytes = await body.toBytes());
+            return http.StreamedResponse(Stream.value(response.bodyBytes), response.statusCode,
+                headers: response.headers, contentLength: response.bodyBytes.length);
+          }));
+      try {
+        final expected = await store.readHead();
+        final prepared = Uint8List.fromList(utf8.encode(jsonEncode({...head, 'sha256': sha256.convert(payload).toString()})));
+        final result = expectLater(store.publishPrepared(expected: expected, preparedHead: prepared,
+            snapshotFile: source, authorize: (_, __) async {}).timeout(const Duration(seconds: 2)),
+            throwsA(isA<S3SyncException>().having((e) => e.code, 'code',
+                mode == 'paused cancellation' ? S3Failure.cancelled : S3Failure.writeUnconfirmed)));
+        await entered.future.timeout(const Duration(seconds: 2));
+        if (mode == 'paused cancellation') store.cancel();
+        await result;
+        expect(source.opened, mode == 'unread failure' ? 1 : 2,
+            reason: 'First read is signing; upload must not open until consumed.');
+        expect(source.released, source.opened, reason: 'No reader may survive the request.');
+        if (abandonedBody != null) {
+          await expectLater(abandonedBody!.drain<void>(), throwsA(isA<http.RequestAbortedException>()));
+          expect(source.opened, 1, reason: 'A late consumer cannot reopen a retired request.');
+        }
+        expect(f.objects.containsKey('head.json'), isFalse);
+      } finally {
+        store.close();
+        await reader?.cancel();
+      }
+    });
+  }
+  test('file payload headers equal the SDK byte signer for AWS and R2', () async {
+    final payload = utf8.encode('OVB1 synthetic file payload');
+    const key = AWSCredentials('SYNTHETICACCESS', 'fixture-secret', 'fixture-token');
+    for (final region in ['ap-northeast-1', 'auto']) {
+      final uri = Uri.https(region == 'auto' ? '${'01' * 16}.r2.cloudflarestorage.com'
+          : 's3.ap-northeast-1.amazonaws.com', '/sample-unit/test/snapshots/credpivot_test.ovb');
+      Future<Map<String, String>> sign(bool file) => signS3Headers(credentials: key,
+          region: region, now: DateTime.utc(2026, 11, 1), method: AWSHttpMethod.put, uri: uri,
+          headers: const {'if-none-match': '*', 'content-type': 'application/octet-stream'},
+          body: file ? const [] : payload,
+          payloadHash: file ? sha256.convert(payload).toString() : null,
+          contentLength: file ? payload.length : null);
+      expect(await sign(true), await sign(false));
+    }
+  });
+  test('file upload download and protected history keep bytes and digest checks', () async {
+    final dir = await Directory.systemTemp.createTemp('credpivot-s3-file-test-');
+    final f = Fixture(), payload = utf8.encode('OVB1 synthetic file snapshot');
+    final store = AwsS3VaultStore(target: target,
+        credentials: () async => const AWSCredentials('SYNTHETICACCESS', 'fixture-secret'),
+        client: MockClient((r) async {
+          if (r.method == 'PUT') expect(r.headers['x-amz-content-sha256'], sha256.convert(r.bodyBytes).toString());
+          return f.httpRequest(r);
+        }));
+    try {
+      final source = await File('${dir.path}/upload.ovb').writeAsBytes(payload);
+      final prepared = Uint8List.fromList(utf8.encode(jsonEncode({...head, 'sha256': sha256.convert(payload).toString()})));
+      final published = await store.publishPrepared(expected: await store.readHead(),
+          preparedHead: prepared, snapshotFile: source, authorize: (_, __) async {});
+      S3SnapshotWriter writer(File file) => (offset, chunk) async {
+        final output = await file.open(mode: FileMode.append);
+        try { expect(await output.length(), offset); await output.writeFrom(chunk); }
+        finally { await output.close(); }
+      };
+      final download = await File('${dir.path}/download.ovb').create();
+      expect(await store.readSnapshot(published, writeSnapshot: writer(download)), isEmpty);
+      expect(await download.readAsBytes(), payload);
+      final history = await File('${dir.path}/history.ovb').create();
+      await store.protectPrevious(published, () async {}, snapshotFile: history, writeSnapshot: writer(history));
+      expect(f.objects['history/protected/v1/${'ab' * 32}/snapshot.ovb'], payload);
+      f.objects[head['snapshot'] as String] = utf8.encode('OVB1 corrupt');
+      final corrupt = await File('${dir.path}/corrupt.ovb').create();
+      await expectLater(store.readSnapshot(published, writeSnapshot: writer(corrupt)),
+          throwsA(isA<S3SyncException>().having((e) => e.code, 'code', S3Failure.invalidObject)));
+    } finally { store.close(); await dir.delete(recursive: true); }
+  });
   test(
       'bootstrap uses only entered credentials and bounded GETs: no device slot, no Agent binding before confirmation',
       () async {
@@ -206,7 +368,8 @@ void main() {
     };
     final remote = await f.sync.invoke('webdavBootstrapRead', {}, args);
     expect(remote['head'], head);
-    expect(remote['remote_ovb'], 'aGVsbG8=');
+    expect(remote.containsKey('remote_ovb'), false);
+    expect(await f.files[(remote['remote_file'] as Map)['id']]!.readAsBytes(), utf8.encode('hello'));
     expect(f.wire,
         ['GET head.json', 'GET snapshots/credpivot_A.ovb', 'GET head.json']);
     expect(f.deviceOps, isEmpty);
@@ -269,6 +432,15 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final f = Fixture()..seedBackup(), calls = <String>[];
+    Future<void> settleFiles() async {
+      // File channels use real asynchronous disk I/O, outside the widget fake clock.
+      for (var i = 0; i < 200; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 20));
+        if (!tester.binding.hasScheduledFrame) return;
+      }
+      fail('ciphertext file operation did not settle');
+    }
     const ch = MethodChannel('credpivot/agent');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -292,12 +464,19 @@ void main() {
         case 'status':
           reply = f.status;
           break;
+        case 'sync_ciphertext_begin':
+        case 'sync_ciphertext_inspect':
+        case 'sync_ciphertext_write':
+        case 'sync_ciphertext_end':
+          reply = await f.agent(r.cast<String, dynamic>());
+          break;
         case 'sync_bootstrap_cancel':
           reply = {'cancelled': true};
           break;
         case 'sync_bootstrap_prepare':
           expect(r['head'], head);
-          expect(r['remote_ovb'], 'aGVsbG8=');
+          expect(r.containsKey('remote_ovb'), false);
+          expect(await f.files[(r['remote_file'] as Map)['id']]!.readAsBytes(), utf8.encode('hello'));
           expect(r['password'], 'fixture-master');
           reply = {
             'plan_id': 'p',
@@ -359,24 +538,24 @@ void main() {
       await tester.enterText(fields.at(i), text);
     }
     await tester.tap(find.text('common.continue').last);
-    await tester.pumpAndSettle();
+    await settleFiles();
     expect(find.text('sync.s3.bootstrapPassword'), findsOneWidget);
     expect(f.deviceOps, isEmpty);
     await tester.enterText(find.byType(TextField).last, 'fixture-master');
     await tester.tap(find.text('sync.bootstrap.decrypt'));
-    await tester.pumpAndSettle();
+    await settleFiles();
     expect(calls, isNot(contains('sync_bootstrap_activate')));
     expect(f.records, isEmpty);
     expect(f.writes, 0);
     f.etag['head.json'] = '"tag2"';
     await tester.tap(find.text('sync.bootstrap.open'));
-    await tester.pumpAndSettle();
+    await settleFiles();
     expect(calls, isNot(contains('sync_bootstrap_activate')));
     expect(f.deviceOps, isEmpty);
     await tester.tap(find.text('sync.bootstrap.decrypt'));
-    await tester.pumpAndSettle();
+    await settleFiles();
     await tester.tap(find.text('sync.bootstrap.open'));
-    await tester.pumpAndSettle();
+    await settleFiles();
     expect(calls.where((s) => s == 'sync_bootstrap_activate'), hasLength(1));
     expect(calls, contains('sync_bootstrap_finish'));
     expect(find.text('sync.s3.bootstrapConnected'), findsOneWidget);
@@ -514,7 +693,8 @@ void main() {
     expect(reconciled['published'], true);
     expect(f.writes, 2);
     final remote = await f.sync.invoke('webdavRead', s);
-    expect(remote['remote_ovb'], 'aGVsbG8=');
+    expect(remote.containsKey('remote_ovb'), false);
+    expect(await f.files[(remote['remote_file'] as Map)['id']]!.readAsBytes(), utf8.encode('hello'));
     expect(remote['head'], head);
     await expectLater(f.sync.invoke('webdavPublish', s, f.publish),
         matcherFor('sync.s3.changed'));
@@ -593,8 +773,12 @@ void main() {
       final r = worker ? (c.arguments as Map)['request'] as Map : jsonDecode(c.arguments as String) as Map;
       final type = r['type'] as String;
       commands.add(type);
+      if ((type == 'sync_apply' || type == 'sync_apply_prepared') && r['output_file'] is Map) {
+        await f.files[(r['output_file'] as Map)['id']]!.writeAsBytes(utf8.encode('hello'));
+      }
       final result = switch (type) {
-        'status' => {'unlocked': true, 'vault_lock_generation': 7},
+        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await f.agent(r.cast<String, dynamic>()),
+        'status' => {'unlocked': true, 'vault_lock_generation': f.gen},
         'app_settings_get' => {
             'settings': {awsS3Provider: config}
           },
@@ -610,7 +794,8 @@ void main() {
             'no_upload': false,
             'changed': false,
             'head': head,
-            'ovb': 'aGVsbG8='
+            'ovb_file': r['output_file'],
+            'ovb_bytes': 5,
           },
         'sync_acknowledge' => {'acknowledged': true},
         _ => throw StateError('Unexpected $type'),

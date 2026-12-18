@@ -1,5 +1,5 @@
 use crate::error::{CoreError, Result};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
@@ -87,6 +87,15 @@ pub fn aes_gcm_encrypt(key: &[u8; 32], nonce: &[u8; NONCE_LEN], aad: &[u8], plai
     cipher
         .encrypt(nonce, Payload { msg: plaintext, aad })
         .map_err(|_| CoreError::Auth)
+}
+
+/// The caller owns a zeroizing output buffer until encryption succeeds.
+pub(crate) fn aes_gcm_encrypt_in_place_detached(
+    key: &[u8; 32], nonce: &[u8; NONCE_LEN], aad: &[u8], plaintext: &mut [u8],
+) -> Result<[u8; 16]> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CoreError::format("bad aes key"))?;
+    cipher.encrypt_in_place_detached(Nonce::from_slice(nonce), aad, plaintext)
+        .map(Into::into).map_err(|_| CoreError::Auth)
 }
 
 pub fn aes_gcm_decrypt(key: &[u8; 32], nonce: &[u8; NONCE_LEN], aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {

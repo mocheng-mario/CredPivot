@@ -19,6 +19,12 @@ private func credpivot_agent_restart() -> Int32
 @_silgen_name("credpivot_agent_request_json")
 private func credpivot_agent_request_json(_ request: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("credpivot_vault_lock_generation")
+private func credpivot_vault_lock_generation() -> UInt64
+
+@_silgen_name("credpivot_agent_request_json_for_generation")
+private func credpivot_agent_request_json_for_generation(_ request: UnsafePointer<CChar>, _ generation: UInt64) -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("credpivot_string_free")
 private func credpivot_string_free(_ ptr: UnsafeMutablePointer<CChar>)
 
@@ -34,6 +40,53 @@ private func credpivot_webdav_concurrent_probe(_ first: Int32, _ second: Int32, 
 
 enum CredPivotRustFFI {
   static var matchesAppBuild: Bool { (credpivot_macos_debug_build() == 1) == AppDelegate.isDebugBuild }
+
+  private static let requestQueue = DispatchQueue(label: "credpivot.agent.requests", qos: .userInitiated)
+
+  static func perform<T>(_ work: @escaping () -> T, completion: @escaping (T) -> Void) {
+    // 保留提交顺序，尤其不能让取消先于尚未开始的恢复预览执行。
+    requestQueue.async {
+      let finished = DispatchSemaphore(value: 0)
+      let worker = Thread {
+        let value = autoreleasepool(invoking: work)
+        DispatchQueue.main.async {
+          // 先处理本次返回的切库/策略副作用，再启动下一项重计算，避免主线程反向等锁。
+          defer { finished.signal() }
+          completion(value)
+        }
+      }
+      // Rust block_on 在调用线程执行；Debug 解密/恢复不能使用 GCD 的小栈。
+      worker.name = "credpivot.agent.worker"
+      worker.qualityOfService = .userInitiated
+      worker.stackSize = 8 * 1024 * 1024
+      worker.start()
+      finished.wait()
+    }
+  }
+
+  static func perform<T>(_ work: @escaping () -> T) async -> T {
+    await withCheckedContinuation { continuation in
+      perform(work) { continuation.resume(returning: $0) }
+    }
+  }
+
+  static func submittedRequest(_ json: String) -> () -> String {
+    let data = json.data(using: .utf8)
+    let request = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+    guard let type = request?["type"] as? String,
+          ["vault_create", "vault_create_from_template", "vault_create_at", "unlock_password", "unlock_local"].contains(type) else {
+      return { credpivotAgentRequestJsonString(json) }
+    }
+    // Capture before enqueueing; reading a fresh status inside the worker would miss a prior lock.
+    let generation = credpivot_vault_lock_generation()
+    return {
+      json.withCString { request in
+        guard let out = credpivot_agent_request_json_for_generation(request, generation) else { return "" }
+        defer { credpivot_string_free(out) }
+        return String(cString: out)
+      }
+    }
+  }
 
   private static let webDAVLogQueue = DispatchQueue(label: "credpivot.webdav.log", qos: .utility)
   static func logWebDAVConcurrentProbe(_ first: Int, _ second: Int, _ firstMs: UInt64, _ secondMs: UInt64,

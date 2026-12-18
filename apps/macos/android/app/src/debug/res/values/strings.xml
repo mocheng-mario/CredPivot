@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CredPivot Debug</string>
+    <string name="autofill_service_label">CredPivot Debug 密码与验证码</string>
+</resources>

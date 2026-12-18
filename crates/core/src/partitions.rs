@@ -101,13 +101,21 @@ fn edges(conn: &Connection) -> Result<Vec<(String,String)>> {
             }
         }
     }
-    for row in rows(conn,"SELECT id,details_json FROM items",[])? {
-        let source = row["id"].as_str().ok_or_else(||error("invalid"))?;
-        let details: ItemDetails = serde_json::from_str(row["details_json"].as_str().unwrap_or("{}"))
-            .map_err(|_|error("invalid"))?;
-        for totp in details.linked_mfa_ids {
-            let target: Option<String> = conn.query_row("SELECT item_id FROM totp_credentials WHERE id=?1",[totp],|r|r.get(0)).optional()?;
-            if let Some(target)=target { result.push((source.into(),target)); }
+    // Keep the existing full ItemDetails validation, but do not collect every large
+    // details_json before checking one row. Sync validation also reaches this path.
+    {
+        let mut stmt = conn.prepare("SELECT id,details_json FROM items")?;
+        let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let mut cursor = stmt.query([])?;
+        while let Some(row) = cursor.next()? {
+            let row = crate::credential_management::row_value(row, &names)?;
+            let source = row["id"].as_str().ok_or_else(||error("invalid"))?;
+            let details: ItemDetails = serde_json::from_str(row["details_json"].as_str().unwrap_or("{}"))
+                .map_err(|_|error("invalid"))?;
+            for totp in details.linked_mfa_ids {
+                let target: Option<String> = conn.query_row("SELECT item_id FROM totp_credentials WHERE id=?1",[totp],|r|r.get(0)).optional()?;
+                if let Some(target)=target { result.push((source.into(),target)); }
+            }
         }
     }
     if crate::associations::table_ready(conn)? {

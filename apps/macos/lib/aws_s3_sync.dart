@@ -1,10 +1,12 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:credpivot_aws_s3/credpivot_aws_s3.dart';
 import 'package:flutter/services.dart';
 
 import 'agent_bridge.dart';
 import 'app_ui.dart' show tr;
+import 'sync_ciphertext.dart';
 import 'remote_lock.dart' show lockCanonical;
 
 const awsS3Provider = 'aws_s3';
@@ -169,7 +171,10 @@ final class AwsS3Sync {
     _active.add(s);
     try {
       final r = await action(s);
-      _check(g);
+      try { _check(g); } catch (_) {
+        if (r is Map) await SyncCiphertext.release(r['remote_file'], agent: agent);
+        rethrow;
+      }
       return r;
     } finally {
       _active.remove(s);
@@ -206,17 +211,22 @@ final class AwsS3Sync {
   }
 
   Future<Map<String, dynamic>> _readPair(
-      AwsS3VaultStore s, AwsS3Target t) async {
+      AwsS3VaultStore s, AwsS3Target t, {bool bootstrap = false}) async {
     final h = await s.readHead();
     if (h.isMissing) return {'empty': true, 'location': t.location};
-    // readSnapshot checks SHA and re-reads the original conditional version.
-    final blob = await s.readSnapshot(h);
-    return {
-      'location': t.location,
-      'head': jsonDecode(utf8.decode(h.bytes!)),
-      'etag': h.etag,
-      'remote_ovb': base64Encode(blob)
-    };
+    final file = await SyncCiphertext.create(empty: bootstrap, agent: agent);
+    try {
+      // Preserve SHA verification and the original conditional Head re-read.
+      await s.readSnapshot(h, writeSnapshot: file.writeChunk);
+      final checked = await SyncCiphertext.inspect(file.ticket, agent: agent);
+      return {
+        'location': t.location,
+        'head': jsonDecode(utf8.decode(h.bytes!)),
+        'etag': h.etag,
+        'remote_file': file.ticket,
+        'remote_bytes': checked.bytes,
+      };
+    } catch (_) { await file.dispose(); rethrow; }
   }
 
   Future<Map<String, dynamic>> _bootstrapRead(int g, Map args) async {
@@ -225,10 +235,11 @@ final class AwsS3Sync {
     if (d is! S3DraftCredentials || !d.valid)
       throw const S3SyncException(S3Failure.credentials);
     final before = await _newDevice(g);
-    final pair = await _use(g, t, (s) => _readPair(s, t), draft: d);
-    if (before != await _newDevice(g))
-      throw const S3SyncException(S3Failure.cancelled);
-    return pair;
+    final pair = await _use(g, t, (s) => _readPair(s, t, bootstrap: true), draft: d);
+    try {
+      if (before != await _newDevice(g)) throw const S3SyncException(S3Failure.cancelled);
+      return pair;
+    } catch (_) { await SyncCiphertext.release(pair['remote_file'], agent: agent); rethrow; }
   }
 
   Future<Map<String, dynamic>> _save(int g, Map args,
@@ -384,7 +395,9 @@ final class AwsS3Sync {
               lockCanonical(jsonDecode(utf8.decode(h.bytes!))) !=
                   lockCanonical(expected))
             throw const S3SyncException(S3Failure.conflict);
-          await store.protectPrevious(h, check);
+          final history = await SyncCiphertext.create(agent: agent);
+          try { await store.protectPrevious(h, check, snapshotFile: File(history.path), writeSnapshot: history.writeChunk); }
+          finally { await history.dispose(); }
           await check();
           final queries = await store.proofQueries(h.bytes!, archived: true);
           final verified = await agent({
@@ -463,16 +476,17 @@ final class AwsS3Sync {
             rethrow;
           }
         }
+        final file = args['ovb_file'] == null ? null : await SyncCiphertext.inspect(args['ovb_file'], agent: agent);
         final raw = args['ovb'];
-        if (raw is! String ||
-            raw.isEmpty ||
-            raw.length > ((AwsS3VaultStore.maxSnapshotBytes + 2) ~/ 3) * 4) {
-          throw const S3SyncException(S3Failure.tooLarge);
-        }
-        final Uint8List bytes;
-        try {
-          bytes = base64Decode(raw);
-        } on FormatException {
+        Uint8List? bytes;
+        if (file == null) {
+          if (raw is! String || raw.isEmpty ||
+              raw.length > ((AwsS3VaultStore.maxSnapshotBytes + 2) ~/ 3) * 4) {
+            throw const S3SyncException(S3Failure.tooLarge);
+          }
+          try { bytes = base64Decode(raw); }
+          on FormatException { throw const S3SyncException(S3Failure.invalidObject); }
+        } else if (raw != null) {
           throw const S3SyncException(S3Failure.invalidObject);
         }
         final h = await s.readHead();
@@ -487,6 +501,7 @@ final class AwsS3Sync {
             expected: h,
             preparedHead: encoded,
             encryptedSnapshot: bytes,
+            snapshotFile: file == null ? null : File(file.path),
             authorize: (_, __) => guard());
         return await confirm(verified);
       });

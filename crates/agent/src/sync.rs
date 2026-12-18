@@ -1,6 +1,6 @@
 use crate::{
     error::{AgentError, Result},
-    protocol::{AgentRequest, SyncConflictSide},
+    protocol::{AgentRequest, SyncCiphertextRef, SyncConflictSide},
     vault_session::VaultSession,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -15,6 +15,18 @@ mod s3_publish_tests;
 #[cfg(test)]
 #[path = "s3_bootstrap_tests.rs"]
 mod s3_bootstrap_tests;
+
+fn decode_input(vault:&VaultSession, text:Option<String>, file:Option<SyncCiphertextRef>)->Result<Option<Vec<u8>>>{
+    match (text,file){
+        (None,Some(file))=>crate::cloud_scratch::read_sync(vault,&file).map(Some),
+        (Some(text),None)=>{
+            if text.len()>sync::MAX_SYNC_BYTES*4/3+8{return Err(AgentError::Vault("sync.errors.responseTooLarge".into()));}
+            STANDARD.decode(text).map(Some).map_err(|_|AgentError::Vault("sync.errors.format".into()))
+        },
+        (None,None)=>Ok(None),
+        _=>Err(AgentError::Vault("sync.errors.format".into())),
+    }
+}
 
 fn make_backup(dir:&std::path::Path, vmk:&Zeroizing<[u8;32]>,
     observation:Option<&mut Option<crate::sync_backup_sample::BackupSample>>) -> Result<sync::LocalSyncBackup> {
@@ -122,8 +134,8 @@ pub(crate) fn handle(vault: &mut VaultSession, request: AgentRequest) -> Result<
 pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
     backup_sample: Option<&mut Option<crate::sync_backup_sample::BackupSample>>) -> Result<Value> {
     let (request, backup_only, ticket) = match request {
-        AgentRequest::SyncBackupForPlan {plan_id,host_name} => (AgentRequest::SyncApply {plan_id,host_name},true,None),
-        AgentRequest::SyncApplyPrepared {plan_id,host_name,backup_ticket} => (AgentRequest::SyncApply {plan_id,host_name},false,Some(backup_ticket)),
+        AgentRequest::SyncBackupForPlan {plan_id,host_name} => (AgentRequest::SyncApply {plan_id,host_name,output_file:None},true,None),
+        AgentRequest::SyncApplyPrepared {plan_id,host_name,backup_ticket,output_file} => (AgentRequest::SyncApply {plan_id,host_name,output_file},false,Some(backup_ticket)),
         other => (other,false,None),
     };
     let activate_new = matches!(&request, AgentRequest::SyncBootstrapActivate { .. });
@@ -139,12 +151,12 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
     };
     let request = match request {
         AgentRequest::SyncBootstrapCancel => { vault.bootstrap_plan = None; return Ok(json!({"cancelled":true})); },
-        AgentRequest::SyncBootstrapPrepare { location, head, remote_ovb, password } => {
+        AgentRequest::SyncBootstrapPrepare { location, head, remote_ovb, remote_file, password } => {
             vault.bootstrap_plan = None;
             if vault.vault_exists() || vault.unlocked { return Err(AgentError::Vault("sync.bootstrap.existing".into())); }
-            if remote_ovb.len() > sync::MAX_SYNC_BYTES * 4 / 3 + 8 { return Err(AgentError::Vault("sync.errors.responseTooLarge".into())); }
             let password = Zeroizing::new(password);
-            let bytes = STANDARD.decode(remote_ovb).map_err(|_|AgentError::Vault("sync.errors.format".into()))?;
+            let bytes = decode_input(vault,(!remote_ovb.is_empty()).then_some(remote_ovb),remote_file)?
+                .ok_or_else(||AgentError::Vault("sync.errors.format".into()))?;
             let plan = sync::bootstrap_prepare(&location,head,bytes,&password).map_err(vault_error)?;
             let preview = plan.preview(); vault.bootstrap_plan = Some(plan);
             return Ok(preview);
@@ -244,6 +256,7 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
             Ok(json!({"verified":verified}))
         }
         AgentRequest::SyncCancel => {
+            crate::cloud_scratch::clear_sync();
             vault.prepared_backup=None;
             vault.s3_receipt=None;
             vault.sync_plan = None;
@@ -415,17 +428,15 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
             };
             Ok(json!({"webdav":settings.webdav,"policy":policy,"pending_upload":pending_upload}))
         }
-        AgentRequest::SyncCheckCompatibility { location, head, remote_ovb, current } => {
+        AgentRequest::SyncCheckCompatibility { location, head, remote_ovb, remote_file, current } => {
             if compatibility_settings(vault)?.sync_location() != Some(location.as_str()) {
                 return Err(AgentError::Vault("sync.errors.configuration".into()));
             }
             let db = vault.db.as_ref().ok_or(AgentError::Locked)?;
             let vmk = vault.vmk.as_ref().ok_or(AgentError::Locked)?;
             compatibility_policy(&location)?;
-            if remote_ovb.len() > sync::MAX_SYNC_BYTES * 4 / 3 + 8 {
-                return Err(AgentError::Vault("sync.errors.responseTooLarge".into()));
-            }
-            let bytes = STANDARD.decode(remote_ovb).map_err(|_| AgentError::Vault("sync.errors.format".into()))?;
+            let bytes = decode_input(vault,(!remote_ovb.is_empty()).then_some(remote_ovb),remote_file)?
+                .ok_or_else(||AgentError::Vault("sync.errors.format".into()))?;
             let (remote, pending_matches_remote) = sync::check_compatibility(db.conn(), &location, &head, &bytes, vmk, current)
                 .map_err(vault_error)?;
             Ok(json!({
@@ -442,6 +453,7 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
             legacy_head,
             head,
             remote_ovb,
+            remote_file,
             strategy,
             remote_password,
         } => {
@@ -474,25 +486,16 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
                     } else if revision_channel.is_none() { sync::acknowledge_observed(db.conn(), &config, &location, head).map_err(vault_error)?; }
                 }
             }
-            let bytes = remote_ovb
-                .map(|s| {
-                    if s.len() > sync::MAX_SYNC_BYTES * 4 / 3 + 8 {
-                        return Err(AgentError::Vault("sync.errors.responseTooLarge".into()));
-                    }
-                    STANDARD
-                        .decode(s)
-                        .map_err(|_| AgentError::Vault("sync.errors.format".into()))
-                })
-                .transpose()?;
+            let bytes = decode_input(vault,remote_ovb,remote_file)?;
             let password = Zeroizing::new(remote_password);
             let idle_preview = crate::sync_idle::preview_version(vault, &location, version_token);
-            let mut plan = sync::prepare(
+            let mut plan = sync::prepare_owned(
                 db.conn(),
                 &config,
                 vault.vmk.as_ref().ok_or(AgentError::Locked)?,
                 &location,
                 head,
-                bytes.as_deref(),
+                bytes,
                 strategy.as_deref(),
                 &password,
             )
@@ -566,7 +569,7 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
                 .ok_or_else(|| AgentError::Vault("sync.conflict.passwordUnavailable".into()))?;
             Ok(json!({"password":secret}))
         }
-        AgentRequest::SyncApply { plan_id, host_name } => {
+        AgentRequest::SyncApply { plan_id, host_name, output_file } => {
             use crate::sync_backup_stage::{self as stage,Receipt};
             let split = backup_only || ticket.is_some();
             let before = split.then(||stage::stamp(vault,&plan_id,&host_name)).transpose()?;
@@ -612,8 +615,8 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
             // The first call verifies this full fingerprint. The second requires its unforgeable
             // matching native receipt and the same SQLite stamp; don't materialize the vault twice.
             let local_changed = if ticket.is_none() {
-                let current=sync::capture(db.conn()).map_err(|e|apply_error(e,"sync.errors.readLocal"))?;
-                sync::fingerprint(&current).map_err(vault_error)? != plan.local_fingerprint
+                sync::fingerprint_connection(db.conn()).map_err(|e|apply_error(e,"sync.errors.readLocal"))?
+                    != plan.local_fingerprint
             } else { false };
             let current_config =
                 credpivot_core::read_vault_json(&vault.vault_dir)
@@ -708,8 +711,21 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
             if backup.is_some() && backup_usage.is_none_or(|u| u.cleanup_pending) {
                 crate::diagnostics::warn("sync_apply", "local backup retention pending");
             }
-            let (head, archive) = plan.archive()
-                .map_err(|e| apply_error(e, "sync.errors.archive"))?;
+            let (head, archive) = if plan.no_upload && !switches {
+                (None,Vec::new())
+            } else {
+                let (head,archive)=plan.archive().map_err(|e| apply_error(e,"sync.errors.archive"))?;
+                (Some(head),archive)
+            };
+            let output_needed=!plan.no_upload;
+            let source_vault=vault.vault_dir.clone();
+            let archive_bytes=archive.len();
+            if output_needed {
+                if let Some(file)=&output_file { crate::cloud_scratch::write_sync(vault,file,&archive)?; }
+            }
+            // File output no longer needs its in-memory ciphertext during the local transaction.
+            // Vault switches still require the archive to construct their separate recovery target.
+            let archive=if output_needed && output_file.is_some() && !switches {drop(archive);Vec::new()} else {archive};
             if let Some(stamp)=&before {
                 if stage::stamp(vault,&plan_id,&host_name)?!=*stamp ||
                     !stage::saved_ok(&vault.vault_dir,backup.as_ref()) {return Err(stage::stale());}
@@ -740,7 +756,9 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
                             .execute("UPDATE ssh_keys SET is_default=1 WHERE id=?1", [selected])
                             .map_err(|_| AgentError::Vault("sync.errors.operation".into()))?;
                     }
-                    sync::store_applied(next_db.conn(), &plan, &head).map_err(vault_error)?;
+                    if plan.no_upload {sync::store_current(next_db.conn(),&plan)}
+                    else {sync::store_applied(next_db.conn(),&plan,head.as_ref().ok_or_else(|| AgentError::Vault("sync.errors.archive".into()))?)}
+                        .map_err(vault_error)?;
                     #[cfg(not(target_os = "android"))]
                     {
                         let current_db = vault.db.as_ref().ok_or(AgentError::Locked)?;
@@ -767,8 +785,12 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
                     // prepare 已验证将要采用的远端主密码，不能沿用旧保险库的验证时间。
                     vault.record_master_verification()?;
                 } else if changes {
-                    let apply = || sync::apply_plan_guarded(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head,versions)
-                        .map_err(|e| apply_error(e, "sync.errors.applyLocal"));
+                    let apply = || {
+                        let conn=vault.db.as_ref().ok_or(AgentError::Locked)?.conn();
+                        if plan.no_upload {sync::apply_current_guarded(conn,&plan,versions)}
+                        else {sync::apply_plan_guarded(conn,&plan,head.as_ref().ok_or_else(|| AgentError::Vault("sync.errors.archive".into()))?,versions)}
+                            .map_err(|e| apply_error(e,"sync.errors.applyLocal"))
+                    };
                     // 同库同步保留本机选钥记录，只有使用范围变化才使路由快照待刷新。
                     #[cfg(not(target_os = "android"))]
                     if git_ssh_rules_changed {
@@ -780,17 +802,18 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
                     apply()?;
                     local_applied = true;
                 } else {
-                    sync::store_pending_guarded(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan, &head,versions)
-                        .map_err(|e| apply_error(e, "sync.errors.applyLocal"))?;
+                    let conn=vault.db.as_ref().ok_or(AgentError::Locked)?.conn();
+                    if plan.no_upload {sync::store_current_guarded(conn,&plan,versions)}
+                    else {sync::store_pending_guarded(conn,&plan,head.as_ref().ok_or_else(|| AgentError::Vault("sync.errors.archive".into()))?,versions)}
+                        .map_err(|e| apply_error(e,"sync.errors.applyLocal"))?;
+                }
+                if switches && output_needed {
+                    if let Some(file)=&output_file { crate::cloud_scratch::rebind_sync(vault,file,&source_vault)?; }
                 }
                 if changes || switches {
                     vault.passkey_requests.clear();
                     vault.data_revision = Uuid::new_v4().to_string();
                     vault.sync_ssh_from_db()?;
-                }
-                if plan.no_upload {
-                    sync::store_current(vault.db.as_ref().ok_or(AgentError::Locked)?.conn(), &plan)
-                        .map_err(vault_error)?;
                 }
                 Ok(())
             })();
@@ -821,10 +844,11 @@ pub(crate) fn handle_observed(vault: &mut VaultSession, request: AgentRequest,
                         "git_identity_update_pending":git_identity_update_pending}),
                 )
             } else {
-                Ok(
-                    json!({"head":head,"ovb":STANDARD.encode(archive),"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"backup_kind":backup_kind,"vault_switched":switches,
-                        "git_identity_update_pending":git_identity_update_pending}),
-                )
+                let mut result=json!({"head":head,"changed":changes || switches,"backup_path":backup_path,"backup_usage":backup_usage,"backup_kind":backup_kind,"vault_switched":switches,
+                    "git_identity_update_pending":git_identity_update_pending});
+                if let Some(file)=output_file { result["ovb_file"]=json!(file); result["ovb_bytes"]=json!(archive_bytes); }
+                else { result["ovb"]=json!(STANDARD.encode(archive)); }
+                Ok(result)
             }
         }
         AgentRequest::SyncPublishAuthorize { location, head, drive_upload } => {
