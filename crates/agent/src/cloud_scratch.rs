@@ -30,7 +30,8 @@ pub(crate) fn finish(id:Uuid)->AgentResponse{
     if work.close().is_err(){return failed();}AgentResponse::ok(json!({"released":true}))
 }
 
-struct SyncFile { ticket: SyncCiphertextRef, vault: PathBuf, empty: bool, work: Work, identity: (u64, u64) }
+// Retain the original inode until ticket release, so unlink/recreation cannot reuse its identity.
+struct SyncFile { ticket: SyncCiphertextRef, vault: PathBuf, empty: bool, work: Work, identity: (u64, u64), _file: File }
 // A few attempts may overlap during cancellation/readback, but tickets cannot grow without bound.
 static SYNC_FILES: Mutex<Vec<SyncFile>> = Mutex::new(Vec::new());
 fn new_cloud_work(path:&std::path::Path)->std::io::Result<Work>{
@@ -81,7 +82,7 @@ pub(crate) async fn begin_sync(state: &Arc<AsyncMutex<IpcState>>, generation: Op
     let Ok((file, 0)) = open_ciphertext(&work.path().join("ciphertext"), true) else { return failed(); };
     let Ok(identity) = identity(&file) else { return failed(); };
     let answer=json!({"file":ticket,"path":work.path().join("ciphertext")});
-    leases.push(SyncFile {ticket,vault:path,empty,work,identity});
+    leases.push(SyncFile {ticket,vault:path,empty,work,identity,_file:file});
     AgentResponse::ok(answer)
 }
 pub(crate) fn end_sync(file: &SyncCiphertextRef) -> AgentResponse {
@@ -107,6 +108,22 @@ fn check_identity(file: &File, ticket: &SyncCiphertextRef, leases: &[SyncFile]) 
         .ok_or_else(sync_error)?;
     if identity(file)? != lease.identity { return Err(sync_error()); }
     Ok(())
+}
+
+pub(crate) fn read_chunk(vault: &VaultSession, ticket: &SyncCiphertextRef, offset: u64, length: usize, expected_bytes: u64) -> Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    if length == 0 || length > 64 * 1024 || expected_bytes > credpivot_core::sync::MAX_SYNC_BYTES as u64
+        || offset > expected_bytes || length as u64 > expected_bytes - offset { return Err(sync_error()); }
+    let leases = SYNC_FILES.lock().map_err(|_| sync_error())?;
+    let path = file_path(vault, ticket, &leases)?;
+    let (mut file, bytes) = open_ciphertext(&path, false)?;
+    check_identity(&file, ticket, &leases)?;
+    if bytes != expected_bytes { return Err(sync_error()); }
+    file.seek(SeekFrom::Start(offset)).map_err(|_| sync_error())?;
+    let mut block = vec![0; length];
+    file.read_exact(&mut block).map_err(|_| sync_error())?;
+    if file.metadata().map_err(|_| sync_error())?.len() != expected_bytes { return Err(sync_error()); }
+    Ok(block)
 }
 
 pub(crate) fn write_chunk(vault: &VaultSession, ticket: &SyncCiphertextRef, offset: u64, text: &str) -> Result<()> {
@@ -136,7 +153,8 @@ pub(crate) fn inspect_sync(vault: &VaultSession, ticket: &SyncCiphertextRef, met
     let path=file_path(vault,ticket,&leases)?;
     let (mut file,expected)=open_ciphertext(&path,metadata_only)?;
     check_identity(&file, ticket, &leases)?;
-    if metadata_only { return Ok(json!({"file":ticket,"path":path,"bytes":expected})); }
+    let (device, inode) = identity(&file)?;
+    if metadata_only { return Ok(json!({"file":ticket,"path":path,"bytes":expected,"device":device,"inode":inode})); }
     let mut hash=Sha256::new(); let mut bytes=0u64; let mut block=vec![0u8;64*1024];
     loop {
         let count=file.read(&mut block).map_err(|_|sync_error())?;
@@ -147,7 +165,7 @@ pub(crate) fn inspect_sync(vault: &VaultSession, ticket: &SyncCiphertextRef, met
         hash.update(&block[..count]);
     }
     if bytes!=expected { return Err(sync_error()); }
-    Ok(json!({"file":ticket,"path":path,"bytes":bytes,"sha256":hex::encode(hash.finalize())}))
+    Ok(json!({"file":ticket,"path":path,"bytes":bytes,"sha256":hex::encode(hash.finalize()),"device":device,"inode":inode}))
 }
 pub(crate) fn read_sync(vault: &VaultSession, ticket: &SyncCiphertextRef) -> Result<Vec<u8>> {
     let leases=SYNC_FILES.lock().map_err(|_|sync_error())?;
@@ -240,8 +258,9 @@ mod tests {
             let ticket = SyncCiphertextRef { id: Uuid::new_v4(), generation: crate::paths::read_vault_lock_generation() };
             let work = Work::new_cloud(&home, &vault.vault_dir).unwrap();
             let path = work.path().join("ciphertext");
-            let file_identity = identity(&File::open(&path).unwrap()).unwrap();
-            SYNC_FILES.lock().unwrap().push(SyncFile { ticket: ticket.clone(), vault: vault.vault_dir.clone(), empty: false, work, identity: file_identity });
+            let original_file = File::open(&path).unwrap();
+            let file_identity = identity(&original_file).unwrap();
+            SYNC_FILES.lock().unwrap().push(SyncFile { ticket: ticket.clone(), vault: vault.vault_dir.clone(), empty: false, work, identity: file_identity, _file: original_file });
             let external = home.join(format!("outside-{kind}"));
             let expected = if kind == "regular" { &b""[..] } else { &b"untouched external file"[..] };
             std::fs::write(&external, expected).unwrap();
@@ -269,6 +288,61 @@ mod tests {
     }
 
     #[test]
+    fn chunk_reads_bind_original_identity_and_reject_changed_sizes_and_sessions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        const CHILD: &str = "CREDPIVOT_TEST_SAFE_READ_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cloud_scratch::tests::chunk_reads_bind_original_identity_and_reject_changed_sizes_and_sessions", "--nocapture"])
+                .env(CHILD, home.path()).env("HOME", home.path()).env("CREDPIVOT_VAULT_DIR", home.path().join("vault"))
+                .status().unwrap(); assert!(result.success()); return;
+        }
+        let home = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let mut vault = VaultSession::new_at(home.join("vault"));
+        vault.create_vault("synthetic-safe-read-password", None).unwrap();
+        let ticket = SyncCiphertextRef { id: Uuid::new_v4(), generation: crate::paths::read_vault_lock_generation() };
+        let work = Work::new_cloud(&home, &vault.vault_dir).unwrap();
+        let path = work.path().join("ciphertext");
+        let file = File::open(&path).unwrap();
+        let identity = identity(&file).unwrap();
+        SYNC_FILES.lock().unwrap().push(SyncFile { ticket: ticket.clone(), vault: vault.vault_dir.clone(), empty: false, work, identity, _file: file });
+        let payload = b"OVB1synthetic-upload-ciphertext";
+        write_sync(&vault, &ticket, payload).unwrap();
+        let size = payload.len() as u64;
+        assert_eq!(read_chunk(&vault, &ticket, 0, 4, size).unwrap(), &payload[..4]);
+        assert_eq!(read_chunk(&vault, &ticket, 4, payload.len()-4, size).unwrap(), &payload[4..]);
+        assert!(read_chunk(&vault, &ticket, 0, 65537, 65537).is_err());
+        assert!(read_chunk(&vault, &ticket, size+1, 1, size).is_err());
+        assert!(read_chunk(&vault, &ticket, 0, 4, size+1).is_err());
+        let wrong = SyncCiphertextRef { id: ticket.id, generation: ticket.generation+1 };
+        assert!(read_chunk(&vault, &wrong, 0, 4, size).is_err());
+        // Replace the pathname after inspection; never return bytes from any replacement.
+        for kind in ["symlink", "hardlink", "regular"] {
+            let original = path.with_extension("original");
+            std::fs::rename(&path, &original).unwrap();
+            let external = home.join(format!("outside-read-{kind}"));
+            let sentinel = vec![b'x'; payload.len()];
+            std::fs::write(&external, &sentinel).unwrap();
+            std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o600)).unwrap();
+            match kind {
+                "symlink" => symlink(&external, &path).unwrap(),
+                "hardlink" => std::fs::hard_link(&external, &path).unwrap(),
+                _ => std::fs::rename(&external, &path).unwrap(),
+            }
+            assert!(read_chunk(&vault, &ticket, 0, 4, size).is_err());
+            assert_eq!(std::fs::read(if kind == "regular" { &path } else { &external }).unwrap(), sentinel);
+            if kind == "regular" { std::fs::rename(&path, &external).unwrap(); } else { std::fs::remove_file(&path).unwrap(); }
+            std::fs::rename(&original, &path).unwrap();
+        }
+        std::fs::write(&path, b"OVB1").unwrap();
+        assert!(read_chunk(&vault, &ticket, 0, 4, size).is_err());
+        vault.lock();
+        assert!(read_chunk(&vault, &ticket, 0, 4, size).is_err());
+        assert!(SYNC_FILES.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn sync_tickets_reject_other_sessions_paths_and_rewrites_and_release_on_lock() {
         const CHILD:&str="CREDPIVOT_TEST_SYNC_TICKETS_HOME";
         if std::env::var_os(CHILD).is_none() {
@@ -287,7 +361,7 @@ mod tests {
         let path=work.path().join("ciphertext");
         let original = File::open(&path).unwrap();
         let file_identity = identity(&original).unwrap();
-        SYNC_FILES.lock().unwrap().push(SyncFile{ticket:ticket.clone(),vault:vault.vault_dir.clone(),empty:false,work,identity:file_identity});
+        SYNC_FILES.lock().unwrap().push(SyncFile{ticket:ticket.clone(),vault:vault.vault_dir.clone(),empty:false,work,identity:file_identity,_file:original});
         assert_eq!(inspect_sync(&vault,&ticket,true).unwrap()["bytes"],0);
         assert!(inspect_sync(&vault,&ticket,false).is_err());
         assert!(serde_json::from_value::<SyncCiphertextRef>(json!({"id":ticket.id,"generation":ticket.generation,"path":path})).is_err());

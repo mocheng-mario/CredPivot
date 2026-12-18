@@ -43,13 +43,14 @@ final class CloudReply {
 // No producer runs before HTTP subscribes. Cleanup also closes a paused file reader.
 final class _CloudFileRequest extends http.BaseRequest with http.Abortable {
   _CloudFileRequest(super.method, super.url, this.file, this.abortTrigger, this.check);
-  final File file;
+  final SyncCiphertext file;
   final void Function() check;
   @override
   final Future<void> abortTrigger;
   StreamIterator<List<int>>? _reader;
   Future<void>? _closing;
   bool _closed = false;
+  bool verified = false;
 
   @override
   http.ByteStream finalize() {
@@ -60,7 +61,7 @@ final class _CloudFileRequest extends http.BaseRequest with http.Abortable {
   Stream<List<int>> _body() async* {
     if (_closed) throw http.RequestAbortedException(url);
     check();
-    final reader = _reader = StreamIterator(file.openRead(0, contentLength));
+    final reader = _reader = StreamIterator(file.openRead());
     try {
       while (await reader.moveNext()) {
         if (_closed) throw http.RequestAbortedException(url);
@@ -68,6 +69,7 @@ final class _CloudFileRequest extends http.BaseRequest with http.Abortable {
         yield reader.current;
       }
       check();
+      verified = true;
     } finally { await close(); }
   }
 
@@ -117,7 +119,7 @@ class CloudWire {
       if (bodyFile != null && body != null) cloudFail('integrity');
       final http.BaseRequest r = bodyFile == null
           ? http.AbortableRequest(method, uri, abortTrigger: abort.future)
-          : (fileRequest = _CloudFileRequest(method, uri, File(bodyFile.path), abort.future, () {
+          : (fileRequest = _CloudFileRequest(method, uri, bodyFile, abort.future, () {
               if (abort.isCompleted || closed) cloudFail('cancelled');
             }));
       r.followRedirects = false;
@@ -126,14 +128,16 @@ class CloudWire {
       if (body != null) (r as http.Request).bodyBytes = body;
       int? fileLength;
       if (bodyFile != null) {
-        fileLength = await File(bodyFile.path).length();
-        if (fileLength == 0 || fileLength > maxCloudBlob) cloudFail('size');
+        fileLength = bodyFile.bytes;
+        if (fileLength == null || fileLength == 0 || fileLength > maxCloudBlob || bodyFile.sha256Hex == null) cloudFail('size');
         r.contentLength = fileLength;
       }
       if (guard != null) await guard();
       if (abort.isCompleted || closed) cloudFail('cancelled');
       sent = true;
       final response = await client.send(r);
+      if (bodyFile != null && response.statusCode >= 200 && response.statusCode < 300 &&
+          fileRequest?.verified != true) cloudFail('integrity');
       final ceiling = response.statusCode >= 200 && response.statusCode < 300
           ? limit
           : maxCloudHead;
@@ -421,7 +425,8 @@ final class DropboxStore implements RevisionStore {
       Future<void> Function() guard, {SyncCiphertext? bodyFile}) async {
     if (expected != null && !revision(expected)) cloudFail('integrity');
     if (bodyFile != null && (bytes.isNotEmpty || !key.endsWith('.ovb'))) cloudFail('integrity');
-    final size = bodyFile == null ? bytes.length : await File(bodyFile.path).length();
+    final size = bodyFile == null ? bytes.length : bodyFile.bytes;
+    if (size == null || size <= 0 || size > maxCloudBlob) cloudFail('size');
     final p = name(key);
     final r = await wire.req(
         'POST', Uri.https('content.dropboxapi.com', '/2/files/upload'),

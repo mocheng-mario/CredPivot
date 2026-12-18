@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:credpivot_aws_s3/credpivot_aws_s3.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +9,11 @@ import 'sync_ciphertext.dart';
 import 'remote_lock.dart' show lockCanonical;
 
 const awsS3Provider = 'aws_s3';
+S3SnapshotSource _snapshotSource(SyncCiphertext file) {
+  final bytes = file.bytes, hash = file.sha256Hex;
+  if (bytes == null || hash == null) throw const S3SyncException(S3Failure.invalidObject);
+  return S3SnapshotSource(bytes: bytes, sha256Hex: hash, openRead: file.openRead);
+}
 typedef S3Agent = Future<Map<String, dynamic>> Function(
     Map<String, dynamic> request);
 typedef S3Device = Future<String?> Function(
@@ -396,7 +400,8 @@ final class AwsS3Sync {
                   lockCanonical(expected))
             throw const S3SyncException(S3Failure.conflict);
           final history = await SyncCiphertext.create(agent: agent);
-          try { await store.protectPrevious(h, check, snapshotFile: File(history.path), writeSnapshot: history.writeChunk); }
+          try { await store.protectPrevious(h, check, writeSnapshot: history.writeChunk,
+            snapshotSource: () async => _snapshotSource(await SyncCiphertext.inspect(history.ticket, agent: agent))); }
           finally { await history.dispose(); }
           await check();
           final queries = await store.proofQueries(h.bytes!, archived: true);
@@ -501,7 +506,7 @@ final class AwsS3Sync {
             expected: h,
             preparedHead: encoded,
             encryptedSnapshot: bytes,
-            snapshotFile: file == null ? null : File(file.path),
+            snapshotFile: file == null ? null : _snapshotSource(file),
             authorize: (_, __) => guard());
         return await confirm(verified);
       });

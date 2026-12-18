@@ -118,6 +118,7 @@ pub enum AgentRequest {
     },
     SyncCiphertextBegin { #[serde(default)] generation: Option<u64>, #[serde(default)] empty: bool },
     SyncCiphertextInspect { file: SyncCiphertextRef, #[serde(default)] metadata_only: bool },
+    SyncCiphertextRead { file: SyncCiphertextRef, offset: u64, length: usize, expected_bytes: u64 },
     SyncCiphertextWrite { file: SyncCiphertextRef, offset: u64, bytes: String },
     SyncCiphertextEnd { file: SyncCiphertextRef },
     CloudStageBegin { id: uuid::Uuid, generation: u64, #[serde(default)] empty: bool },
@@ -532,7 +533,7 @@ pub enum AgentRequest {
 impl AgentRequest {
     pub(crate) fn is_read_only_vault_check(&self) -> bool {
         self.is_sync_compatibility_request() || matches!(self, Self::SyncCiphertextBegin { .. } | Self::SyncCiphertextInspect { .. }
-            | Self::SyncCiphertextWrite { .. } | Self::CloudStageBegin { .. }
+            | Self::SyncCiphertextRead { .. } | Self::SyncCiphertextWrite { .. } | Self::CloudStageBegin { .. }
             | Self::SyncUnchanged { .. } | Self::DiagnosticGoogleDriveAuth { .. } | Self::RestorePointsList | Self::RestorePointVerify { .. }
             | Self::VaultRehearseOvb { .. } | Self::AppPasskey { validate_only: true, complete: false, .. })
     }
@@ -548,7 +549,7 @@ impl AgentRequest {
         #[cfg(not(target_os = "android"))]
         if self.is_ssh_auth_log() { return true; }
         matches!(self, Self::VaultRehearseOvb { .. } | Self::SyncS3Verify { .. } | Self::SyncSessionWork { .. }
-            | Self::SyncCiphertextBegin { .. } | Self::SyncCiphertextInspect { .. } | Self::SyncCiphertextWrite { .. } | Self::SyncCiphertextEnd { .. }
+            | Self::SyncCiphertextBegin { .. } | Self::SyncCiphertextInspect { .. } | Self::SyncCiphertextRead { .. } | Self::SyncCiphertextWrite { .. } | Self::SyncCiphertextEnd { .. }
             | Self::Ping | Self::Status | Self::SyncStatus | Self::SyncUnchanged {..} | Self::AppSettingsGet
             | Self::AppOperation { .. } | Self::BrowserMfaPending { .. } | Self::PasskeyRequestsPending { .. }
             | Self::SshAuthorizationsPending | Self::TerminalConnectPending)
@@ -574,6 +575,7 @@ impl AgentRequest {
             Self::SyncCheckCompatibility { .. } => "sync_check_compatibility",
             Self::SyncCiphertextBegin {..} => "sync_ciphertext_begin",
             Self::SyncCiphertextInspect {..} => "sync_ciphertext_inspect",
+            Self::SyncCiphertextRead {..} => "sync_ciphertext_read",
             Self::SyncCiphertextWrite {..} => "sync_ciphertext_write",
             Self::SyncCiphertextEnd {..} => "sync_ciphertext_end",
             Self::CloudStageBegin {..} => "cloud_stage_begin",

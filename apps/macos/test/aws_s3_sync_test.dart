@@ -58,7 +58,7 @@ class TrackedUploadFile extends Fake implements File {
         final data = payload.sublist(start ?? 0, end ?? payload.length);
         final middle = data.length ~/ 2;
         controller.add(data.sublist(0, middle));
-        if (failUploadRead && opened == 2) {
+        if (failUploadRead) {
           controller.addError(const FileSystemException('synthetic read failure'));
         } else {
           controller.add(data.sublist(middle));
@@ -130,6 +130,11 @@ class Fixture {
         try { expect(await output.length(), req['offset']); await output.writeFrom(base64Decode(req['bytes'] as String)); }
         finally { await output.close(); }
         return {'written': true};
+      case 'sync_ciphertext_read':
+        final data = await files[(req['file'] as Map)['id']]!.readAsBytes();
+        final offset = req['offset'] as int, length = req['length'] as int;
+        expect(data.length, req['expected_bytes']); expect(length, lessThanOrEqualTo(64 * 1024));
+        return {'bytes': base64Encode(data.sublist(offset, offset + length))};
       case 'sync_ciphertext_inspect':
         final file = files[(req['file'] as Map)['id']]!;
         final data = await file.readAsBytes();
@@ -252,8 +257,60 @@ class Fixture {
       };
 }
 
+S3SnapshotSource uploadSource(File file, List<int> payload) => S3SnapshotSource(
+    bytes: payload.length, sha256Hex: sha256.convert(payload).toString(), openRead: file.openRead);
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('S3 upload rejects bytes different from verified source before publishing Head', () async {
+    final fixture=Fixture(), payload=utf8.encode('OVB1 verified snapshot'), changed=List<int>.from(payload)..[0]^=1;
+    final store=AwsS3VaultStore(target:target,credentials:()async=>const AWSCredentials('SYNTHETICACCESS','fixture-secret'),client:MockClient(fixture.httpRequest));
+    try {
+      final prepared=Uint8List.fromList(utf8.encode(jsonEncode({...head,'sha256':sha256.convert(payload).toString()})));
+      await expectLater(store.publishPrepared(expected:await store.readHead(),preparedHead:prepared,
+        snapshotFile:S3SnapshotSource(bytes:payload.length,sha256Hex:sha256.convert(payload).toString(),openRead:()=>Stream.value(changed)),
+        authorize:(_,__)async{}),throwsA(isA<S3SyncException>().having((e)=>e.code,'code',S3Failure.invalidObject)));
+      expect(fixture.objects.containsKey('head.json'),false);
+    } finally { store.close(); }
+  });
+  test('S3 successful corrupt snapshot PUT is read back before Head publication', () async {
+    final fixture=Fixture(), payload=utf8.encode('OVB1 verified S3 snapshot');
+    final store=AwsS3VaultStore(target:target,credentials:()async=>const AWSCredentials('SYNTHETICACCESS','fixture-secret'),
+      client:MockClient((request)async{
+        final reply=await fixture.httpRequest(request);
+        if(request.method=='PUT' && request.url.path.endsWith('.ovb') && reply.statusCode==200){
+          final key=fixture.objects.keys.singleWhere((key)=>key.endsWith('.ovb'));
+          final changed=List<int>.from(fixture.objects[key]!);changed[0]^=1;fixture.objects[key]=changed;
+        }
+        return reply;
+      }));
+    try {
+      final prepared=Uint8List.fromList(utf8.encode(jsonEncode({...head,'sha256':sha256.convert(payload).toString()})));
+      await expectLater(store.publishPrepared(expected:await store.readHead(),preparedHead:prepared,
+        encryptedSnapshot:Uint8List.fromList(payload),authorize:(_,__)async{}),
+        throwsA(isA<S3SyncException>().having((e)=>e.code,'code',S3Failure.invalidObject)));
+      expect(fixture.objects.containsKey('head.json'),false);
+    } finally { store.close(); }
+  });
+  test('S3 corrupted protected snapshot cannot publish its history Head', () async {
+    final fixture=Fixture()..seedBackup();
+    final store=AwsS3VaultStore(target:target,credentials:()async=>const AWSCredentials('SYNTHETICACCESS','fixture-secret'),
+      client:MockClient((request)async{
+        final reply=await fixture.httpRequest(request);
+        if(request.method=='PUT' && request.url.path.endsWith('/snapshot.ovb') && reply.statusCode==200){
+          final key=fixture.objects.keys.singleWhere((key)=>key.startsWith('history/') && key.endsWith('.ovb'));
+          final changed=List<int>.from(fixture.objects[key]!);changed[0]^=1;fixture.objects[key]=changed;
+        }
+        return reply;
+      }));
+    try {
+      final old=await store.readHead();
+      await expectLater(store.protectPrevious(old,()async{}),
+        throwsA(isA<S3SyncException>().having((e)=>e.code,'code',S3Failure.invalidObject)));
+      expect(fixture.objects['head.json'],utf8.encode(jsonEncode(head)));
+      expect(fixture.objects.keys.where((key)=>key.startsWith('history/') && key.endsWith('/head.json')),isEmpty);
+    } finally { store.close(); }
+  });
   for (final mode in ['unread failure', 'midstream failure', 'body read failure', 'paused cancellation', 'paused timeout']) {
     test('file upload releases its reader after $mode without publishing head', () async {
       // 普通 MockClient 会先读完整个 body；这里特意不消费或停在第一块，验证失败出口。
@@ -291,18 +348,18 @@ void main() {
         final expected = await store.readHead();
         final prepared = Uint8List.fromList(utf8.encode(jsonEncode({...head, 'sha256': sha256.convert(payload).toString()})));
         final result = expectLater(store.publishPrepared(expected: expected, preparedHead: prepared,
-            snapshotFile: source, authorize: (_, __) async {}).timeout(const Duration(seconds: 2)),
+            snapshotFile: uploadSource(source, payload), authorize: (_, __) async {}).timeout(const Duration(seconds: 2)),
             throwsA(isA<S3SyncException>().having((e) => e.code, 'code',
                 mode == 'paused cancellation' ? S3Failure.cancelled : S3Failure.writeUnconfirmed)));
         await entered.future.timeout(const Duration(seconds: 2));
         if (mode == 'paused cancellation') store.cancel();
         await result;
-        expect(source.opened, mode == 'unread failure' ? 1 : 2,
-            reason: 'First read is signing; upload must not open until consumed.');
+        expect(source.opened, mode == 'unread failure' ? 0 : 1,
+            reason: 'Signing uses verified metadata; upload opens only after body subscription.');
         expect(source.released, source.opened, reason: 'No reader may survive the request.');
         if (abandonedBody != null) {
           await expectLater(abandonedBody!.drain<void>(), throwsA(isA<http.RequestAbortedException>()));
-          expect(source.opened, 1, reason: 'A late consumer cannot reopen a retired request.');
+          expect(source.opened, 0, reason: 'A late consumer cannot reopen a retired request.');
         }
         expect(f.objects.containsKey('head.json'), isFalse);
       } finally {
@@ -339,7 +396,7 @@ void main() {
       final source = await File('${dir.path}/upload.ovb').writeAsBytes(payload);
       final prepared = Uint8List.fromList(utf8.encode(jsonEncode({...head, 'sha256': sha256.convert(payload).toString()})));
       final published = await store.publishPrepared(expected: await store.readHead(),
-          preparedHead: prepared, snapshotFile: source, authorize: (_, __) async {});
+          preparedHead: prepared, snapshotFile: uploadSource(source, payload), authorize: (_, __) async {});
       S3SnapshotWriter writer(File file) => (offset, chunk) async {
         final output = await file.open(mode: FileMode.append);
         try { expect(await output.length(), offset); await output.writeFrom(chunk); }
@@ -349,7 +406,7 @@ void main() {
       expect(await store.readSnapshot(published, writeSnapshot: writer(download)), isEmpty);
       expect(await download.readAsBytes(), payload);
       final history = await File('${dir.path}/history.ovb').create();
-      await store.protectPrevious(published, () async {}, snapshotFile: history, writeSnapshot: writer(history));
+      await store.protectPrevious(published, () async {}, snapshotSource: () async => uploadSource(history, payload), writeSnapshot: writer(history));
       expect(f.objects['history/protected/v1/${'ab' * 32}/snapshot.ovb'], payload);
       f.objects[head['snapshot'] as String] = utf8.encode('OVB1 corrupt');
       final corrupt = await File('${dir.path}/corrupt.ovb').create();
@@ -466,6 +523,7 @@ void main() {
           break;
         case 'sync_ciphertext_begin':
         case 'sync_ciphertext_inspect':
+        case 'sync_ciphertext_read':
         case 'sync_ciphertext_write':
         case 'sync_ciphertext_end':
           reply = await f.agent(r.cast<String, dynamic>());
@@ -777,7 +835,7 @@ void main() {
         await f.files[(r['output_file'] as Map)['id']]!.writeAsBytes(utf8.encode('hello'));
       }
       final result = switch (type) {
-        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await f.agent(r.cast<String, dynamic>()),
+        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_read' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await f.agent(r.cast<String, dynamic>()),
         'status' => {'unlocked': true, 'vault_lock_generation': f.gen},
         'app_settings_get' => {
             'settings': {awsS3Provider: config}

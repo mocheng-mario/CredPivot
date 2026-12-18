@@ -1,26 +1,42 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:aws_common/aws_common.dart' show AWSCredentials, AWSHttpMethod;
-import 'package:crypto/crypto.dart' show sha256;
+import 'package:crypto/crypto.dart' show Digest, sha256;
 import 'package:http/http.dart' as http;
 
 import 'sign_s3_headers.dart';
 
 typedef S3SnapshotWriter = Future<void> Function(int offset, List<int> bytes);
 
+/// Metadata and a bounded reader supplied by the owner of the verified ciphertext.
+final class S3SnapshotSource {
+  const S3SnapshotSource({required this.bytes, required this.sha256Hex, required this.openRead});
+  final int bytes;
+  final String sha256Hex;
+  final Stream<List<int>> Function() openRead;
+}
+
+final class _S3DigestSink implements Sink<Digest> {
+  String? value;
+  @override
+  void add(Digest digest) { value = digest.toString(); }
+  @override
+  void close() {}
+}
+
 // Keep the file lazy until HTTP subscribes, and cancel it independently of socket cleanup.
 final class _S3FileRequest extends http.BaseRequest with http.Abortable {
   _S3FileRequest(super.method, super.url, this.file, this.abortTrigger, this.check);
-  final File file;
+  final S3SnapshotSource file;
   final void Function() check;
   @override
   final Future<void> abortTrigger;
   StreamIterator<List<int>>? _reader;
   Future<void>? _closing;
   bool _closed = false;
+  bool verified = false;
 
   @override
   http.ByteStream finalize() {
@@ -31,15 +47,22 @@ final class _S3FileRequest extends http.BaseRequest with http.Abortable {
   Stream<List<int>> _body() async* {
     if (_closed) throw http.RequestAbortedException(url);
     check();
-    final reader = _reader = StreamIterator(file.openRead(0, contentLength));
+    final reader = _reader = StreamIterator(file.openRead());
+    final digest = _S3DigestSink(), hash = sha256.startChunkedConversion(digest);
+    var bytes = 0, hashClosed = false;
     try {
       while (await reader.moveNext()) {
         if (_closed) throw http.RequestAbortedException(url);
         check();
-        yield reader.current;
+        final chunk = reader.current;
+        if (chunk.length > file.bytes - bytes) _fail(S3Failure.invalidObject);
+        hash.add(chunk); bytes += chunk.length;
+        yield chunk;
       }
-      check();
-    } finally { await close(); }
+      hash.close(); hashClosed = true;
+      if (bytes != file.bytes || digest.value != file.sha256Hex) _fail(S3Failure.invalidObject);
+      check(); verified = true;
+    } finally { if (!hashClosed) hash.close(); await close(); }
   }
 
   Future<void> close() {
@@ -237,7 +260,7 @@ final class AwsS3VaultStore {
     int limit, {
     Map<String, String> headers = const {},
     Uint8List? body,
-    File? bodyFile,
+    S3SnapshotSource? bodyFile,
     String? expectedBodyHash,
     S3SnapshotWriter? writeSnapshot,
     bool digest = false,
@@ -283,14 +306,12 @@ final class AwsS3VaultStore {
       String? fileHash;
       int? fileBytes;
       if (bodyFile != null) {
-        fileBytes = await bodyFile.length();
-        if (fileBytes == 0 || fileBytes > maxSnapshotBytes) _fail(S3Failure.tooLarge);
-        fileHash = (await sha256.bind(bodyFile.openRead(0, fileBytes).map((chunk) {
-          check(); return chunk;
-        })).first).toString();
-        if (await bodyFile.length() != fileBytes ||
-            (expectedBodyHash != null && fileHash != expectedBodyHash)) _fail(S3Failure.invalidObject);
-        check();
+        fileBytes = bodyFile.bytes;
+        fileHash = bodyFile.sha256Hex;
+        if (fileBytes <= 0 || fileBytes > maxSnapshotBytes) _fail(S3Failure.tooLarge);
+        if (!_digest.hasMatch(fileHash) || (expectedBodyHash != null && fileHash != expectedBodyHash)) {
+          _fail(S3Failure.invalidObject);
+        }
       }
       final signed = await signS3Headers(
         credentials: credentials,
@@ -321,6 +342,7 @@ final class AwsS3VaultStore {
       }
       sent = true;
       final res = await _client.send(req);
+      if (bodyFile != null && res.statusCode == 200 && fileRequest?.verified != true) _fail(S3Failure.invalidObject);
       check();
       final ceiling = res.statusCode == 200 ? limit : _errorBytes;
       if ((res.contentLength ?? 0) > ceiling) _fail(S3Failure.tooLarge);
@@ -441,15 +463,16 @@ final class AwsS3VaultStore {
   Future<void> protectPrevious(
     S3HeadObservation old,
     Future<void> Function() guard, {
-    File? snapshotFile,
+    Future<S3SnapshotSource> Function()? snapshotSource,
     S3SnapshotWriter? writeSnapshot,
   }) async {
-    if ((snapshotFile == null) != (writeSnapshot == null)) _fail(S3Failure.invalidObject);
+    if ((snapshotSource == null) != (writeSnapshot == null)) _fail(S3Failure.invalidObject);
     if (old._store != _identity || old.isMissing)
       _fail(S3Failure.invalidObject);
     final prefix = _archivePrefix(old.bytes!), epoch = _epoch;
     final ref = _reference(old.bytes!);
     final bytes = await readSnapshot(old, writeSnapshot: writeSnapshot);
+    final snapshotFile = await snapshotSource?.call();
     for (final part in [
       (key: '$prefix/snapshot.ovb', bytes: bytes, file: snapshotFile, hash: ref.hash),
       (key: '$prefix/head.json', bytes: old.bytes!, file: null, hash: sha256.convert(old.bytes!).toString()),
@@ -487,6 +510,8 @@ final class AwsS3VaultStore {
           if (!await existing()) _fail(S3Failure.conflict);
         } else if (r.status != 200) {
           _httpFailure(r, writing: true);
+        } else if (!await existing()) {
+          _fail(S3Failure.writeUnconfirmed);
         }
       } on S3SyncException catch (e) {
         if (e.code == S3Failure.writeUnconfirmed) {
@@ -527,7 +552,7 @@ final class AwsS3VaultStore {
     required S3HeadObservation expected,
     required Uint8List preparedHead,
     Uint8List? encryptedSnapshot,
-    File? snapshotFile,
+    S3SnapshotSource? snapshotFile,
     required S3PublishGuard authorize,
   }) async {
     final epoch = _epoch;
@@ -555,13 +580,11 @@ final class AwsS3VaultStore {
       expectedBodyHash: ref.hash,
       beforeSend: () => authorize(expected, head),
     );
-    if (snap.status == 412) {
-      // A previous attempt may have created the immutable snapshot. Read and
-      // validate the exact content before continuing; never PUT it unconditionally.
-      await _verifiedSnapshot(epoch, ref, digestOnly: true);
-    } else if (snap.status != 200) {
+    if (snap.status != 200 && snap.status != 412) {
       _httpFailure(snap, writing: true);
     }
+    // Even a successful PUT must be read back before publishing the control object.
+    await _verifiedSnapshot(epoch, ref, digestOnly: true);
     final result = await _request(
       epoch,
       true,

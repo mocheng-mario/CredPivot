@@ -2525,7 +2525,7 @@ async fn handle_request_inner(
         }
         // The only supported entry is the direct in-process App request, never a socket or a wrapped request.
         AgentRequest::CloudStageBegin{..}|AgentRequest::CloudStageEnd{..}
-        |AgentRequest::SyncCiphertextBegin{..}|AgentRequest::SyncCiphertextInspect{..}|AgentRequest::SyncCiphertextWrite{..}|AgentRequest::SyncCiphertextEnd{..}
+        |AgentRequest::SyncCiphertextBegin{..}|AgentRequest::SyncCiphertextInspect{..}|AgentRequest::SyncCiphertextRead{..}|AgentRequest::SyncCiphertextWrite{..}|AgentRequest::SyncCiphertextEnd{..}
             =>AgentResponse::err("forbidden","App-only private staging"),
         AgentRequest::SyncS3Verify { .. } => AgentResponse::err("forbidden", "App-only verification"),
         AgentRequest::VaultRehearseOvb { .. } => AgentResponse::err("forbidden", "App-only rehearsal"),

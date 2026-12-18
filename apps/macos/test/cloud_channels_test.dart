@@ -35,7 +35,7 @@ final class DropFixture {
   final requests = <http.Request>[];
   int epoch = 0;
   String account = 'dbid:synthetic-owner';
-  bool denied = false, drop = false;
+  bool denied = false, drop = false, corruptSnapshot = false;
   Future<void> Function()? pause;
   Future<http.Response> run(http.Request r) async {
     requests.add(r);
@@ -81,7 +81,8 @@ final class DropFixture {
           'upload_session_id': 'fixture'
         }
       }, 409);
-    bodies[k] = r.bodyBytes;
+    bodies[k] = Uint8List.fromList(r.bodyBytes);
+    if (corruptSnapshot && k.endsWith('.ovb')) bodies[k]![0] ^= 1;
     versions[k] = (++epoch).toRadixString(16).padLeft(12, '0');
     if (drop) {
       drop = false;
@@ -122,6 +123,11 @@ final class CipherFixture {
         await output.writeFrom(base64Decode(q['bytes'] as String));
       } finally { await output.close(); }
       return {'written': true};
+    }
+    if (q['type'] == 'sync_ciphertext_read') {
+      final data = await files[id]!.readAsBytes(), offset = q['offset'] as int, length = q['length'] as int;
+      expect(data.length, q['expected_bytes']); expect(length, lessThanOrEqualTo(64 * 1024));
+      return {'bytes': base64Encode(data.sublist(offset, offset + length))};
     }
     if (q['type'] == 'sync_ciphertext_inspect') {
       final b = await files[id]!.readAsBytes();
@@ -265,12 +271,77 @@ final class GraphFixture {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('upload reads bounded ticket chunks and validates the original digest', () async {
+    final fixture = CipherFixture(), calls = <Map<String,dynamic>>[];
+    Future<Map<String,dynamic>> agent(Map<String,dynamic> q) async { calls.add(q); return fixture.agent(q); }
+    final file = await SyncCiphertext.create(agent: agent);
+    final payload = [79,86,66,49,...List.generate(150000, (i) => i % 251)];
+    await fixture.files[file.ticket['id']]!.writeAsBytes(payload);
+    final checked = await SyncCiphertext.inspect(file.ticket, agent: agent);
+    try {
+      final actual = await checked.openRead().fold<List<int>>([], (all, chunk) => all..addAll(chunk));
+      expect(actual, payload);
+      final reads = calls.where((q) => q['type']=='sync_ciphertext_read').toList();
+      expect(reads.length, 3);
+      expect(reads.map((q) => q['offset']), [0,65536,131072]);
+      for (final q in reads) { expect(q['length'], lessThanOrEqualTo(65536)); expect(q['expected_bytes'], payload.length); expect(q.containsKey('path'), false); }
+    } finally { await checked.dispose(); }
+  });
+  test('native rejection after replacement never falls back to opening the upload pathname', () async {
+    final fixture = CipherFixture(); var reject = false, reads = 0;
+    Future<Map<String,dynamic>> agent(Map<String,dynamic> q) async {
+      if (q['type']=='sync_ciphertext_read') { reads++; if (reject) throw AgentException('vault','sync.cloud.staging'); }
+      return fixture.agent(q);
+    }
+    final file = await SyncCiphertext.create(agent:agent), payload=bytes('OVB1 original private ciphertext');
+    final original = fixture.files[file.ticket['id']]!;
+    await original.writeAsBytes(payload);
+    final checked = await SyncCiphertext.inspect(file.ticket,agent:agent);
+    final saved = await original.rename('${original.path}.original');
+    final replacement = await File(checked.path).writeAsBytes(List.filled(payload.length,120));
+    fixture.files[file.ticket['id']] = saved; reject=true;
+    try {
+      await expectLater(checked.openRead().drain<void>(), throwsA(isA<AgentException>()));
+      expect(reads,1); expect(await replacement.readAsBytes(), List.filled(payload.length,120));
+    } finally { await checked.dispose(); }
+  });
+  test('changed bytes during ticket upload cannot publish Dropbox Head', () async {
+    final fixture=CipherFixture(), remote=DropFixture(); var changed=false;
+    Future<Map<String,dynamic>> agent(Map<String,dynamic> q) async {
+      if (q['type']=='sync_ciphertext_read' && !changed) {
+        changed=true; final file=fixture.files[(q['file'] as Map)['id']]!, data=await file.readAsBytes();
+        data[0]^=1; await file.writeAsBytes(data);
+      }
+      return fixture.agent(q);
+    }
+    final file=await SyncCiphertext.create(agent:agent), payload=bytes('OVB1 verified before upload');
+    await fixture.files[file.ticket['id']]!.writeAsBytes(payload);
+    await expectLater(RevisionVault(remote.store(),agent:agent).publish({'head':head('new',payload),'ovb_file':file.ticket},'loc',ok),failure('uncertain'));
+    expect(changed,true); expect(remote.bodies.containsKey(DropboxStore.name('head.json')),false);
+  });
+  for (final previous in [false,true]) {
+    test('successful corrupt snapshot PUT never advances Dropbox Head (previous=$previous)', () async {
+      final fixture=DropFixture()..corruptSnapshot=true, store=fixture.store();
+      final oldPayload=bytes('OVB1 old snapshot'), oldHead=head('old',oldPayload);
+      if (previous) { fixture.bodies[DropboxStore.name('head.json')]=bytes(jsonEncode(oldHead)); fixture.versions[DropboxStore.name('head.json')]='000000000abc'; }
+      final baseline=await store.get('head.json',maxCloudHead), payload=bytes('OVB1 new snapshot');
+      expect(baseline==null,!previous);
+      final args={'head':head('new',payload,previous ? 'old':null),'ovb':base64Encode(payload),
+        if(previous) 'expected_head':oldHead, if(previous) 'etag':baseline!.revision};
+      await expectLater(RevisionVault(store).publish(args,'loc',ok),failure('integrity'));
+      expect(fixture.bodies[DropboxStore.name('head.json')],baseline?.bytes);
+      expect(fixture.versions[DropboxStore.name('head.json')],previous ? '000000000abc':null);
+      expect(fixture.requests.where((q)=>q.url.path.endsWith('/upload') &&
+        (jsonDecode(q.headers['dropbox-api-arg']!) as Map)['path']==DropboxStore.name('head.json')),isEmpty);
+    });
+  }
   for (final mode in ['unread failure', 'midstream failure', 'paused cancellation']) {
     test('cloud file upload terminates after $mode', () async {
       // 在上传体订阅前失败，或停在首块后失败/取消；不能等待全长上传超时。
       final fixture = CipherFixture();
-      final file = await SyncCiphertext.create(agent: fixture.agent);
-      await File(file.path).writeAsBytes(List.generate(256 * 1024, (i) => i % 256));
+      final allocated = await SyncCiphertext.create(agent: fixture.agent);
+      await File(allocated.path).writeAsBytes([79,86,66,49,...List.generate(256 * 1024, (i) => i % 256)]);
+      final file = await SyncCiphertext.inspect(allocated.ticket, agent: fixture.agent);
       final entered = Completer<void>();
       StreamIterator<List<int>>? reader;
       final wire = CloudWire(MockClient.streaming((request, body) async {

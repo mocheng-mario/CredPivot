@@ -68,6 +68,12 @@ class _DriveFixture {
           files[id] = file;
           result = {'file': {'id': id, 'generation': 7}, 'path': file.path, 'bytes': 0};
           break;
+        case 'sync_ciphertext_read':
+          final data = await files[(request['file'] as Map)['id']]!.readAsBytes();
+          final offset = request['offset'] as int, length = request['length'] as int;
+          expect(data.length, request['expected_bytes']);
+          result = {'bytes': base64Encode(data.sublist(offset, offset + length))};
+          break;
         case 'sync_ciphertext_inspect':
           final file = files[(request['file'] as Map)['id']]!;
           final data = await file.readAsBytes();

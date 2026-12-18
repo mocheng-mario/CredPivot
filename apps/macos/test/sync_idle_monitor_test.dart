@@ -128,6 +128,11 @@ void main() {
         return {'written':true};
       }
       final data=await file.readAsBytes();
+      if(request['type']=='sync_ciphertext_read'){
+        final offset=request['offset'] as int,length=request['length'] as int;
+        expect(data.length,request['expected_bytes']);
+        return {'bytes':base64Encode(data.sublist(offset,offset+length))};
+      }
       return {'file':ticket,'path':file.path,'bytes':data.length,'sha256':sha256.convert(data).toString()};
     }
     final loc='a'*64;
@@ -177,7 +182,7 @@ void main() {
       final type=req['type'];ops.add(type as String);
       final res=switch(type){
         'status'=>{'unlocked':true,'vault_lock_generation':9},
-        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end'=>await fileRequest(req),
+        'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_read' || 'sync_ciphertext_write' || 'sync_ciphertext_end'=>await fileRequest(req),
         'app_settings_get'=>{'settings':{},'path':'${profile.path}/settings.json'},'sync_policy_get'=>{'policy':scopes},
         'sync_status'=>(){status++;return {'connected':true,'location':loc,'known_head':head,'pending_upload':pending,
           'version_check_ready':proofSaved && stateMatches && !pending,

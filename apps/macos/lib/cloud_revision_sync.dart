@@ -65,14 +65,18 @@ final class RevisionVault {
   Future<void> snapshot(
       String key, Uint8List bytes, Future<void> Function() guard, {SyncCiphertext? file}) async {
     if (file != null && file.sha256Hex == null) cloudFail('integrity');
+    var conflicted = false;
     try {
       await store.put(key, bytes, null, guard, bodyFile: file);
     } on CloudProblem catch (e) {
       if (e.code != 'conflict') rethrow;
-      final existing = await store.get(key, maxCloudBlob, digest: true);
-      if (existing == null || existing.digest != (file?.sha256Hex ?? cloudDigest(bytes)))
-        cloudFail('conflict');
+      conflicted = true;
     }
+    // A successful PUT is not proof of its contents; do not publish a Head before readback.
+    final existing = await store.get(key, maxCloudBlob, digest: true);
+    if (existing == null || existing.size != (file?.bytes ?? bytes.length) ||
+        existing.digest != (file?.sha256Hex ?? cloudDigest(bytes))) cloudFail(conflicted ? 'conflict' : 'integrity');
+    await guard();
   }
 
   Future<void> archive(

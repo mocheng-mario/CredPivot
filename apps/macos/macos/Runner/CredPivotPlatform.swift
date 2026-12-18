@@ -109,16 +109,18 @@ private enum CPPrivateCloud {
     defer {if let stageID,LocalVaultUnlock.request(["type":"cloud_stage_end","id":stageID])?["released"] as? Bool != true {
       NSLog("CredPivot: private ciphertext cleanup incomplete; will retry")
     }}
+    var upload:FileHandle?
+    defer { try? upload?.close() }
     let url:URL
     if let file {
-      url=URL(fileURLWithPath:file.path)
+      let input=try file.input();upload=input
+      url=URL(fileURLWithPath:"/dev/fd/\(input.fileDescriptor)")
     } else {
       let id=UUID().uuidString.lowercased();stageID=id
       guard let data,let stage=LocalVaultUnlock.request(["type":"cloud_stage_begin","id":id,"generation":epoch,"empty":false]),
             stage["id"] as? String==id,let path=stage["path"] as? String else {throw Failure("staging")}
-      url=URL(fileURLWithPath:path)
       let output=try SyncCiphertextFile.output(path)
-      do{try output.write(contentsOf:data);try output.close()}catch{try? output.close();throw Failure("staging")}
+      do{try output.write(contentsOf:data);try output.seek(toOffset:0);upload=output;url=URL(fileURLWithPath:"/dev/fd/\(output.fileDescriptor)")}catch{try? output.close();throw Failure("staging")}
     }
     r["payload"]=CKAsset(fileURL:url)
     guard try await con.userRecordID().recordName==owner,session(false,epoch),!Task.isCancelled else{throw Failure("cancelled")}
@@ -245,12 +247,15 @@ private final class SyncCiphertextFile: @unchecked Sendable {
   let path: String
   let bytes: Int?
   let digest: String?
+  let device: UInt64?
+  let inode: UInt64?
   private init(_ value:[String:Any]) throws {
     guard let ticket=value["file"] as? [String:Any], ticket["id"] is String,
           ticket["generation"] is NSNumber, let path=value["path"] as? String, path.hasPrefix("/") else {
       throw WebDAVFailure("sync.cloud.staging")
     }
     self.ticket=ticket; self.path=path; self.bytes=value["bytes"] as? Int; self.digest=value["sha256"] as? String
+    self.device=(value["device"] as? NSNumber)?.uint64Value; self.inode=(value["inode"] as? NSNumber)?.uint64Value
   }
   static func begin(empty:Bool=false) throws -> SyncCiphertextFile {
     guard let value=LocalVaultUnlock.request(["type":"sync_ciphertext_begin","empty":empty]) else {
@@ -267,8 +272,23 @@ private final class SyncCiphertextFile: @unchecked Sendable {
     }.value
   }
   func close() { _=LocalVaultUnlock.request(["type":"sync_ciphertext_end","file":ticket]) }
+  func input() throws -> FileHandle {
+    guard let bytes, bytes > 0, bytes <= 64*1024*1024, let device, let inode else {
+      throw SyncHTTPTransfer.Failure.staging
+    }
+    let fd=Darwin.open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)
+    guard fd>=0 else { throw SyncHTTPTransfer.Failure.staging }
+    let file=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+    var info=stat()
+    guard fstat(fd,&info)==0, info.st_mode & mode_t(S_IFMT)==mode_t(S_IFREG),
+          info.st_mode & 0o777 == 0o600, info.st_nlink==1, info.st_uid==geteuid(),
+          info.st_size==Int64(bytes), UInt64(bitPattern:Int64(info.st_dev))==device, UInt64(info.st_ino)==inode else {
+      try? file.close(); throw SyncHTTPTransfer.Failure.staging
+    }
+    return file
+  }
   static func output(_ path:String) throws -> FileHandle {
-    let fd=Darwin.open(path,O_WRONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)
+    let fd=Darwin.open(path,O_RDWR|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)
     guard fd>=0 else { throw SyncHTTPTransfer.Failure.staging }
     let file=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
     var info=stat()
@@ -329,7 +349,10 @@ private final class SyncHTTPTransfer: NSObject, URLSessionDataDelegate {
   }
 
   func run(_ request: URLRequest, timeout: TimeInterval = 45, resourceTimeout: TimeInterval? = 120,
-           lockCommit: Bool = false, uploadFile: URL? = nil) async throws -> Reply {
+           lockCommit: Bool = false, uploadFile: SyncCiphertextFile? = nil) async throws -> Reply {
+    // Keep the validated descriptor alive until URLSession finishes; never reopen the staged pathname.
+    let input=try uploadFile?.input()
+    defer { try? input?.close() }
     // connectionProxyDictionary 保持 nil，才能让系统按 PAC 和绕过名单分别决定每个域名。
     let configuration = URLSessionConfiguration.ephemeral
     configuration.urlCache = nil
@@ -355,7 +378,7 @@ private final class SyncHTTPTransfer: NSObject, URLSessionDataDelegate {
         self.continuation = continuation
         self.session = session
         let task: URLSessionTask
-        if let uploadFile { task = session.uploadTask(with:request,fromFile:uploadFile) }
+        if let input { task = session.uploadTask(with:request,fromFile:URL(fileURLWithPath:"/dev/fd/\(input.fileDescriptor)")) }
         else { task = session.dataTask(with: request) }
         if let (id, role) = self.cleanupContext { self.cleanupAttempt = CleanupHTTPAttempt(id: id, role: role) }
         if let run = SyncMemorySamples.shared.activeRun() {
@@ -513,7 +536,7 @@ private enum GoogleDriveRequestError: Error { case rejected }
     defer { transfers.removeValue(forKey: id) }
     let reply: SyncHTTPTransfer.Reply
     do { reply = try await transfer.run(request, timeout: requestTimeout, resourceTimeout: resourceTimeout,
-                                       uploadFile: bodyFile.map { URL(fileURLWithPath:$0.path) }) }
+                                       uploadFile: bodyFile) }
     catch {
       guard requestGeneration == generation else { throw CancellationError() }
       throw error
@@ -1050,7 +1073,7 @@ private final class WebDAVListing: NSObject, XMLParserDelegate {
     let transfer = WebDAVTransfer(limit:limit,cleanupContext:context,outputPath:outputFile?.path,hashBody:digest); transfers[id] = transfer
     defer { transfers.removeValue(forKey:id) }
     let reply: WebDAVTransfer.Reply
-    do { reply = try await transfer.run(request,lockCommit:lockCommit,uploadFile:bodyFile.map { URL(fileURLWithPath:$0.path) }) }
+    do { reply = try await transfer.run(request,lockCommit:lockCommit,uploadFile:bodyFile) }
     catch let error as WebDAVHeadNotSent { throw error }
     catch {
       // 主动取消产生的 URLSession 错误也要保留取消原因，不能误判为可重试的断网。
@@ -3878,7 +3901,7 @@ final class CredPivotPlatform: NSObject {
         TouchIdGate.invalidateInFlightAuthentication()
       }
       let action = (requestObject?["action"] as? [String: Any])?["action"] as? String
-      if ["ping", "status", "sync_status", "sync_unchanged", "app_settings_get", "browser_mfa_pending", "sync_ciphertext_write"].contains(requestType) ||
+      if ["ping", "status", "sync_status", "sync_unchanged", "app_settings_get", "browser_mfa_pending", "sync_ciphertext_read", "sync_ciphertext_write"].contains(requestType) ||
          (requestType == "vault_manage" && action == "ssh_auth_log") {
         let noticeKey = LocalVaultUnlock.setupNoticeKey
         // 后台入口的解锁由对应请求协调，避免 Flutter 启动时再弹一次验证。

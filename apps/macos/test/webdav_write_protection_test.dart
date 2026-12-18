@@ -43,6 +43,11 @@ void main() {
       return {'written': true};
     }
     final file = ciphertextFiles[id]!, data = await file.readAsBytes();
+    if (request['type'] == 'sync_ciphertext_read') {
+      final offset = request['offset'] as int, length = request['length'] as int;
+      expect(data.length, request['expected_bytes']);
+      return {'bytes': base64Encode(data.sublist(offset, offset + length))};
+    }
     return {'file': request['file'], 'path': file.path, 'bytes': data.length, 'sha256': sha256.convert(data).toString()};
   }
 
@@ -143,6 +148,7 @@ void main() {
               break;
             case 'sync_ciphertext_begin':
             case 'sync_ciphertext_inspect':
+            case 'sync_ciphertext_read':
             case 'sync_ciphertext_write':
             case 'sync_ciphertext_end':
               value = await fileRequest(request);
@@ -199,7 +205,7 @@ void main() {
             final request = jsonDecode(call.arguments as String) as Map;
             final payload = switch (request['type']) {
               'status' => {'unlocked': true, 'vault_lock_generation': 1},
-              'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await fileRequest(request),
+              'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_read' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await fileRequest(request),
               'sync_policy_get' => {'policy': policy},
               'app_settings_get' => {'settings': settings},
               'app_settings_set' => (settings = Map<String, dynamic>.from(request['settings'] as Map)),
@@ -306,7 +312,7 @@ void main() {
             }
             final payload = switch (type) {
               'status' => {'unlocked': true, 'vault_lock_generation': 1},
-              'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await fileRequest(request),
+              'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_read' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await fileRequest(request),
               'app_settings_get' => {'settings': <String, dynamic>{}},
               'sync_policy_get' => {'policy': defaultSyncScopes()},
               'sync_status' => {'connected': true, 'location': 'test'},
@@ -371,7 +377,7 @@ void main() {
           requests.add(type);
           final payload = switch (type) {
             'status' => {'unlocked': true, 'vault_lock_generation': 1},
-            'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await fileRequest(request),
+            'sync_ciphertext_begin' || 'sync_ciphertext_inspect' || 'sync_ciphertext_read' || 'sync_ciphertext_write' || 'sync_ciphertext_end' => await fileRequest(request),
             'app_settings_get' => {'settings': <String, dynamic>{}},
             'sync_policy_get' => {'policy': defaultSyncScopes()},
             'sync_status' => {'connected': true, 'location': 'test'},

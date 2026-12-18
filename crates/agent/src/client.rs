@@ -65,6 +65,17 @@ pub async fn call_in_process(
             Err(error)=>AgentResponse::err("vault",&error.to_string()),
         };
     }
+    if let AgentRequest::SyncCiphertextRead { file, offset, length, expected_bytes } = &req {
+        let vault = { let st = state.lock().await; st.vault.clone() };
+        let v = vault.lock().await;
+        return match crate::cloud_scratch::read_chunk(&v, file, *offset, *length, *expected_bytes) {
+            Ok(bytes) => {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                AgentResponse::ok(serde_json::json!({"bytes":STANDARD.encode(bytes)}))
+            }
+            Err(error) => AgentResponse::err("vault", error.to_string()),
+        };
+    }
     if let AgentRequest::SyncCiphertextWrite { file, offset, bytes } = &req {
         let vault = { let st = state.lock().await; st.vault.clone() };
         let v = vault.lock().await;
@@ -176,6 +187,7 @@ mod transport_tests {
         for request in [
             AgentRequest::SyncCiphertextBegin { generation: None, empty: false },
             AgentRequest::SyncCiphertextInspect { file: ticket.clone(), metadata_only: true },
+            AgentRequest::SyncCiphertextRead { file: ticket.clone(), offset: 0, length: 4, expected_bytes: 4 },
             AgentRequest::SyncCiphertextWrite { file: ticket.clone(), offset: 0, bytes: "T1ZCMQ==".into() },
         ] {
             assert!(request.is_read_only_vault_check());

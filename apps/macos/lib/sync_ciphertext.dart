@@ -1,9 +1,17 @@
 import 'dart:convert';
-import 'dart:io';
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'agent_bridge.dart';
 
 typedef SyncCiphertextAgent = Future<Map<String, dynamic>> Function(Map<String, dynamic> request);
+
+final class _CipherDigestSink implements Sink<Digest> {
+  String? value;
+  @override
+  void add(Digest digest) { value = digest.toString(); }
+  @override
+  void close() {}
+}
 
 /// Only Rust-issued, session-bound tickets cross the Agent JSON boundary.
 class SyncCiphertext {
@@ -48,7 +56,39 @@ class SyncCiphertext {
   }
 
   Future<void> dispose() => release(ticket, agent: _call);
-  Stream<List<int>> openRead() => File(path).openRead(0, bytes);
+  /// Read through Rust's no-follow, inode-bound descriptor checks, never a reopened Dart path.
+  Stream<List<int>> openRead() async* {
+    if (bytes == null || sha256Hex == null) {
+      yield* (await inspect(ticket, agent: _call)).openRead();
+      return;
+    }
+    final size = bytes!, expected = sha256Hex!;
+    if (size < 4 || size > maxBytes || !RegExp(r'^[a-f0-9]{64}$').hasMatch(expected)) {
+      throw AgentException('vault', 'sync.errors.integrity');
+    }
+    final digest = _CipherDigestSink(), hash = sha256.startChunkedConversion(digest);
+    var closed = false;
+    try {
+      for (var offset = 0; offset < size;) {
+        final length = size - offset < 64 * 1024 ? size - offset : 64 * 1024;
+        final reply = await _call({'type': 'sync_ciphertext_read', 'file': ticket,
+          'offset': offset, 'length': length, 'expected_bytes': size});
+        final encoded = reply['bytes'];
+        if (encoded is! String || encoded.length > ((length + 2) ~/ 3) * 4) {
+          throw AgentException('vault', 'sync.errors.integrity');
+        }
+        final Uint8List chunk;
+        try { chunk = base64Decode(encoded); }
+        on FormatException { throw AgentException('vault', 'sync.errors.integrity'); }
+        if (chunk.length != length) throw AgentException('vault', 'sync.errors.integrity');
+        hash.add(chunk);
+        offset += length;
+        yield chunk;
+      }
+      hash.close(); closed = true;
+      if (digest.value != expected) throw AgentException('vault', 'sync.errors.integrity');
+    } finally { if (!closed) hash.close(); }
+  }
 
   /// The ticket, not a Dart path, authorizes each bounded write to the original private file.
   Future<void> writeChunk(int offset, List<int> chunk) async {
