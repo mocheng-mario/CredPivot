@@ -17,4 +17,6 @@ android-build-release:
 	@test -f "$(MACOS_APP_DIR)/android/key.properties" || (echo "请先配置 apps/macos/android/key.properties 发布签名；不能使用临时 Debug 密钥发布。" >&2; exit 1)
 	$(MAKE) CARGO_PROFILE=release android-rust
 	cd "$(MACOS_APP_DIR)" && $(FLUTTER) build apk --release --target lib/main_android.dart --target-platform android-arm64,android-x64 $(ANDROID_DRIVE_DEFINE)
-	@echo "APK: $(MACOS_APP_DIR)/build/app/outputs/flutter-apk/app-release.apk"
+	# 保留 Flutter 的固定产物名，避免影响构建元数据和后续增量构建。
+	cp "$(MACOS_APP_DIR)/build/app/outputs/flutter-apk/app-release.apk" "$(MACOS_APP_DIR)/build/app/outputs/flutter-apk/CredPivot-$(APP_VERSION)-android-release.apk"
+	@echo "APK: $(MACOS_APP_DIR)/build/app/outputs/flutter-apk/CredPivot-$(APP_VERSION)-android-release.apk"
